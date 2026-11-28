@@ -143,8 +143,9 @@ crash-looped on port 8080 (above); the second, deployment `1ff06fe8` of the star
 start with a warm layer cache, and logged `control plane UP` at 19:39:45, a 14 s boot, both
 functions READY on 127.0.0.1:9450 and 9451 and no drain warning with
 `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` at 70. Those numbers were taken before the review fixes of
-the same PR (root CA key removal, the registration prune, the boot validation); the fixes have run
-on the harness only ([2026-11-26 report](../reports/2026-11-26.md)).
+the same PR (root CA key removal, the registration prune, the boot validation); the fixes first
+ran on Railway in deployment `48536ea7` on 2026-11-28, 14 s boot again
+([2026-11-28 report](../reports/2026-11-28.md)).
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at
