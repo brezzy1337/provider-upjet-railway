@@ -14,12 +14,21 @@ command -v python3 >/dev/null 2>&1 || { echo "implementer path guard: python3 is
 input="$(cat)"
 script='import json, os, sys
 root = os.path.realpath(sys.argv[1])
+# Any failure to understand the input is a refusal (exit 2), never a Python traceback (exit 1,
+# which the hook runner treats as a non-blocking error and lets the edit through).
 try:
     d = json.load(sys.stdin)
-except Exception:
-    print("implementer path guard: could not parse the tool input, refusing the edit", file=sys.stderr); sys.exit(2)
-tool = d.get("tool_name", "")
-path = (d.get("tool_input") or {}).get("file_path", "")
+    if not isinstance(d, dict):
+        raise ValueError("tool input is not an object")
+    tool = d.get("tool_name", "")
+    ti = d.get("tool_input") or {}
+    if not isinstance(ti, dict):
+        raise ValueError("tool_input is not an object")
+    path = ti.get("file_path", "")
+    if not isinstance(path, str):
+        raise ValueError("file_path is not a string")
+except Exception as e:
+    print("implementer path guard: could not parse the tool input (%s), refusing the edit" % e, file=sys.stderr); sys.exit(2)
 if tool not in ("Edit", "Write"):
     sys.exit(0)
 if not path:
