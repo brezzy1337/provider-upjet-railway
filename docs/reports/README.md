@@ -36,7 +36,7 @@ each phase review lists its reports.
 
 | Date | Phase | Summary |
 |------|-------|---------|
-| [2026-11-28](2026-11-28.md) | 3 | Shipping day for the functions spike: PRs #19 (`/code-todo`) and #20 (Phase 3 item 1) reviewed by the lens panel, fixed and merged; the `implementer` agent's shell restored with a Bash allowlist |
+| [2026-11-28](2026-11-28.md) | 3 | Shipping day for the functions spike: PRs #19 (`/code-todo`) and #20 (Phase 3 item 1) reviewed by the lens panel, fixed and merged; the `implementer` agent's shell restored with a Bash allowlist (#21); `main` deployed to Railway (48536ea7) with the review fixes |
 | [2026-11-26](2026-11-26.md) | 3 | Planning: Phase 3's workload layer becomes a `Workload` XRD with presets and Phase 3 is rewritten as an ordered plan; session 2: composition functions as supervised processes, proven on the harness and on Railway after a first deploy that crash-looped on port 8080, then the review fixes; Phase 3 item 1 done |
 | [2026-11-25](2026-11-25.md) | [2](phase-2-review.md) | First deploy to Railway: the Phase 1 project reused, two deploy-day fixes (Dockerfile validator, token character set), the control plane up and the `Project` smoke test passed over the internet; Phase 2 done |
 | [2026-11-24](2026-11-24.md) | [2](phase-2-review.md) | Preparing the first Railway deploy: the supervisor configures its public endpoint from Railway's own variables; the deploy and template runbook |
