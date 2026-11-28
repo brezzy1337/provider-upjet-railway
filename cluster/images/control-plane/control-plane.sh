@@ -1668,8 +1668,9 @@ start_functions() {
   unpack_tls_secret crossplane-root-ca "${CP_RUN_DIR}/tls/root-ca" tls.crt tls.key
   unpack_crossplane_client_tls
 
-  for i in "${!FUNCTION_NAMES[@]}"; do
-    name="${FUNCTION_NAMES[$i]}"; port="$(function_port "$i")"
+  # Sign every certificate first, then drop the key, then start anything: no
+  # function process ever runs while the borrowed key is on disk.
+  for name in "${FUNCTION_NAMES[@]}"; do
     dir="${CP_RUN_DIR}/tls/functions/${name}"
     mkdir -p "${dir}"
     chmod 700 "${dir}"
@@ -1680,6 +1681,22 @@ start_functions() {
       "DNS:localhost,DNS:${name},IP:127.0.0.1,IP:::1" "${CP_INTERNAL_CERT_DAYS}"
     cp -f "${CP_RUN_DIR}/tls/root-ca/tls.crt" "${dir}/ca.crt"
     chmod 600 "${dir}"/*
+  done
+
+  # The root CA key is Crossplane's, borrowed only to sign the certificates
+  # above, and every process in this container runs as one uid, so a copy left
+  # on disk would be readable by all of them. Remove it (and the serial file
+  # openssl keeps beside it) before the first function starts. tls.crt stays:
+  # function_tls_ok and the per-function ca.crt copies need it. start_functions
+  # runs once per boot (main), so nothing signs again until the next boot
+  # unpacks the Secret afresh.
+  rm -f "${CP_RUN_DIR}/tls/root-ca/tls.key" "${CP_RUN_DIR}/tls/root-ca/tls.srl"
+  [ ! -e "${CP_RUN_DIR}/tls/root-ca/tls.key" ] || fail "could not remove the borrowed root CA key ${CP_RUN_DIR}/tls/root-ca/tls.key"
+  log "root CA key removed from ${CP_RUN_DIR}/tls/root-ca after signing ${#FUNCTION_NAMES[@]} function certificate(s)"
+
+  for i in "${!FUNCTION_NAMES[@]}"; do
+    name="${FUNCTION_NAMES[$i]}"; port="$(function_port "$i")"
+    dir="${CP_RUN_DIR}/tls/functions/${name}"
     # --tls-certs-dir is the flag's real name (kong derives it from the SDK's
     # TLSCertsDir field; the help text's "--tls-server-certs-dir" is only the
     # environment variable TLS_SERVER_CERTS_DIR). No kubeconfig: a function
@@ -1689,17 +1706,6 @@ start_functions() {
       --tls-certs-dir "${dir}"
     wait_ready "${name} mTLS on 127.0.0.1:${port}" "${CP_READY_TIMEOUT}" function_tls_ok "${port}"
   done
-
-  # The root CA key is Crossplane's, borrowed only to sign the certificates
-  # above, and every process in this container runs as one uid, so a copy left
-  # on disk is readable by all of them for the container's life. Remove it (and
-  # the serial file openssl keeps beside it) now that the last certificate is
-  # signed. tls.crt stays: function_tls_ok and the per-function ca.crt copies
-  # need it. start_functions runs once per boot (main), so nothing signs again
-  # until the next boot unpacks the Secret afresh.
-  rm -f "${CP_RUN_DIR}/tls/root-ca/tls.key" "${CP_RUN_DIR}/tls/root-ca/tls.srl"
-  [ ! -e "${CP_RUN_DIR}/tls/root-ca/tls.key" ] || fail "could not remove the borrowed root CA key ${CP_RUN_DIR}/tls/root-ca/tls.key"
-  log "root CA key removed from ${CP_RUN_DIR}/tls/root-ca after signing ${#FUNCTION_NAMES[@]} function certificate(s)"
 }
 
 # Registers each configured function (Function/<name>, FunctionRevision/

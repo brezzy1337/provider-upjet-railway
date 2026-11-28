@@ -251,7 +251,8 @@ names the functions, each a binary of that name under `CP_BIN_DIR`; the first li
 after. Loopback only: the only caller is Crossplane core in the same container, and the SDK's own
 metrics listener never binds (see **Order and drain** below). A name must be a
 DNS label, since it becomes an object name and a certificate CN. `CP_FUNCTIONS=` (set empty)
-disables functions: nothing is started or registered, and the boot log says so.
+disables functions: nothing is started or registered, the boot log says so, and labelled
+registrations left by an earlier `CP_FUNCTIONS` are still pruned.
 
 **The certificate chain.** Crossplane dials a function with the client certificate `crossplane core
 init` wrote to Secret `crossplane-tls-client`, verifies the function's serving certificate against
@@ -263,9 +264,9 @@ function a serving certificate signed by it: CN the function's name, SANs `local
 `CP_INTERNAL_CERT_DAYS`, written under `run/tls/functions/<name>/` beside a `ca.crt` that is the
 root CA certificate. The cluster CA signs nothing here, and the harness checks that the serving
 certificate verifies against the root CA and not against the cluster CA. The root CA key is
-Crossplane's, borrowed only to sign, then deleted: once the last function certificate is signed
+Crossplane's, borrowed only to sign, then deleted: every function certificate is signed first, then
 the supervisor removes `tls.key` from `run/tls/root-ca/` (only `tls.crt` stays, for the readiness
-probe and the per-function `ca.crt` copies) and logs `root CA key removed from ... after signing 2
+probe and the per-function `ca.crt` copies), and only then starts the first function process; it logs `root CA key removed from ... after signing 2
 function certificate(s)`; it is never written to the volume, and the harness checks that the key is
 absent and the certificate present. The hourly watchdog covers the functions' certificates like the
 others.

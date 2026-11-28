@@ -46,5 +46,5 @@ Ready step only when the provider reports an authorization error on the `Project
 Validate structurally with:
 
 ```sh
-.work/native/bin/kubectl apply --dry-run=client -f hack/fixtures/functions-spike/
+.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/functions-spike/   # needs a running plane
 ```
