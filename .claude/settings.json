@@ -6,6 +6,10 @@
       "Bash(gh pr merge:*)",
       "Bash(gh pr comment:*)",
       "Bash(gh pr review:*)"
+    ],
+    "deny": [
+      "Edit(.git/**)",
+      "Write(.git/**)"
     ]
   }
 }
