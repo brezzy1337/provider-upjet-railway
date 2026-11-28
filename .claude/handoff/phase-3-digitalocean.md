@@ -29,9 +29,9 @@ provider-upjet-railway as supervised processes. Phase 3 item 1 is done: a Compos
 composes objects on the live plane (docs/reports/2026-11-28.md). The codespace is linked (`railway
 link` done); the CLI needs `source "$HOME/.railway/env"` in every shell; an SSH key is registered
 for `railway ssh` and `railway service files`. The exported kubeconfig is at
-`.work/kubeconfig-external` (gitignored, issued 2026-11-25 for 90 days; re-download with `railway
-service files download /var/lib/control-plane/kubeconfig-external .work/kubeconfig-external
---overwrite`). Secrets live sealed in the dashboard; never put them on a command line, never print
+`.work/kubeconfig-external` (gitignored, issued 2026-11-25 for 90 days; re-download with
+`railway service files download /var/lib/control-plane/kubeconfig-external .work/kubeconfig-external --overwrite`).
+Secrets live sealed in the dashboard; never put them on a command line, never print
 `railway variable list` values. - Environment: codespace on Alpine, no Docker, no Node.js, `sudo`
 available. The native harness (`hack/native-cluster.sh build|up|verify|down|clean`) is the only
 local test: 77 PASS, 0 FAIL, 2 SKIP on main with the simulated Railway proxy variables and the fake
