@@ -1,0 +1,18 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 2). The XR
+# is the product API from cluster/compositions/kubernetescluster (not a fixture
+# XRD): one KubernetesCluster on DigitalOcean, the cheapest shape, in a
+# namespace verify creates and removes. On the harness the plane holds a fake
+# DIGITALOCEAN_TOKEN, so the composed Cluster is refused by the API and no
+# cluster is ever created; on a plane with a real token this XR would create a
+# billable DOKS cluster, so do not apply it there.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: KubernetesCluster
+metadata:
+  name: probe
+  namespace: kubernetescluster-probe
+spec:
+  provider: digitalocean
+  region: sfo3
+  nodeSize: s-1vcpu-2gb
+  nodeCount: 1
+  connectionSecretName: probe-kubeconfig

@@ -1,0 +1,65 @@
+# kubernetescluster fixture
+
+Harness fixture for `hack/native-cluster.sh verify` (Phase 3, item 2: the DigitalOcean provider and
+the plane's `KubernetesCluster` API). Unlike `hack/fixtures/functions-spike/`, which carries its
+own throwaway XRD, this directory holds only an XR: the XRD and the Composition it exercises are
+the product API under `cluster/compositions/kubernetescluster/`, which the supervisor applies at
+boot. Nothing in `cluster/images/control-plane/` reads this directory.
+
+| File      | What it is                                                                                                                                                                 |
+|-----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `xr.yaml` | `KubernetesCluster` `probe` in namespace `kubernetescluster-probe`: `provider: digitalocean`, `region: sfo3`, `nodeSize: s-1vcpu-2gb`, `nodeCount: 1`, `connectionSecretName: probe-kubeconfig`. Selects the Composition through the XRD's `defaultCompositionRef` (`kubernetescluster-digitalocean`). |
+
+## What `verify` does with it (`kubernetescluster_probe`)
+
+1. Waits for the XRD `kubernetesclusters.platform.railway.crossplane.io` to be `Established` and
+   for the CompositionRevision of `kubernetescluster-digitalocean` to report `ValidPipeline=True`
+   (both functions the pipeline names are registered with the composition capability). A failure
+   here ends the probe instead of cascading.
+2. Creates the namespace and removes a leftover `probe` XR from an interrupted run (with the
+   finalizer cleanup below), so "rendered" cannot be trivially true.
+3. Applies `xr.yaml` and waits (90 s each) for a `cluster.kubernetes.digitalocean.m.crossplane.io`
+   labelled `crossplane.io/composite=probe` whose `spec.forProvider.region` is `sfo3`,
+   `spec.forProvider.nodePool[0].size` is `s-1vcpu-2gb`, `spec.forProvider.nodePool[0].nodeCount`
+   is `1`, `spec.forProvider.destroyAllAssociatedResources` is `true` and
+   `spec.writeConnectionSecretToRef.name` is `probe-cluster-kubeconfig`; and for the composed
+   Secret `probe-kubeconfig` with the same label (empty `data` until a real cluster reports
+   connection details).
+4. Waits up to 180 s for the Cluster to reach `Synced=False` with a non-empty message, then
+   requires that the message is **not** a Terraform init or mirror failure
+   (`Failed to query available provider packages`, `Failed to install provider`,
+   `could not retrieve the list of available versions`, `no such file`,
+   `executable file not found`) and not a missing-ProviderConfig message
+   (`cannot get referenced ProviderConfig`, `cannot get terraform setup`). The message is printed
+   on FAIL.
+5. Deletes the XR and checks that the Cluster, the Secret and the XR are gone within 90 s, then
+   deletes the namespace.
+
+## The fake-token expectation
+
+The harness boots the plane with the documented fake `DIGITALOCEAN_TOKEN`
+(`fake_do_token-for-item2-test`, handed over from a file by `hack/native-cluster-from-files.sh`).
+provider-upjet-digitalocean therefore runs `terraform init` from the filesystem mirror and a
+refresh against the DigitalOcean API, which refuses the token: the Cluster ends at `Synced=False`
+with the API's error in the condition message, the XR stays `Ready=False`, the connection details
+stay empty and **no cluster is ever created**. That refusal is the expected outcome and the proof
+that the whole chain (Composition, functions, provider, Terraform, mirror) ran; `Ready=True` is
+never expected and not checked. The probe is not meant for a plane that holds a real token: there
+it would create a billable DOKS cluster for the duration of the probe.
+
+## Finalizer cleanup
+
+A managed resource whose provider cannot reach the cloud API keeps its `finalizer.managedresource.crossplane.io`
+finalizer, because every delete attempt fails the same way the observe did, and the composite
+waits for its composed resources before releasing itself. `verify` therefore deletes the XR with
+`--wait=false`, gives the Cluster 20 s to disappear and then patches its finalizers to `null`
+(`kubectl patch cluster.kubernetes.digitalocean.m.crossplane.io <name> -n kubernetescluster-probe --type=merge -p '{"metadata":{"finalizers":null}}'`),
+after which the Cluster, the composed Secret and the XR must be gone within 90 s. Nothing real is
+leaked by the patch: with the fake token nothing existed on DigitalOcean. On a plane with a real
+token never strip a Cluster's finalizer; let the provider delete the cluster.
+
+Validate structurally with:
+
+```sh
+.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/kubernetescluster/   # needs a running plane
+```

@@ -82,7 +82,8 @@ A parallel split is safe only across these; two slices in one domain are sequent
 - **Build and dependencies**: `Makefile`, `go.mod`, `go.sum`, `build/**`, `scripts/**` (pins,
   modules, the shared makelib).
 - **Images**: `cluster/images/**` (the control-plane Dockerfile, the `control-plane.sh` supervisor,
-  the image Makefile, and the provider image).
+  the image Makefile, and the provider image) and `cluster/compositions/**` (the plane's own product
+  XRDs and Compositions, copied into the image and applied by the supervisor at boot).
 - **Harness and scripts**: `hack/**` (the native harness, `dev-cluster.sh`, `run-provider.sh`, the
   upstream patch).
 - **Docs**: `docs/**` (including `docs/SUMMARY.md`), `README.md`.

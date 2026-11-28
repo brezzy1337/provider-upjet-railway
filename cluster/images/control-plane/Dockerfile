@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # ==============================================================================
 # Nodeless Crossplane control plane: etcd + kube-apiserver + Crossplane core +
-# composition functions + provider-upjet-railway, supervised in one container.
+# composition functions + provider-upjet-railway + provider-upjet-digitalocean +
+# provider-kubernetes + provider-helm, supervised in one container.
 #
 # FULLY SELF-CONTAINED. The build context is nothing but this git tree, and
 # every binary is compiled or fetched inside the image, so Railway (or any
@@ -17,9 +18,11 @@
 # docs/architecture/control-plane-image.md.
 # ==============================================================================
 
-# 1.26.11: the two composition functions below declare `go 1.26.11` in their
-# go.mod, and GOTOOLCHAIN=local refuses to download a newer toolchain.
-ARG GO_VERSION=1.26.11
+# 1.27.4: provider-kubernetes declares `go 1.27.1` and provider-helm `go 1.27.2`
+# in their go.mod, and GOTOOLCHAIN=local refuses to download a newer toolchain.
+# Everything else built here (this repo at go 1.26.7, the functions at 1.26.11,
+# provider-upjet-digitalocean at 1.24.7) compiles with 1.27 as well.
+ARG GO_VERSION=1.27.4
 ARG ALPINE_VERSION=3.23.4
 
 # Pins. Keep in sync with hack/native-cluster.sh and the repo Makefile.
@@ -30,10 +33,27 @@ ARG FUNCTION_GO_TEMPLATING_VERSION=0.13.3
 ARG FUNCTION_AUTO_READY_VERSION=0.7.4
 # The commits the two function tags resolved to on 2026-11-26. A tag is
 # mutable, the commit is not: functions-build fails loudly if a tag moves.
-# crossplane-build and tfprovider-build still clone by tag alone; that gap is
-# listed as open in the docs.
+# The three provider tags and the DigitalOcean Terraform provider tag below
+# carry the same kind of pin (resolved 2026-11-28). crossplane-build and
+# tfprovider-build (the Railway Terraform provider) still clone by tag alone;
+# that gap is listed as open in the docs.
 ARG FUNCTION_GO_TEMPLATING_COMMIT=451e2a21fafc5ae7de2031bc3050cc11e1e51f31
 ARG FUNCTION_AUTO_READY_COMMIT=8dc4b24c1e8994560f89119bda550330ed1fb37a
+# Providers supervised beside this repo's own (Phase 3 item 2), built from
+# source like the functions. The binary names are the supervisor's component
+# names.
+ARG PROVIDER_UPJET_DIGITALOCEAN_VERSION=1.0.2
+ARG PROVIDER_UPJET_DIGITALOCEAN_COMMIT=ff673404848686edc60e45f81c90cd7c09dd08ae
+ARG PROVIDER_KUBERNETES_VERSION=1.4.1
+ARG PROVIDER_KUBERNETES_COMMIT=9a27a441d3f87c1fc183876c8b40ebfd3a2f027c
+ARG PROVIDER_HELM_VERSION=1.5.0
+ARG PROVIDER_HELM_COMMIT=3b8e155b2ab0919c6e2210e242e3bc3c71534ce9
+# The Terraform provider provider-upjet-digitalocean drives through the
+# Terraform CLI, in the same mirror as the Railway one. Unpatched: built from
+# the tag as released.
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE=digitalocean/digitalocean
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION=2.79.0
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT=c33ca4f30ae9052d3c89df7aae723004f0464934
 ARG TERRAFORM_VERSION=1.5.7
 ARG TERRAFORM_PROVIDER_SOURCE=terraform-community-providers/railway
 ARG TERRAFORM_PROVIDER_VERSION=0.6.2
@@ -133,6 +153,48 @@ WORKDIR /src/function-auto-ready
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/function-auto-ready .
 
 # ==============================================================================
+# Stage: providers-build -- the other Crossplane providers, from source
+#
+# Like the functions, providers are distributed as xpkg images for the package
+# manager to run as Deployments, which a nodeless plane cannot do. Each is
+# built from its tag (commit asserted) and run as a supervised process; its
+# CRDs are taken from package/crds in the same tree, for the supervisor to
+# apply at boot beside this repo's own. Each builds with `go build
+# ./cmd/provider` at its root, and the output name is the supervisor's
+# component name for it.
+# ==============================================================================
+FROM golang:${GO_VERSION}-alpine AS providers-build
+ARG TARGETOS
+ARG TARGETARCH
+ARG PROVIDER_UPJET_DIGITALOCEAN_VERSION
+ARG PROVIDER_UPJET_DIGITALOCEAN_COMMIT
+ARG PROVIDER_KUBERNETES_VERSION
+ARG PROVIDER_KUBERNETES_COMMIT
+ARG PROVIDER_HELM_VERSION
+ARG PROVIDER_HELM_COMMIT
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+RUN apk add --no-cache git
+# Clone by tag, assert the commit (see functions-build for why).
+RUN git clone --quiet --depth 1 --branch "v${PROVIDER_UPJET_DIGITALOCEAN_VERSION}" \
+      https://github.com/crossplane-contrib/provider-upjet-digitalocean.git /src/provider-upjet-digitalocean \
+    && test "$(git -C /src/provider-upjet-digitalocean rev-parse HEAD)" = "${PROVIDER_UPJET_DIGITALOCEAN_COMMIT}" \
+    && git clone --quiet --depth 1 --branch "v${PROVIDER_KUBERNETES_VERSION}" \
+      https://github.com/crossplane-contrib/provider-kubernetes.git /src/provider-kubernetes \
+    && test "$(git -C /src/provider-kubernetes rev-parse HEAD)" = "${PROVIDER_KUBERNETES_COMMIT}" \
+    && git clone --quiet --depth 1 --branch "v${PROVIDER_HELM_VERSION}" \
+      https://github.com/crossplane-contrib/provider-helm.git /src/provider-helm \
+    && test "$(git -C /src/provider-helm rev-parse HEAD)" = "${PROVIDER_HELM_COMMIT}"
+WORKDIR /src/provider-upjet-digitalocean
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/bin/provider-upjet-digitalocean ./cmd/provider \
+    && mkdir -p /out/crds/digitalocean && cp package/crds/*.yaml /out/crds/digitalocean/
+WORKDIR /src/provider-kubernetes
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/bin/provider-kubernetes ./cmd/provider \
+    && mkdir -p /out/crds/kubernetes && cp package/crds/*.yaml /out/crds/kubernetes/
+WORKDIR /src/provider-helm
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/bin/provider-helm ./cmd/provider \
+    && mkdir -p /out/crds/helm && cp package/crds/*.yaml /out/crds/helm/
+
+# ==============================================================================
 # Stage: tfprovider-build -- patched terraform-provider-railway
 #
 # Upstream PR #93 (remove resources from state on not-found) is still open; the
@@ -163,6 +225,32 @@ RUN go version -m "/out/${TERRAFORM_NATIVE_PROVIDER_BINARY}" \
       | tee /dev/stderr | grep -q "github.com/vektah/gqlparser"
 
 # ==============================================================================
+# Stage: tfprovider-digitalocean-build -- terraform-provider-digitalocean
+#
+# The Terraform provider behind provider-upjet-digitalocean. No patch here:
+# the release is built from its tag, with the commit asserted. Built rather
+# than downloaded so the mirror holds one kind of artifact and the build does
+# not depend on a release asset staying published.
+# ==============================================================================
+FROM golang:${GO_VERSION}-alpine AS tfprovider-digitalocean-build
+ARG TARGETOS
+ARG TARGETARCH
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+RUN apk add --no-cache git
+RUN git clone --quiet --depth 1 --branch "v${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}" \
+      https://github.com/digitalocean/terraform-provider-digitalocean.git /src \
+    && test "$(git -C /src rev-parse HEAD)" = "${TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT}"
+WORKDIR /src
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -o "/out/terraform-provider-digitalocean_v${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}" .
+# Assert positively that the binary is this module (an empty `go version -m`
+# cannot pass), mirroring the check on the Railway stage.
+RUN go version -m "/out/terraform-provider-digitalocean_v${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}" \
+      | tee /dev/stderr | grep -qE "mod[[:space:]]+github.com/digitalocean/terraform-provider-digitalocean"
+
+# ==============================================================================
 # Runtime
 # ==============================================================================
 FROM alpine:${ALPINE_VERSION}
@@ -172,6 +260,8 @@ ARG TERRAFORM_VERSION
 ARG TERRAFORM_PROVIDER_SOURCE
 ARG TERRAFORM_PROVIDER_VERSION
 ARG TERRAFORM_NATIVE_PROVIDER_BINARY
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE
+ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION
 
 # bash: the supervisor uses arrays and process substitution.
 # openssl: PKI bootstrap. curl: readiness probes. iproute2: address discovery.
@@ -190,18 +280,26 @@ ENV TERRAFORM_VERSION=${TERRAFORM_VERSION}
 ENV TERRAFORM_PROVIDER_SOURCE=${TERRAFORM_PROVIDER_SOURCE}
 ENV TERRAFORM_PROVIDER_VERSION=${TERRAFORM_PROVIDER_VERSION}
 ENV TERRAFORM_NATIVE_PROVIDER_PATH=${PLUGIN_DIR}/${TERRAFORM_NATIVE_PROVIDER_BINARY}
+# The DigitalOcean Terraform provider shares the mirror: terraformrc.hcl
+# includes "*/*", so every <namespace>/<type> under the mirror resolves offline.
+ENV PLUGIN_DIR_DIGITALOCEAN=/terraform/provider-mirror/registry.terraform.io/${TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE}/${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}/${TARGETOS}_${TARGETARCH}
+ENV TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE=${TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE}
+ENV TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION=${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}
 
 COPY cluster/images/provider-upjet-railway/terraformrc.hcl ${TF_CLI_CONFIG_FILE}
-COPY --from=tfprovider-build /out/ ${PLUGIN_DIR}/
+COPY --from=tfprovider-build              /out/ ${PLUGIN_DIR}/
+COPY --from=tfprovider-digitalocean-build /out/ ${PLUGIN_DIR_DIGITALOCEAN}/
 
 # ---- binaries ---------------------------------------------------------------
 # Composition functions land beside the rest as function-go-templating and
 # function-auto-ready: the supervisor finds each CP_FUNCTIONS entry by name
-# under CP_BIN_DIR.
+# under CP_BIN_DIR. The other providers land the same way, as
+# provider-upjet-digitalocean, provider-kubernetes and provider-helm.
 COPY --from=fetch             /out/           /usr/local/bin/
 COPY --from=crossplane-build  /out/crossplane /usr/local/bin/crossplane
 COPY --from=provider-build    /out/provider   /usr/local/bin/provider
 COPY --from=functions-build   /out/           /usr/local/bin/
+COPY --from=providers-build   /out/bin/       /usr/local/bin/
 COPY cluster/images/control-plane/control-plane.sh /usr/local/bin/control-plane.sh
 
 # ---- CRDs to install at boot ------------------------------------------------
@@ -209,6 +307,13 @@ ENV CP_HOME=/var/lib/control-plane
 COPY package/crds/                             ${CP_HOME}/crds/railway/
 COPY --from=crossplane-build /out/crds/                 ${CP_HOME}/crds/crossplane/
 COPY --from=crossplane-build /out/webhookconfigurations/ ${CP_HOME}/crds/webhookconfigurations/
+COPY --from=providers-build  /out/crds/digitalocean/    ${CP_HOME}/crds/digitalocean/
+COPY --from=providers-build  /out/crds/kubernetes/      ${CP_HOME}/crds/kubernetes/
+COPY --from=providers-build  /out/crds/helm/            ${CP_HOME}/crds/helm/
+
+# ---- the plane's own XRDs and Compositions ----------------------------------
+# Applied by the supervisor at boot, after the CRDs (CP_COMPOSITIONS_DIR).
+COPY cluster/compositions/ ${CP_HOME}/compositions/
 
 # ---- writable state ---------------------------------------------------------
 # CP_STATE_DIR is the one persistent mount (etcd, PKI, VERSION); the why and
@@ -235,6 +340,9 @@ RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_S
 # 8080 crossplane core metrics, 8081 crossplane core health, 8090 provider metrics.
 # The composition functions (CP_FUNCTION_PORT_BASE, 9450 and up) listen on
 # loopback only, for Crossplane core in this same container; not exposed.
+# Neither are the other providers' metrics and health ports (8091-8095 by
+# default: provider-upjet-digitalocean metrics, provider-kubernetes metrics and
+# health, provider-helm metrics and health), all bound to loopback.
 EXPOSE 6443 8080 8081 8090
 
 ENTRYPOINT ["/usr/local/bin/control-plane.sh"]

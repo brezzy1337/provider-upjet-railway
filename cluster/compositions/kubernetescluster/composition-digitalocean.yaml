@@ -1,0 +1,99 @@
+# DigitalOcean (DOKS) Composition for the KubernetesCluster product API (Phase
+# 3, item 2). One pipeline step renders, through function-go-templating, a
+# namespaced provider-upjet-digitalocean v1.0.2 Cluster plus a Secret that
+# carries the cluster's kubeconfig; function-auto-ready marks the composite
+# Ready once the Cluster is. The Cluster relies on the CRD default
+# providerConfigRef (ClusterProviderConfig/default), which the supervisor writes
+# at boot from DIGITALOCEAN_TOKEN. Applying a KubernetesCluster on a plane with a
+# real token creates a billable DOKS cluster.
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: kubernetescluster-digitalocean
+  labels:
+    platform.railway.crossplane.io/provider: digitalocean
+spec:
+  compositeTypeRef:
+    apiVersion: platform.railway.crossplane.io/v1alpha1
+    kind: KubernetesCluster
+  mode: Pipeline
+  pipeline:
+  - step: render
+    functionRef:
+      name: function-go-templating
+    input:
+      apiVersion: gotemplating.fn.crossplane.io/v1beta1
+      kind: GoTemplate
+      source: Inline
+      inline:
+        template: |
+          {{- $xr := .observed.composite.resource }}
+          {{- $spec := $xr.spec }}
+          {{- $name := $xr.metadata.name }}
+          {{- $secretName := $spec.connectionSecretName | default (printf "%s-kubeconfig" $name) }}
+          {{- /* Observed state of the composed Cluster: nil on the first pass, so every
+                 read below is guarded. getComposedConnectionDetails returns the
+                 Cluster's connection details as they arrive in the request, values
+                 already base64 encoded, keys in Upjet's attribute.<path> form. */}}
+          {{- $cluster := getComposedResource . "cluster" }}
+          {{- $details := getComposedConnectionDetails . "cluster" }}
+          {{- /* The XRD enum already restricts spec.provider to digitalocean; the guard
+                 keeps the branch explicit for the EKS and GKE Compositions to come. */}}
+          {{- if eq $spec.provider "digitalocean" }}
+          ---
+          apiVersion: kubernetes.digitalocean.m.crossplane.io/v1alpha1
+          kind: Cluster
+          metadata:
+            annotations:
+              {{ setResourceNameAnnotation "cluster" }}
+          spec:
+            forProvider:
+              name: {{ $name | quote }}
+              region: {{ $spec.region | quote }}
+              version: {{ $spec.version | default "latest" | quote }}
+              nodePool:
+              - name: default
+                size: {{ $spec.nodeSize | quote }}
+                nodeCount: {{ $spec.nodeCount | default 1 }}
+              # Load balancers and volumes the cluster created go with it.
+              destroyAllAssociatedResources: true
+            # The provider writes kube_config (a sensitive Terraform attribute, kept
+            # out of status.atProvider) here, in the composite's namespace.
+            writeConnectionSecretToRef:
+              name: {{ printf "%s-cluster-kubeconfig" $name | quote }}
+          {{- end }}
+          ---
+          # The composite's connection Secret. Crossplane 2.2.1 publishes no connection
+          # secret for a v2 XR (CompositeConnectionDetails is legacy-v1 only), so the
+          # Composition composes a plain Secret and copies every key of the Cluster's
+          # connection details into it. Empty until the Cluster reports them.
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: {{ $secretName | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "kubeconfig" }}
+          type: Opaque
+          {{- if $details }}
+          data:
+          {{- range $key, $value := $details }}
+            {{ $key | quote }}: {{ $value | quote }}
+          {{- end }}
+          {{- else }}
+          data: {}
+          {{- end }}
+          {{- if $cluster }}
+          ---
+          # Composite status: a document of the composite's own type without a
+          # composition-resource-name annotation updates the XR's status and
+          # composes nothing (function-go-templating v0.13.3 README, "Updating
+          # status").
+          apiVersion: platform.railway.crossplane.io/v1alpha1
+          kind: KubernetesCluster
+          status:
+            clusterId: {{ dig "status" "atProvider" "id" "" $cluster | quote }}
+            endpoint: {{ dig "status" "atProvider" "endpoint" "" $cluster | quote }}
+          {{- end }}
+  - step: ready
+    functionRef:
+      name: function-auto-ready

@@ -63,7 +63,8 @@ CROSSPLANE_VERSION = 2.2.1
 -include build/makelib/k8s_tools.mk
 
 # ====================================================================================
-# Composition functions built into the control-plane image (cluster/images/control-plane)
+# Composition functions and providers built into the control-plane image
+# (cluster/images/control-plane)
 #
 # Read by hack/native-cluster.sh; the Dockerfile ARGs duplicate them. A tag is
 # mutable, so the commit each tag resolved to is pinned beside it and the
@@ -73,6 +74,19 @@ FUNCTION_GO_TEMPLATING_VERSION = 0.13.3
 FUNCTION_AUTO_READY_VERSION = 0.7.4
 FUNCTION_GO_TEMPLATING_COMMIT = 451e2a21fafc5ae7de2031bc3050cc11e1e51f31
 FUNCTION_AUTO_READY_COMMIT = 8dc4b24c1e8994560f89119bda550330ed1fb37a
+
+# Phase 3 item 2: the DigitalOcean, Kubernetes and Helm providers, supervised
+# beside this repo's own provider, and the Terraform provider the DigitalOcean
+# one drives (built from its tag, unpatched, into the same mirror).
+PROVIDER_UPJET_DIGITALOCEAN_VERSION = 1.0.2
+PROVIDER_UPJET_DIGITALOCEAN_COMMIT = ff673404848686edc60e45f81c90cd7c09dd08ae
+PROVIDER_KUBERNETES_VERSION = 1.4.1
+PROVIDER_KUBERNETES_COMMIT = 9a27a441d3f87c1fc183876c8b40ebfd3a2f027c
+PROVIDER_HELM_VERSION = 1.5.0
+PROVIDER_HELM_COMMIT = 3b8e155b2ab0919c6e2210e242e3bc3c71534ce9
+TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE = digitalocean/digitalocean
+TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION = 2.79.0
+TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT = c33ca4f30ae9052d3c89df7aae723004f0464934
 
 # ====================================================================================
 # Setup Images
