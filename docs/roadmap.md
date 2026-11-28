@@ -119,8 +119,9 @@ Decided 2026-11-26. In order:
 
 Done when a `Workload` with `preset: hermes` on a provisioned DOKS cluster answers on the cluster's
 ingress, and a `helm` or `manifests` workload lands beside it. The per-platform Railway templates
-follow this phase (see Phase 2). The work is kicked off from the handoff
-`.claude/handoff/phase-3-functions-spike.md`.
+follow this phase (see Phase 2). Item 1 was kicked off from the handoff
+`.claude/handoff/phase-3-functions-spike.md`; item 2 starts from
+`.claude/handoff/phase-3-digitalocean.md`.
 
 ### Phase 4: more clouds
 
