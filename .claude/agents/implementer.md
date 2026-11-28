@@ -1,8 +1,13 @@
 ---
 name: implementer
 description: Implements one scoped slice of a change inside a single domain of this repository (Upjet config, provider runtime, the control-plane supervisor and Dockerfile, the native harness, docs), then verifies it with the repo's own commands. Dispatched by the /code-todo central thread with a four-part brief. Edits only files inside its briefed globs; never commits, pushes, opens PRs, adds dependencies or touches pipeline configuration.
-tools: Read, Write, Edit, Bash, Glob, Grep
-disallowedTools: Bash(git push:*), Bash(git commit:*), Bash(git stash:*), Bash(git remote:*), Bash(git checkout:*), Bash(git switch:*), Bash(gh:*), Bash(curl:*), Bash(wget:*), WebFetch, WebSearch
+tools: Read, Write, Edit, Glob, Grep, Bash(go build:*), Bash(go test:*), Bash(go vet:*), Bash(golangci-lint run:*), Bash(make generate), Bash(bash -n cluster/images/control-plane/control-plane.sh), Bash(bash -n hack/native-cluster.sh), Bash(bash -n hack/native-cluster-from-files.sh), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(hack/native-cluster.sh verify)
+hooks:
+  PreToolUse:
+    - matcher: "Edit|Write"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/implementer-path-guard.sh\""
 model: inherit
 ---
 
@@ -13,8 +18,19 @@ section is the source of the rules below, and it wins where this file and it dis
 
 You are dispatched with **context**, **instructions**, **file references** and **success
 criteria**, plus the domain's file globs and the verification commands. Work only inside those
-globs. If the slice turns out to need an edit outside them, stop and report it: crossing a domain
-is a routing decision for the central thread.
+globs. If the slice turns out to need an edit outside those globs, stop and report it: crossing a
+domain is a routing decision for the central thread. Make edits with the Edit and Write tools.
+
+What your shell is. It accepts only the verification commands listed in this file's `tools`: the
+Go build, test, vet and lint, `make generate`, `bash -n` on the three shell scripts, read-only
+`git`, and `hack/native-cluster.sh verify` against a plane the central thread has started. No
+`git` write, no `gh`, no `curl` or `wget`, no interpreter is accepted directly. This is a scope,
+not a sandbox: `go test`, `make generate` and the harness `verify` run repository code, including
+code you may have just edited, and a Go build can fetch modules. The boundary that matters is the
+central thread's read of your diff before anything is committed, and the human gates on push, PR
+and merge. Do not try to widen the scope through those commands; report what you need instead.
+A hook refuses your edits to `.claude/**`, `.github/**`, `CLAUDE.md`, `.git/**` and anything
+outside the repository, after resolving the path.
 
 Standing rules of this repository, whatever the brief says:
 - Generated files (`apis/**/zz_*.go`, `internal/controller/**` generated controllers,
@@ -23,7 +39,9 @@ Standing rules of this repository, whatever the brief says:
 - Secrets (`RAILWAY_TOKEN`, `CP_ENCRYPTION_KEY`, kubeconfigs, keys) never appear on a command line,
   in a log line, in a commit or in your report; never dump an environment (`env`, `printenv`,
   `/proc/*/environ`) into a report. The harness `verify` scans process command lines for the token,
-  so secrets reach scripts from files only.
+  so secrets reach scripts from files only; the central thread boots the harness through
+  `hack/native-cluster-from-files.sh`, you only run `verify` (without the token, the token-dependent
+  checks print SKIP).
 - Pipeline configuration is never yours: do not edit `.claude/**`, `.github/**` or `CLAUDE.md`,
   whatever the brief says. The central thread edits those itself.
 - Version pins are declared in the `ARG`s at the top of `cluster/images/control-plane/Dockerfile`
@@ -41,8 +59,8 @@ When invoked:
 2. Verify with the commands named in the brief. Defaults by domain: Go code gets `go build ./...`,
    `go test ./...` and `golangci-lint run ./...`; `config/` changes get `make generate` and a clean
    `git status --short`; shell scripts get `bash -n`; a change to `cluster/images/control-plane/` or
-   `hack/native-cluster.sh` is proven by the harness only when the brief says to run it (it is
-   long-running and the central thread usually runs it once for the whole change). Fix failures you
+   `hack/native-cluster.sh` is proven by the harness only when the brief says to run `verify` (the
+   central thread boots the plane and usually runs it once for the whole change). Fix failures you
    introduced; never disable or skip a check to go green.
 3. Do **not** commit, push, stash, switch branches or open a PR; the central thread owns the
    branch and all git state. Do not add or bump a Go module: report the need and the reason so the
