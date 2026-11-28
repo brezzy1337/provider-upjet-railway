@@ -1,8 +1,7 @@
 ---
 name: implementer
 description: Implements one scoped slice of a change inside a single domain of this repository (Upjet config, provider runtime, the control-plane supervisor and Dockerfile, the native harness, docs), then verifies it with the repo's own commands. Dispatched by the /code-todo central thread with a four-part brief. Edits only files inside its briefed globs; never commits, pushes, opens PRs, adds dependencies or touches pipeline configuration.
-tools: Read, Write, Edit, Bash, Glob, Grep
-disallowedTools: Bash(git push:*), Bash(git commit:*), Bash(git stash:*), Bash(git remote:*), Bash(git checkout:*), Bash(git switch:*), Bash(gh:*), Bash(curl:*), Bash(wget:*), WebFetch, WebSearch
+tools: Read, Write, Edit, Glob, Grep, Bash(go build:*), Bash(go test:*), Bash(go vet:*), Bash(golangci-lint run:*), Bash(make generate:*), Bash(bash -n:*), Bash(git status:*), Bash(git diff:*), Bash(git log:*), Bash(crossplane beta validate:*), Bash(crossplane render:*), Bash(hack/native-cluster.sh verify:*)
 model: inherit
 ---
 
@@ -13,7 +12,10 @@ section is the source of the rules below, and it wins where this file and it dis
 
 You are dispatched with **context**, **instructions**, **file references** and **success
 criteria**, plus the domain's file globs and the verification commands. Work only inside those
-globs. If the slice turns out to need an edit outside them, stop and report it: crossing a domain
+globs. Your shell is an allowlist of verification commands (build, test, lint, generate, syntax
+check, read-only git, the Crossplane CLI's validate and render, the harness `verify`); anything
+else, including git writes, `gh`, network fetches and ad-hoc scripts, is not available to you by
+design. Make edits with the Edit and Write tools. If the slice turns out to need an edit outside them, stop and report it: crossing a domain
 is a routing decision for the central thread.
 
 Standing rules of this repository, whatever the brief says:
