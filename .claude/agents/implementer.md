@@ -7,7 +7,7 @@ hooks:
     - matcher: "Edit|Write"
       hooks:
         - type: command
-          command: "bash .claude/hooks/implementer-path-guard.sh"
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/implementer-path-guard.sh\""
 model: inherit
 ---
 
@@ -29,7 +29,8 @@ not a sandbox: `go test`, `make generate` and the harness `verify` run repositor
 code you may have just edited, and a Go build can fetch modules. The boundary that matters is the
 central thread's read of your diff before anything is committed, and the human gates on push, PR
 and merge. Do not try to widen the scope through those commands; report what you need instead.
-A hook refuses your edits to `.claude/**`, `.github/**`, `CLAUDE.md` and `.git/**`.
+A hook refuses your edits to `.claude/**`, `.github/**`, `CLAUDE.md`, `.git/**` and anything
+outside the repository, after resolving the path.
 
 Standing rules of this repository, whatever the brief says:
 - Generated files (`apis/**/zz_*.go`, `internal/controller/**` generated controllers,
