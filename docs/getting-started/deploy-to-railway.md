@@ -78,8 +78,8 @@ in a password manager. Never paste `railway logs` or `railway variable list` out
 Two things seen on the first deploy: a variable edited or deleted, by the dashboard or the CLI, did
 not redeploy the service by itself (`railway service redeploy --yes` reuses the built image and
 takes about a minute to a running container), and a `railway ssh` shell receives every service
-variable, sealed ones included, in its environment, so SSH access to the service is access to both
-secrets.
+variable, sealed ones included, in its environment, so SSH access to the service is access to all
+three secrets.
 
 Deploy the working tree from a clean, committed checkout, so the deployed code is a known commit
 (the build compiles Crossplane, the provider and the patched Terraform provider from source; the
@@ -147,7 +147,9 @@ functions READY on 127.0.0.1:9450 and 9451 and no drain warning with
 `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` at 70. Those numbers were taken before the review fixes of
 the same PR (root CA key removal, the registration prune, the boot validation); the fixes first
 ran on Railway in deployment `48536ea7` on 2026-11-28, 14 s boot again
-([2026-11-28 report](../reports/2026-11-28.md)).
+([2026-11-28 report](../reports/2026-11-28.md)). A Railway boot after the Phase 3 item 2 change
+(three more providers, 201 CRDs applied at boot) is unmeasured; on the harness that boot took 59 s
+on the fix-round run of 2026-11-28, so expect a longer boot than 14 s on the next deploy.
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at

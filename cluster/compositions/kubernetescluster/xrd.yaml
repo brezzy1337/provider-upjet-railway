@@ -5,15 +5,18 @@
 # used directly (no claim): spec names a cloud provider, a region and a node
 # size; the Composition for that provider drives its Crossplane provider.
 #
-# Where the kubeconfig lands: in a plain Secret in the composite's namespace,
-# named by spec.connectionSecretName (default "<metadata.name>-kubeconfig"),
-# composed from the connection details of the cloud provider's Cluster. It is
+# Where the kubeconfig lands: in the Secret the cloud provider's Crossplane
+# provider writes from its Cluster's spec.writeConnectionSecretToRef, named by
+# spec.connectionSecretName (default "<metadata.name>-kubeconfig"), in the
+# composite's namespace; status.kubeconfigSecretName repeats the name. It is
 # NOT spec.crossplane.writeConnectionSecretToRef: Crossplane 2.2.1 accepts that
 # field on a v2 XR but publishes connection secrets only for LegacyCluster XRDs
 # (internal/controller/apiextensions/definition/reconciler.go wires the secret
-# publisher for SchemaLegacy alone), so for a Namespaced XRD the Composition has
-# to compose the Secret itself. The supervisor applies this file at boot with
-# server-side apply; the harness applies the same directory.
+# publisher for SchemaLegacy alone). The Secret holds cluster-admin credentials:
+# anyone who can read Secrets in that namespace holds cluster-admin on the DOKS
+# cluster, so the namespace must be one platform admins own, never
+# crossplane-system. The supervisor applies this file at boot with server-side
+# apply; the harness applies the same directory.
 apiVersion: apiextensions.crossplane.io/v2
 kind: CompositeResourceDefinition
 metadata:
@@ -39,6 +42,14 @@ spec:
         properties:
           spec:
             type: object
+            # Crossplane copies spec-level x-kubernetes-validations from the XRD
+            # into the generated CRD (internal/xcrd/crd.go appends xSpec.XValidations
+            # to the CRD's spec). The two names are the provider credentials Secrets
+            # the supervisor writes in crossplane-system; a KubernetesCluster in that
+            # namespace must not be able to overwrite them with a kubeconfig.
+            x-kubernetes-validations:
+            - rule: "!has(self.connectionSecretName) || !(self.connectionSecretName in ['digitalocean-creds', 'railway-creds'])"
+              message: connectionSecretName must not name a provider credentials Secret
             properties:
               provider:
                 type: string
@@ -72,9 +83,12 @@ spec:
               connectionSecretName:
                 type: string
                 description: >-
-                  Name of the Secret, in this namespace, that the Composition fills with the
-                  cluster's kubeconfig and connection details. Defaults to
-                  <metadata.name>-kubeconfig.
+                  Name of the Secret, in this namespace, that the cloud provider's Crossplane
+                  provider writes the cluster's kubeconfig and connection details to (the
+                  Cluster's writeConnectionSecretToRef). Defaults to <metadata.name>-kubeconfig.
+                  A DNS-1123 name; must not be digitalocean-creds or railway-creds.
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 253
             required:
             - provider
             - region
@@ -88,3 +102,8 @@ spec:
               endpoint:
                 type: string
                 description: URL of the cluster's Kubernetes API server.
+              kubeconfigSecretName:
+                type: string
+                description: >-
+                  Name of the Secret in this namespace that holds the kubeconfig
+                  (spec.connectionSecretName or its default).

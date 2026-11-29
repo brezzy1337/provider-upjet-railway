@@ -57,7 +57,10 @@
 # Providers (Phase 3 item 2): provider-upjet-digitalocean, provider-kubernetes
 # and provider-helm are built from source into $BIN the same way (tag and
 # commit pinned in the Makefile, `go build ./cmd/provider` at the tag root) and
-# supervised as three more processes on loopback ports 18091-18095; their CRDs
+# supervised as three more processes on loopback ports 18091-18095
+# (CP_PROVIDER_DIGITALOCEAN_METRICS_PORT, CP_PROVIDER_KUBERNETES_METRICS_PORT,
+# CP_PROVIDER_KUBERNETES_HEALTH_PORT, CP_PROVIDER_HELM_METRICS_PORT,
+# CP_PROVIDER_HELM_HEALTH_PORT; the image defaults are 8091-8095); their CRDs
 # are staged beside this repo's own (CP_CRD_DIRS). The DigitalOcean provider
 # drives terraform-provider-digitalocean, built from its tag (no patch) into the
 # same filesystem mirror as the Railway one, under digitalocean/digitalocean.
@@ -85,11 +88,14 @@
 # KubernetesCluster round trip: `verify` applies hack/fixtures/kubernetescluster
 # (one XR `probe`, spec.provider digitalocean) against the plane's own XRD and
 # Composition from cluster/compositions and checks that the pipeline rendered
-# the provider-upjet-digitalocean Cluster and the composed kubeconfig Secret,
-# then that the Cluster reaches Synced=False with the API's refusal of the fake
-# token (a Terraform init or mirror failure is a FAIL). It never expects Ready
-# and never creates a cluster; with a real token in `up` it would, so the probe
-# is not meant for a plane that holds one.
+# the provider-upjet-digitalocean Cluster with writeConnectionSecretToRef set
+# to spec.connectionSecretName and published that name in the XR's
+# status.kubeconfigSecretName (the provider writes the kubeconfig Secret
+# itself; nothing is composed for it), then that the Cluster reaches
+# Synced=False with the API's refusal of the fake token (a Terraform init or
+# mirror failure is a FAIL). It never expects Ready and never creates a
+# cluster; with a real token in `up` it would, so the probe is not meant for a
+# plane that holds one.
 #
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
@@ -139,7 +145,7 @@ export CP_CROSSPLANE_METRICS_PORT="${CP_CROSSPLANE_METRICS_PORT:-8080}"
 export CP_CROSSPLANE_HEALTH_PORT="${CP_CROSSPLANE_HEALTH_PORT:-18081}"
 export CP_PROVIDER_METRICS_PORT="${CP_PROVIDER_METRICS_PORT:-18090}"
 # The other providers (image defaults 8091-8095), all loopback in the supervisor.
-export CP_DIGITALOCEAN_PROVIDER_METRICS_PORT="${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT:-18091}"
+export CP_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT:-18091}"
 export CP_PROVIDER_KUBERNETES_METRICS_PORT="${CP_PROVIDER_KUBERNETES_METRICS_PORT:-18092}"
 export CP_PROVIDER_KUBERNETES_HEALTH_PORT="${CP_PROVIDER_KUBERNETES_HEALTH_PORT:-18093}"
 export CP_PROVIDER_HELM_METRICS_PORT="${CP_PROVIDER_HELM_METRICS_PORT:-18094}"
@@ -206,7 +212,10 @@ need_go() {
 # pinned cannot. Checked on every build, clone fresh or not, so a clone left
 # from an earlier pin is caught as well as a moved upstream tag. OUT_BIN is the
 # binary built from the clone, named in the error so a deliberate bump knows
-# what to remove.
+# what to remove. On return PINNED_VERSION and PINNED_COMMIT hold the two pins
+# the clone was checked against, so the caller's `say` line needs no second
+# derivation of the variable names.
+PINNED_VERSION="" PINNED_COMMIT=""
 clone_pinned() {
   local name="$1" repo="$2" out_bin="$3" var ver_var commit_var ver commit head
   var="${name^^}"; var="${var//-/_}"
@@ -223,6 +232,7 @@ clone_pinned() {
     echo "$SRC/$name is at commit ${head}, but ${commit_var} in the Makefile pins ${commit} (tag v${ver})." >&2
     echo "If the pin was bumped on purpose: rm -rf '$SRC/$name' '$out_bin' and run: $0 build. If not, the upstream tag moved: stop and inspect before trusting it." >&2
     exit 1; }
+  PINNED_VERSION="$ver" PINNED_COMMIT="$commit"
 }
 
 build() {
@@ -272,36 +282,25 @@ build() {
     ( cd "$SRC/crossplane" && CGO_ENABLED=0 go build -o "$BIN/crossplane" ./cmd/crossplane )
   fi
 
-  # Composition functions ship as xpkg images, which a nodeless plane cannot
-  # run, so they are built from their tags like crossplane core and supervised
-  # as processes. Both build with a plain `go build .` at the tag root. The
-  # pins come from the Makefile as FUNCTION_<NAME>_VERSION / _COMMIT (see
-  # clone_pinned).
-  local fn var ver_var commit_var ver commit
-  for fn in function-go-templating function-auto-ready; do
-    clone_pinned "$fn" "https://github.com/crossplane-contrib/${fn}.git" "$BIN/$fn"
-    if [ ! -x "$BIN/$fn" ]; then
-      var="${fn^^}"; var="${var//-/_}"; ver_var="${var}_VERSION"; commit_var="${var}_COMMIT"
-      ver="${!ver_var}"; commit="${!commit_var}"
-      say "building ${fn} v${ver} (${commit:0:12}) from source"
-      ( cd "$SRC/$fn" && CGO_ENABLED=0 go build -o "$BIN/$fn" . )
-    fi
-  done
-
-  # The other providers, the same way: xpkg images the plane cannot run, built
-  # from their tags (PROVIDER_<NAME>_VERSION / _COMMIT in the Makefile) and
-  # supervised as processes. Each builds with `go build ./cmd/provider` at the
-  # tag root; the binary name is the supervisor's component name. Two of them
-  # declare go 1.27 in go.mod, which GOTOOLCHAIN=auto (the default here)
-  # fetches by itself when the host Go is older.
-  local p
-  for p in provider-upjet-digitalocean provider-kubernetes provider-helm; do
-    clone_pinned "$p" "https://github.com/crossplane-contrib/${p}.git" "$BIN/$p"
-    if [ ! -x "$BIN/$p" ]; then
-      var="${p^^}"; var="${var//-/_}"; ver_var="${var}_VERSION"; commit_var="${var}_COMMIT"
-      ver="${!ver_var}"; commit="${!commit_var}"
-      say "building ${p} v${ver} (${commit:0:12}) from source"
-      ( cd "$SRC/$p" && CGO_ENABLED=0 go build -o "$BIN/$p" ./cmd/provider )
+  # Composition functions and the other providers ship as xpkg images, which a
+  # nodeless plane cannot run, so they are built from their tags like
+  # crossplane core (crossplane-contrib repositories, pins in the Makefile as
+  # <NAME>_VERSION / _COMMIT, see clone_pinned) and supervised as processes.
+  # Each entry is name:target, the binary name being the supervisor's
+  # component name and the target the package `go build` compiles at the tag
+  # root: the functions build with a plain `.`, the providers with
+  # `./cmd/provider`. Two providers declare go 1.27 in go.mod, which
+  # GOTOOLCHAIN=auto (the default here) fetches by itself when the host Go is
+  # older.
+  local spec name target
+  for spec in function-go-templating:. function-auto-ready:. \
+              provider-upjet-digitalocean:./cmd/provider provider-kubernetes:./cmd/provider \
+              provider-helm:./cmd/provider; do
+    name="${spec%%:*}"; target="${spec#*:}"
+    clone_pinned "$name" "https://github.com/crossplane-contrib/${name}.git" "$BIN/$name"
+    if [ ! -x "$BIN/$name" ]; then
+      say "building ${name} v${PINNED_VERSION} (${PINNED_COMMIT:0:12}) from source"
+      ( cd "$SRC/$name" && CGO_ENABLED=0 go build -o "$BIN/$name" "$target" )
     fi
   done
 
@@ -311,10 +310,12 @@ build() {
   clone_pinned terraform-provider-digitalocean \
     https://github.com/digitalocean/terraform-provider-digitalocean.git "$tfdo"
   if [ ! -x "$tfdo" ]; then
-    say "building terraform-provider-digitalocean v${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION} (${TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT:0:12}) from source"
+    say "building terraform-provider-digitalocean v${PINNED_VERSION} (${PINNED_COMMIT:0:12}) from source"
     ( cd "$SRC/terraform-provider-digitalocean" && CGO_ENABLED=0 go build -o "$tfdo" . )
   fi
 
+  # Not clone_pinned: `git am` needs a full clone, not a depth-1 one, and the
+  # Railway provider has no commit pin in the Makefile yet (tag only).
   if [ ! -x "${PLUGIN_DIR}/terraform-provider-railway_v${TERRAFORM_PROVIDER_VERSION}" ]; then
     say "building patched terraform-provider-railway v${TERRAFORM_PROVIDER_VERSION}"
     # Upstream PR #93 is still open and no release (0.6.3 included) carries it,
@@ -631,15 +632,17 @@ token_checks() {
   fi
 }
 
-# kubernetescluster_teardown NS XR: delete the probe XR and make sure its
-# composed Cluster goes. A managed resource whose provider cannot reach the
+# kubernetescluster_teardown NS XR SECRET: delete the probe XR and make sure
+# its composed Cluster goes. A managed resource whose provider cannot reach the
 # cloud API (the fake token) keeps its finalizer while the delete fails, which
 # would hold the XR forever; after 20 s the Cluster's finalizers are removed by
 # hand. Nothing real is leaked by that: with the fake token no cluster ever
-# existed. Returns 0 once the Cluster, the composed Secret and the XR are gone
-# (within 90 s), 1 otherwise.
+# existed. SECRET is the kubeconfig Secret the provider writes for the Cluster
+# (spec.connectionSecretName); with the fake token it is never written, so it
+# is only required to be absent, not to have existed. Returns 0 once the
+# Cluster and the XR are gone and no SECRET remains (within 90 s), 1 otherwise.
 kubernetescluster_teardown() {
-  local ns="$1" xr="$2" k=("$BIN/kubectl" --kubeconfig "$KC")
+  local ns="$1" xr="$2" secret="$3" k=("$BIN/kubectl" --kubeconfig "$KC")
   local xrk=kubernetesclusters.platform.railway.crossplane.io cl=cluster.kubernetes.digitalocean.m.crossplane.io c
   "${k[@]}" -n "$ns" delete "$xrk" "$xr" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   if ! wait_until 20 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ]' \
@@ -649,23 +652,29 @@ kubernetescluster_teardown() {
     done
   fi
   wait_until 90 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
-      && [ -z "$("$1" --kubeconfig "$2" -n "$3" get secret -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
-      && ! "$1" --kubeconfig "$2" -n "$3" get "$6" "$4" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk"
+      && ! "$1" --kubeconfig "$2" -n "$3" get "$6" "$4" >/dev/null 2>&1 \
+      && ! "$1" --kubeconfig "$2" -n "$3" get secret "$7" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk" "$secret"
 }
 
 # Round trip through hack/fixtures/kubernetescluster against the plane's own
 # product API (cluster/compositions/kubernetescluster): the XRD must be
 # Established and the Composition's pipeline valid, an XR must render a
 # provider-upjet-digitalocean Cluster with the spec the Composition promises
-# and the composed kubeconfig Secret, and the Cluster must reach Synced=False
-# because the DigitalOcean API refused the fake token, which proves the
-# provider ran Terraform through the mirror (an init or mirror failure reads
-# differently and is a FAIL). Ready is never expected and no cluster is ever
-# created. Runs inside verify (it uses `check` and `fails`); setup failures are
+# (writeConnectionSecretToRef named by spec.connectionSecretName; the provider
+# writes that kubeconfig Secret itself, the Composition composes no copy) and
+# publish the name in status.kubeconfigSecretName, and the Cluster must reach
+# Synced=False because the DigitalOcean API refused the fake token, which
+# proves the provider ran Terraform through the mirror (an init or mirror
+# failure reads differently and is a FAIL). Ready is never expected and no
+# cluster is ever created, so the kubeconfig Secret is never written either.
+# Runs inside verify (it uses `check` and `fails`); setup failures are
 # failures, as in functions_probe.
 kubernetescluster_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/kubernetescluster"
   local ns=kubernetescluster-probe xr=probe comp=kubernetescluster-digitalocean
+  # spec.connectionSecretName in xr.yaml; the Composition hands it to the
+  # Cluster's writeConnectionSecretToRef and to status.kubeconfigSecretName.
+  local secret=probe-kubeconfig
   local xrd=kubernetesclusters.platform.railway.crossplane.io xrk=kubernetesclusters.platform.railway.crossplane.io
   local cl=cluster.kubernetes.digitalocean.m.crossplane.io msg
   # Messages that mean Terraform never reached the API: the mirror or the
@@ -679,17 +688,19 @@ kubernetescluster_probe() {
     _ "$BIN/kubectl" "$KC" "$comp" || return 0
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
   # A leftover XR from an interrupted run would make "rendered" trivially true.
-  kubernetescluster_teardown "$ns" "$xr" \
+  kubernetescluster_teardown "$ns" "$xr" "$secret" \
     || { printf 'FAIL  a previous kubernetescluster XR (%s) could not be removed before the round trip\n' "$xr"; fails=$((fails+1)); return 0; }
 
   check "kubernetescluster XR ${xr} (Composition ${comp}) applies" "${k[@]}" apply -f "$fx/xr.yaml" || return 0
-  check "composition pipeline rendered a Cluster (${cl}, label crossplane.io/composite=${xr}) with region sfo3, nodePool[0] s-1vcpu-2gb x1, destroyAllAssociatedResources true, writeConnectionSecretToRef ${xr}-cluster-kubeconfig" \
+  check "composition pipeline rendered a Cluster (${cl}, label crossplane.io/composite=${xr}) with region sfo3, nodePool[0] s-1vcpu-2gb x1, destroyAllAssociatedResources true, writeConnectionSecretToRef ${secret} (spec.connectionSecretName; the provider writes that Secret, nothing is composed for it)" \
     wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
       -o jsonpath="{range .items[*]}{.spec.forProvider.region} {.spec.forProvider.nodePool[0].size} {.spec.forProvider.nodePool[0].nodeCount} {.spec.forProvider.destroyAllAssociatedResources} {.spec.writeConnectionSecretToRef.name}{\"\n\"}{end}" \
-      | grep -qxF "sfo3 s-1vcpu-2gb 1 true $4-cluster-kubeconfig"' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl"
-  check "composition pipeline rendered the connection Secret ${xr}-kubeconfig (label crossplane.io/composite=${xr}, empty until a real cluster exists)" \
-    wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get secret -l "crossplane.io/composite=$4" -o name 2>/dev/null | grep -qx "secret/$4-kubeconfig"' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$xr"
+      | grep -qxF "sfo3 s-1vcpu-2gb 1 true $6"' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$secret"
+  # The Composition sets this from the spec on its first pass, before any
+  # observed state exists, so it does not depend on the provider's result.
+  check "XR ${xr} publishes status.kubeconfigSecretName ${secret} (set by the Composition from spec.connectionSecretName)" \
+    wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.kubeconfigSecretName}" 2>/dev/null | grep -qxF "$6"' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk" "$secret"
   # The provider must have run Terraform (init from the mirror, then a refresh
   # against the API) and been refused: Synced=False with a message that is not
   # one of the init-stage failures. Printed on FAIL so the run says why.
@@ -706,7 +717,8 @@ kubernetescluster_probe() {
     printf 'FAIL  Cluster of XR %s reaches Synced=False with a non-empty message that is not a Terraform init or mirror failure (the DigitalOcean API refused the fake token)\n' "$xr"; fails=$((fails+1))
     printf 'Cluster Synced condition: %s\n' "${msg:-<none within 180 s>}" >&2
   fi
-  check "deleting XR ${xr} removes the composed Cluster and Secret" kubernetescluster_teardown "$ns" "$xr"
+  check "deleting XR ${xr} removes the composed Cluster and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
+    kubernetescluster_teardown "$ns" "$xr" "$secret"
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 
@@ -797,7 +809,7 @@ verify() {
   # metrics line names a controller of the provider's own kinds, so a wrong
   # binary on the port cannot pass.
   local pspec pname pport ppat
-  for pspec in "provider-upjet-digitalocean:${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT}:digitalocean" \
+  for pspec in "provider-upjet-digitalocean:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}:digitalocean" \
                "provider-kubernetes:${CP_PROVIDER_KUBERNETES_METRICS_PORT}:object" \
                "provider-helm:${CP_PROVIDER_HELM_METRICS_PORT}:release"; do
     pname="${pspec%%:*}"; ppat="${pspec##*:}"; pport="${pspec#*:}"; pport="${pport%%:*}"

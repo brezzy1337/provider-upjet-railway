@@ -44,7 +44,7 @@ Railway itself, including, eventually, its own hosting.
 * [Architecture introduction](architecture/introduction.md): the flow from an application on Railway
   to a workload on a provisioned cluster, what exists today, and how Upjet works.
 * [Deploy the control plane to Railway](getting-started/deploy-to-railway.md): the service, volume,
-  TCP proxy and two secrets; the smoke test; publishing it as a template (deferred to Phase 3).
+  TCP proxy and three secrets; the smoke test; publishing it as a template (deferred to Phase 3).
 * [Resources](resources/overview.md): every kind, its references and what has been tested live.
 * [Roadmap](roadmap.md): current status and the phased plan.
 * [Development reports](reports/README.md): dated records of what each working session shipped,

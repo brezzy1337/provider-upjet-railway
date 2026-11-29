@@ -2,7 +2,8 @@
 # ==============================================================================
 # Run hack/native-cluster.sh with the three secrets read from files.
 #
-#   hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE up|verify|...
+#   hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE \
+#     up|verify|...
 #
 # KEYFILE holds CP_ENCRYPTION_KEY (openssl rand -base64 32), RAILWAY_TOKENFILE
 # holds RAILWAY_TOKEN and DIGITALOCEAN_TOKENFILE holds DIGITALOCEAN_TOKEN (the
@@ -18,11 +19,11 @@
 # ==============================================================================
 set -euo pipefail
 [ $# -ge 4 ] || { echo "usage: $0 KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE <native-cluster.sh arguments>" >&2; exit 2; }
-keyfile="$1" tokenfile="$2" do_tokenfile="$3"; shift 3
-[ -r "${keyfile}" ]      || { echo "cannot read key file ${keyfile}" >&2; exit 2; }
-[ -r "${tokenfile}" ]    || { echo "cannot read Railway token file ${tokenfile}" >&2; exit 2; }
-[ -r "${do_tokenfile}" ] || { echo "cannot read DigitalOcean token file ${do_tokenfile}" >&2; exit 2; }
-CP_ENCRYPTION_KEY="$(cat "${keyfile}")";       export CP_ENCRYPTION_KEY
-RAILWAY_TOKEN="$(cat "${tokenfile}")";         export RAILWAY_TOKEN
-DIGITALOCEAN_TOKEN="$(cat "${do_tokenfile}")"; export DIGITALOCEAN_TOKEN
+keyfile="$1" railway_tokenfile="$2" digitalocean_tokenfile="$3"; shift 3
+[ -r "${keyfile}" ]                || { echo "cannot read key file ${keyfile}" >&2; exit 2; }
+[ -r "${railway_tokenfile}" ]      || { echo "cannot read Railway token file ${railway_tokenfile}" >&2; exit 2; }
+[ -r "${digitalocean_tokenfile}" ] || { echo "cannot read DigitalOcean token file ${digitalocean_tokenfile}" >&2; exit 2; }
+CP_ENCRYPTION_KEY="$(cat "${keyfile}")";                 export CP_ENCRYPTION_KEY
+RAILWAY_TOKEN="$(cat "${railway_tokenfile}")";           export RAILWAY_TOKEN
+DIGITALOCEAN_TOKEN="$(cat "${digitalocean_tokenfile}")"; export DIGITALOCEAN_TOKEN
 exec "$(dirname "$0")/native-cluster.sh" "$@"

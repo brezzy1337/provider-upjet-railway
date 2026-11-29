@@ -5,23 +5,23 @@
 # Boots, in order, gating every step on the previous one being READY (not merely
 # started):
 #
-#   1. etcd                    (then a maintenance pass: defrag, snapshot)
-#   2. kube-apiserver          (own end-to-end TLS on $CP_APISERVER_PORT)
-#   3. kube-controller-manager (optional; garbage collector + namespace only)
-#   4. CRDs                    (Crossplane core via `crossplane core init`,
-#                               plus this provider's package/crds)
-#   5. crossplane core start   (out-of-cluster, package manager set to External)
-#   6. composition functions   (one process per CP_FUNCTIONS entry on loopback,
-#                               mTLS from Crossplane's root CA, then a paused
-#                               Function + FunctionRevision pointing at it)
-#   6b. compositions          (the plane's own product API: XRDs and
-#                               Compositions from CP_COMPOSITIONS_DIR, gated on
-#                               every XRD being Established)
-#   7. provider-upjet-railway  (out-of-cluster, patched Terraform mirror)
+#   1. etcd                        (then a maintenance pass: defrag, snapshot)
+#   2. kube-apiserver              (own end-to-end TLS on $CP_APISERVER_PORT)
+#   3. kube-controller-manager     (optional; garbage collector + namespace only)
+#   4. CRDs                        (Crossplane core via `crossplane core init`,
+#                                   plus the four providers' package/crds, CP_CRD_DIRS)
+#   5. crossplane core start       (out-of-cluster, package manager set to External)
+#   6. composition functions       (one process per CP_FUNCTIONS entry on loopback,
+#                                   mTLS from Crossplane's root CA, then a paused
+#                                   Function + FunctionRevision pointing at it)
+#   7. provider-upjet-railway      (out-of-cluster, patched Terraform mirror)
 #   8. provider-upjet-digitalocean (DigitalOcean credentials, then the Upjet
-#                               provider in Terraform CLI mode, same mirror)
-#   9. provider-kubernetes     (Objects in the clusters the plane provisions)
-#  10. provider-helm           (Releases in those clusters)
+#                                   provider in Terraform CLI mode, same mirror)
+#   9. provider-kubernetes         (Objects in the clusters the plane provisions)
+#  10. provider-helm               (Releases in those clusters)
+#  11. compositions                (the plane's own product API: XRDs and
+#                                   Compositions from CP_COMPOSITIONS_DIR; last,
+#                                   and a failure warns instead of stopping the boot)
 #
 # There is no kubelet and no scheduler: nothing in this control plane runs Pods.
 # Providers and composition functions are supervised processes, not Crossplane
@@ -145,8 +145,8 @@ CP_PROVIDER_ARGS="${CP_PROVIDER_ARGS:-}"
 # The three Phase 3 providers (steps 8-10), loopback only like the functions:
 # the only consumer of a metrics or health port is the supervisor's readiness
 # probe in this same container.
-CP_DIGITALOCEAN_PROVIDER_METRICS_PORT="${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT:-8091}"
-CP_DIGITALOCEAN_PROVIDER_ARGS="${CP_DIGITALOCEAN_PROVIDER_ARGS:-}"
+CP_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT:-8091}"
+CP_PROVIDER_DIGITALOCEAN_ARGS="${CP_PROVIDER_DIGITALOCEAN_ARGS:-}"
 CP_PROVIDER_KUBERNETES_METRICS_PORT="${CP_PROVIDER_KUBERNETES_METRICS_PORT:-8092}"
 CP_PROVIDER_KUBERNETES_HEALTH_PORT="${CP_PROVIDER_KUBERNETES_HEALTH_PORT:-8093}"
 CP_PROVIDER_KUBERNETES_ARGS="${CP_PROVIDER_KUBERNETES_ARGS:-}"
@@ -199,7 +199,7 @@ unset _dup
 if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
   _lo="${CP_FUNCTION_PORT_BASE}"; _hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
   for _v in CP_APISERVER_PORT CP_ETCD_CLIENT_PORT CP_ETCD_PEER_PORT CP_KCM_PORT CP_CROSSPLANE_METRICS_PORT CP_CROSSPLANE_HEALTH_PORT CP_CROSSPLANE_WEBHOOK_PORT CP_PROVIDER_METRICS_PORT \
-              CP_DIGITALOCEAN_PROVIDER_METRICS_PORT CP_PROVIDER_KUBERNETES_METRICS_PORT CP_PROVIDER_KUBERNETES_HEALTH_PORT CP_PROVIDER_HELM_METRICS_PORT CP_PROVIDER_HELM_HEALTH_PORT CP_PROVIDER_HELM_WEBHOOK_PORT; do
+              CP_PROVIDER_DIGITALOCEAN_METRICS_PORT CP_PROVIDER_KUBERNETES_METRICS_PORT CP_PROVIDER_KUBERNETES_HEALTH_PORT CP_PROVIDER_HELM_METRICS_PORT CP_PROVIDER_HELM_HEALTH_PORT CP_PROVIDER_HELM_WEBHOOK_PORT; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || continue   # a non-numeric port fails where it is used
     if [ "${!_v}" -ge "${_lo}" ] && [ "${!_v}" -le "${_hi}" ]; then
       printf '%s [control-plane] FATAL: the function port range 127.0.0.1:%s-%s (CP_FUNCTION_PORT_BASE=%s, one port per CP_FUNCTIONS entry) overlaps %s=%s; move CP_FUNCTION_PORT_BASE\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_lo}" "${_hi}" "${CP_FUNCTION_PORT_BASE}" "${_v}" "${!_v}" >&2; exit 1
@@ -215,9 +215,10 @@ CP_CRD_DIRS="${CP_CRD_DIRS:-${CP_HOME}/crds/railway:${CP_HOME}/crds/digitalocean
 CP_CROSSPLANE_CRDS_DIR="${CP_CROSSPLANE_CRDS_DIR:-${CP_HOME}/crds/crossplane}"
 CP_WEBHOOK_CONFIGS_DIR="${CP_WEBHOOK_CONFIGS_DIR:-${CP_HOME}/crds/webhookconfigurations}"
 # The plane's own product API (group platform.railway.crossplane.io): XRDs and
-# Compositions applied recursively from this dir after the functions are
-# registered (step 6b). Same idiom as CP_FUNCTIONS: unset means the default,
-# the empty string disables the step.
+# Compositions applied recursively from this dir once every provider is up
+# (step 11, the last boot step; a failure there warns and does not stop the
+# boot). Same idiom as CP_FUNCTIONS: unset means the default, the empty string
+# disables the step.
 CP_COMPOSITIONS_DIR="${CP_COMPOSITIONS_DIR-${CP_HOME}/compositions}"
 
 # Terraform wiring, mirroring cluster/images/provider-upjet-railway. One
@@ -1474,18 +1475,19 @@ crd_established() {
 
 # apply_crd_dir DIR [strip]: apply every CRD file in DIR. With "strip", a
 # spec.conversion block is removed from each CRD on the way to kubectl (the
-# files on disk are untouched) and CRD_CONVERSION_STRIPPED counts the files
-# that had one. provider-kubernetes ships `objects.kubernetes.crossplane.io`
-# with `conversion: {strategy: Webhook, webhook: {clientConfig: {service:
-# {path: /convert}}}}` (provider-helm's v1.5.0 CRDs carry none, but the same
-# pass covers them should one appear); the providers run here with their
-# webhook servers off or unreachable, so a CRD applied with that stanza would
-# route every conversion of that kind to a Service nothing backs, and the API
-# server would refuse the request. Stripping it leaves the default None
-# strategy: the versions differ only in field names the providers' own
-# conversion code handles when it reads a legacy object. The Crossplane core
-# CRDs go through `crossplane core init` and are not touched.
-CRD_CONVERSION_STRIPPED=0
+# files on disk are untouched). provider-kubernetes ships
+# `objects.kubernetes.crossplane.io` with `conversion: {strategy: Webhook,
+# webhook: {clientConfig: {service: {path: /convert}}}}` (provider-helm's
+# v1.5.0 CRDs carry none, but the same pass covers them should one appear);
+# the providers run here with their webhook servers off or unreachable, so a
+# CRD applied with that stanza would route every conversion of that kind to a
+# Service nothing backs, and the API server would refuse the request.
+# Stripping it leaves the default None strategy: the versions differ only in
+# field names the providers' own conversion code handles when it reads a
+# legacy object. The proof that the strip worked is not a count of files
+# here but what the API server holds afterwards: apply_crds reads back the
+# conversion strategy of every provider CRD and fails on a Webhook. The
+# Crossplane core CRDs go through `crossplane core init` and are not touched.
 apply_crd_dir() {
   local d="$1" mode="${2:-}"
   # Every configured CRD dir is required: silently skipping one just moves
@@ -1502,11 +1504,6 @@ apply_crd_dir() {
   local -a files=()
   mapfile -t files < <(find "$d" -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) | sort)
   [ "${#files[@]}" -gt 0 ] || fail "CRD dir $d holds no .yaml/.yml/.json file (CP_CRD_DIRS)"
-  # grep -l exits 1 when no file matches, which is the normal case for the
-  # Railway and DigitalOcean dirs; under pipefail that must not be an error.
-  local n
-  n="$( { grep -lxF -- '  conversion:' "${files[@]}" 2>/dev/null || true; } | wc -l | tr -d ' ')"
-  CRD_CONVERSION_STRIPPED=$(( CRD_CONVERSION_STRIPPED + n ))
   # One stream, one kubectl: the files are joined with document separators (an
   # empty document between two `---` is ignored by kubectl). Lines are dropped
   # from a 2-space `conversion:` key up to, not including, the next line that
@@ -1517,7 +1514,25 @@ apply_crd_dir() {
        skip && /^ {0,2}[^ ]/ { skip=0 }
        !skip' "${files[@]}" \
     | kc apply --server-side --force-conflicts -f - >/dev/null \
-    || fail "could not apply the CRDs from $d (conversion stanza stripped from ${n} file(s))"
+    || fail "could not apply the CRDs from $d (with the conversion stanza stripped)"
+}
+
+# assert_no_conversion_webhooks: read back, from the API server, the conversion
+# strategy of every CRD in the provider API groups (the groups of the dirs in
+# CP_CRD_DIRS: railway, digitalocean, kubernetes and helm, each in its legacy
+# and its .m. namespaced form; Crossplane's own groups are not matched) and
+# fail if any still routes conversions to a webhook. One kubectl call prints
+# "name strategy" per CRD (the image has no jq); a CRD without a conversion
+# block reads as None, which is also what the API server defaults it to.
+assert_no_conversion_webhooks() {
+  local listing checked webhooks n
+  listing="$(kc get crd -o go-template='{{range .items}}{{.metadata.name}} {{with .spec.conversion}}{{.strategy}}{{else}}None{{end}}{{"\n"}}{{end}}')" \
+    || fail "could not list the installed CRDs to read their conversion strategy"
+  checked="$(printf '%s\n' "${listing}" | grep -E '(railway|digitalocean|\.kubernetes|\.helm)\.(m\.)?crossplane\.io ' || true)"
+  n="$(printf '%s\n' "${checked}" | grep -c . || true)"
+  webhooks="$(printf '%s\n' "${checked}" | awk '$2=="Webhook"{print $1}' | tr '\n' ' ')"
+  [ -z "${webhooks}" ] || fail "CRD(s) ${webhooks}still route conversions to a webhook (spec.conversion.strategy Webhook) with CP_ENABLE_WEBHOOKS=false: no webhook server answers here, so every request for a non-storage version of that kind would be refused. The strip in apply_crd_dir missed the stanza; check that the file writes it as a 2-space 'conversion:' key under spec, or set CP_ENABLE_WEBHOOKS=true and serve the webhook"
+  log "conversion strategy checked on ${n} provider CRD(s): none routes conversions to a webhook (CP_ENABLE_WEBHOOKS=false; the stanza is stripped on the way in, the files on disk are unchanged)"
 }
 
 apply_crds() {
@@ -1544,7 +1559,8 @@ apply_crds() {
   [ "${CP_ENABLE_WEBHOOKS}" != "true" ] || mode=""
   IFS=':' read -ra dirs <<< "${CP_CRD_DIRS}"
   for d in "${dirs[@]}"; do apply_crd_dir "$d" "${mode}"; done
-  [ "${mode}" != "strip" ] || log "conversion webhook stanza removed from ${CRD_CONVERSION_STRIPPED} CRD(s) before applying (CP_ENABLE_WEBHOOKS=false; the files on disk are unchanged)"
+  # What the API server holds is the proof, not what was stripped on the way.
+  [ "${mode}" != "strip" ] || assert_no_conversion_webhooks
 
   # Both API groups: the legacy cluster-scoped railway.crossplane.io and the
   # namespaced railway.m.crossplane.io, whose ClusterProviderConfig
@@ -1898,17 +1914,21 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# Step 6b: compositions
+# Step 11: compositions
 #
 # The plane's own product API: the XRDs and Compositions under
-# CP_COMPOSITIONS_DIR (group platform.railway.crossplane.io), applied after the
-# functions are registered so every pipeline step already resolves to a
-# FunctionRevision with the composition capability (otherwise the
-# CompositionRevision would sit at ValidPipeline=False until the next
-# reconcile). Gated on every XRD in the dir being Established: that is when
-# Crossplane has created the composite CRD and an XR of that kind can be
-# created at all. The managed resources an XR composes wait for their
-# provider, which starts in the steps after this one.
+# CP_COMPOSITIONS_DIR (group platform.railway.crossplane.io). Last, after every
+# provider is up: nothing in it needs them, and a product-API typo must not
+# take the plane down; the harness's XRD and ValidPipeline checks catch
+# regressions. So every failure in here (a missing dir, a rejected apply, an
+# XRD not Established within 120 s) is a WARNING that names the fix, the
+# function returns 0, and COMPOSITIONS_STATUS carries the outcome to the UP
+# banner. Implicit dependency: register_functions has run, so every pipeline
+# step already resolves to a FunctionRevision with the composition capability
+# (otherwise the CompositionRevision would sit at ValidPipeline=False until
+# the next reconcile). Established is when Crossplane has created the
+# composite CRD and an XR of that kind can be created at all; the gate is a
+# local loop rather than wait_ready, which calls fail on timeout.
 # ------------------------------------------------------------------------------
 xrd_established() {
   kc get compositeresourcedefinitions.apiextensions.crossplane.io "$1" \
@@ -1916,27 +1936,47 @@ xrd_established() {
     | grep -q True
 }
 
+COMPOSITIONS_STATUS="WARNING: not applied (see log)"
 apply_compositions() {
   if [ -z "${CP_COMPOSITIONS_DIR}" ]; then
+    COMPOSITIONS_STATUS="none (CP_COMPOSITIONS_DIR empty)"
     log "compositions disabled (CP_COMPOSITIONS_DIR empty)"
     return 0
   fi
-  [ -d "${CP_COMPOSITIONS_DIR}" ] || fail "compositions dir ${CP_COMPOSITIONS_DIR} does not exist (CP_COMPOSITIONS_DIR; set it to the empty string to run without the product API)"
+  if [ ! -d "${CP_COMPOSITIONS_DIR}" ]; then
+    log "WARNING: compositions dir ${CP_COMPOSITIONS_DIR} does not exist, so the product API is not installed; ship the dir in the image or point CP_COMPOSITIONS_DIR at it (or set it to the empty string to run without the product API)"
+    return 0
+  fi
   log "applying compositions from ${CP_COMPOSITIONS_DIR}"
   # Server-side apply so a reboot re-asserts the same objects; -o name gives
   # the applied list, from which the XRDs to gate on are taken. Only stdout is
   # captured: kubectl's diagnostics reach the log, so a bad manifest says
   # which one.
   local applied
-  applied="$(kc apply --server-side --force-conflicts -R -f "${CP_COMPOSITIONS_DIR}" -o name)" \
-    || fail "could not apply the compositions from ${CP_COMPOSITIONS_DIR}"
-  [ -n "${applied}" ] || fail "no object was applied from ${CP_COMPOSITIONS_DIR} (no .yaml/.yml/.json file under it?)"
+  if ! applied="$(kc apply --server-side --force-conflicts -R -f "${CP_COMPOSITIONS_DIR}" -o name)"; then
+    log "WARNING: could not apply the compositions from ${CP_COMPOSITIONS_DIR}, so the product API is missing or stale; kubectl's diagnostics above name the manifest. Fix it and redeploy, or apply the dir by hand with the external kubeconfig"
+    return 0
+  fi
+  if [ -z "${applied}" ]; then
+    log "WARNING: no object was applied from ${CP_COMPOSITIONS_DIR} (no .yaml/.yml/.json file under it?), so the product API is not installed; add the XRDs and Compositions there, or set CP_COMPOSITIONS_DIR to the empty string"
+    return 0
+  fi
   local -a xrds=()
   mapfile -t xrds < <(printf '%s\n' "${applied}" | awk -F/ '$1=="compositeresourcedefinition.apiextensions.crossplane.io"{print $2}')
-  local x
+  local x t
   for x in ${xrds[@]+"${xrds[@]}"}; do
-    wait_ready "XRD ${x} established" 120 xrd_established "${x}"
+    log "waiting for XRD ${x} established (timeout 120s)"
+    for (( t=0; t<120; t++ )); do
+      xrd_established "${x}" && break
+      sleep 1
+    done
+    if ! xrd_established "${x}"; then
+      log "WARNING: XRD ${x} did not become Established within 120s, so no XR of that kind can be created yet; see its status.conditions (kubectl describe xrd ${x}) and ${CP_LOG_DIR}/crossplane.log. Fix the XRD and redeploy; Crossplane keeps reconciling it meanwhile"
+      return 0
+    fi
+    log "READY: XRD ${x} established"
   done
+  COMPOSITIONS_STATUS="applied"
   log "compositions applied ($(printf '%s\n' "${applied}" | wc -l | tr -d ' ') object(s), ${#xrds[@]} XRD(s)): $(printf '%s\n' "${applied}" | tr '\n' ' ')"
 }
 
@@ -2067,6 +2107,7 @@ write_digitalocean_credentials() {
 }
 
 start_provider() {
+  require_binary provider "provider-upjet-railway (this repository's own provider, cmd/provider)"
   mkdir -p "${CP_HOME}/tf" "${CP_HOME}/cache/tf-plugins"
   start_bg provider-upjet-railway env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
@@ -2085,26 +2126,16 @@ start_provider() {
       ${CP_PROVIDER_ARGS}
 
   # The provider exposes no health probe endpoint, so readiness has to come off
-  # the metrics server: it only starts serving once mgr.Start() has brought the
-  # caches up. (Note the flags: kingpin rejects `--leader-election=false` with
+  # the metrics server (wait_controllers): it only starts serving once
+  # mgr.Start() has brought the caches up, and the per-controller worker
+  # gauges it then registers are what "the controllers are actually running"
+  # looks like from outside. Log-scraping is not an option: without --debug
+  # the provider installs a no-op controller-runtime logger and prints nothing
+  # at all. (Note the flags: kingpin rejects `--leader-election=false` with
   # "unexpected false" -- the negative form is `--no-leader-election`. And
   # --certs-dir defaults to /tls/server, so it must be blanked explicitly or
   # the provider tries to serve webhooks from a directory that does not exist.)
-  wait_ready "provider metrics endpoint" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_PROVIDER_METRICS_PORT}/metrics"
-
-  # Then wait for the per-controller worker gauges to be registered, which is
-  # what "the controllers are actually running" looks like from outside.
-  # Log-scraping is not an option: without --debug the provider installs a
-  # no-op controller-runtime logger and prints nothing at all.
-  wait_ready "provider controllers running" 120 bash -c \
-    "curl -fsS 'http://127.0.0.1:${CP_PROVIDER_METRICS_PORT}/metrics' \
-       | grep -q '^controller_runtime_active_workers.*railway'"
-
-  local n
-  n="$(curl -fsS "http://127.0.0.1:${CP_PROVIDER_METRICS_PORT}/metrics" \
-       | grep -c '^controller_runtime_active_workers.*railway' || true)"
-  log "provider controllers registered: ${n}"
+  wait_controllers provider-upjet-railway "${CP_PROVIDER_METRICS_PORT}" railway
 }
 
 # ------------------------------------------------------------------------------
@@ -2153,7 +2184,7 @@ wait_controllers() {
 # /tls/server and is blanked so StartWebhooks is false and no webhook server
 # is constructed; --metrics-bind-address defaults to :8080 (all interfaces,
 # and Crossplane's port) and is moved to loopback.
-start_digitalocean_provider() {
+start_provider_digitalocean() {
   require_binary provider-upjet-digitalocean "provider-upjet-digitalocean (its Terraform provider, digitalocean/digitalocean ${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}, goes into the mirror)"
   mkdir -p "${CP_HOME}/tf-digitalocean" "${CP_HOME}/cache/tf-plugins-digitalocean"
   start_bg provider-upjet-digitalocean env \
@@ -2166,11 +2197,11 @@ start_digitalocean_provider() {
     TERRAFORM_PROVIDER_SOURCE="${TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE}" \
     TERRAFORM_PROVIDER_VERSION="${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}" \
     "${CP_BIN_DIR}/provider-upjet-digitalocean" \
-      --metrics-bind-address "127.0.0.1:${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT}" \
+      --metrics-bind-address "127.0.0.1:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}" \
       --certs-dir="" \
       ${CP_DEBUG:+--debug} \
-      ${CP_DIGITALOCEAN_PROVIDER_ARGS}
-  wait_controllers provider-upjet-digitalocean "${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT}" digitalocean
+      ${CP_PROVIDER_DIGITALOCEAN_ARGS}
+  wait_controllers provider-upjet-digitalocean "${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}" digitalocean
 }
 
 # Step 9: provider-kubernetes (v1.4.1). Flags as in its cmd/provider/main.go:
@@ -2309,13 +2340,14 @@ main() {
   # costs Crossplane a few failed dials while it is itself being stopped.
   start_functions
   register_functions
-  apply_compositions
   write_railway_credentials "${railway_token}"
   start_provider
   write_digitalocean_credentials "${digitalocean_token}"
-  start_digitalocean_provider
+  start_provider_digitalocean
   start_provider_kubernetes
   start_provider_helm
+  # Last, and non-fatal: see the step 11 comment.
+  apply_compositions
 
   log "=============================================================="
   log "control plane UP"
@@ -2334,12 +2366,8 @@ main() {
   else
     log "  functions:             none (CP_FUNCTIONS empty)"
   fi
-  log "  providers:             provider-upjet-railway metrics :${CP_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CP_DIGITALOCEAN_PROVIDER_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CP_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CP_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT} webhook :${CP_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
-  if [ -z "${CP_COMPOSITIONS_DIR}" ]; then
-    log "  compositions:          none (CP_COMPOSITIONS_DIR empty)"
-  else
-    log "  compositions:          ${CP_COMPOSITIONS_DIR}"
-  fi
+  log "  providers:             provider-upjet-railway metrics :${CP_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CP_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CP_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT} webhook :${CP_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
+  log "  compositions:          ${COMPOSITIONS_STATUS}"
   # The token is a cluster-admin credential and this log stream is usually the
   # platform's deploy log, so print it only when explicitly asked. It is always
   # in the token kubeconfig above and in ${CP_PKI_DIR}/tokens.csv.

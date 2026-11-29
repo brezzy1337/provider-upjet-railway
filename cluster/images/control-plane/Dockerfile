@@ -342,7 +342,11 @@ RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_S
 # loopback only, for Crossplane core in this same container; not exposed.
 # Neither are the other providers' metrics and health ports (8091-8095 by
 # default: provider-upjet-digitalocean metrics, provider-kubernetes metrics and
-# health, provider-helm metrics and health), all bound to loopback.
+# health, provider-helm metrics and health), all bound to loopback. The one
+# exception is provider-helm's conversion webhook (CP_PROVIDER_HELM_WEBHOOK_PORT,
+# 9444), which its v1.5.0 binary binds on all interfaces with no way to turn it
+# off; nothing routes to it and it is deliberately not exposed (control-plane.sh,
+# start_provider_helm).
 EXPOSE 6443 8080 8081 8090
 
 ENTRYPOINT ["/usr/local/bin/control-plane.sh"]
