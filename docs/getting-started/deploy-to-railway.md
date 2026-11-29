@@ -1,7 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-11-26 (the drain window is 70 s now that composition functions run in the
-container, and the two deploys of that day are noted under Later deploys); otherwise written after
+_Last updated 2026-11-28 (the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
+three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
+functions and the two deploys of that day are noted under Later deploys); otherwise written after
 the first deploy, 2026-11-25. The deploy and the `Project` smoke test over the
 internet passed that day (the [2026-11-25 report](../reports/2026-11-25.md) has every number);
 what the page states about Railway's behaviour was observed on it, read from the service's own
@@ -10,7 +11,7 @@ configuration, or carries the date it was checked in Railway's documentation, un
 
 The control plane is one Railway service built from this repository's Dockerfile, with one volume
 and one TCP proxy. Everything the service needs to know about its network, Railway tells it; the
-only secrets a person supplies are two, plus three ordinary settings.
+only secrets a person supplies are three, plus three ordinary settings.
 
 ## What the service needs
 
@@ -21,7 +22,8 @@ only secrets a person supplies are two, plus three ordinary settings.
 | TCP proxy | application port `6443`, created **before the first deploy** | the API server serves its own TLS; Railway assigns the public `domain:port` |
 | `RAILWAY_TOKEN` | a Railway workspace (team) or account token, **sealed** | see [Authentication](authentication.md); project tokens are rejected |
 | `CP_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes every Secret in etcd unreadable |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `70` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 7 components x `CP_SHUTDOWN_TIMEOUT` 10 s = 70 s (five core processes plus one per composition function in `CP_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` |
+| `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes `kubernetes:create`, `kubernetes:read`, `kubernetes:update`, `kubernetes:delete`, `kubernetes:access_cluster`, `regions:read`, `sizes:read`, `vpc:read`, 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CP_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CP_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and is still at 70, to be raised to 100 before the next deploy (the supervisor warns `100 is recommended` otherwise) |
 | `CP_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
@@ -62,12 +64,12 @@ and service that already existed, so `init` and `add` were not run; the volume w
 railway init --name crossplane-control-plane
 railway add --service control-plane \
   --variables RAILWAY_DOCKERFILE_PATH=cluster/images/control-plane/Dockerfile \
-  --variables RAILWAY_DEPLOYMENT_DRAINING_SECONDS=70
+  --variables RAILWAY_DEPLOYMENT_DRAINING_SECONDS=100
 railway volume add --service control-plane --mount-path /var/lib/control-plane/state
 railway tcp-proxy create --service control-plane --port 6443
 ```
 
-Set the two secrets in the dashboard (service, Variables, add, then seal them). Generate the key
+Set the three secrets in the dashboard (service, Variables, add, then seal them). Generate the key
 locally and paste it; a `railway variable set` on a command line would put it in the process list
 and shell history, and a variable created by the CLI is not sealed until sealed in the dashboard.
 Paste the token alone: a current Railway token is not a UUID and contains underscores, and the image
@@ -76,8 +78,8 @@ in a password manager. Never paste `railway logs` or `railway variable list` out
 Two things seen on the first deploy: a variable edited or deleted, by the dashboard or the CLI, did
 not redeploy the service by itself (`railway service redeploy --yes` reuses the built image and
 takes about a minute to a running container), and a `railway ssh` shell receives every service
-variable, sealed ones included, in its environment, so SSH access to the service is access to both
-secrets.
+variable, sealed ones included, in its environment, so SSH access to the service is access to all
+three secrets.
 
 Deploy the working tree from a clean, committed checkout, so the deployed code is a known commit
 (the build compiles Crossplane, the provider and the patched Terraform provider from source; the
@@ -145,7 +147,9 @@ functions READY on 127.0.0.1:9450 and 9451 and no drain warning with
 `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` at 70. Those numbers were taken before the review fixes of
 the same PR (root CA key removal, the registration prune, the boot validation); the fixes first
 ran on Railway in deployment `48536ea7` on 2026-11-28, 14 s boot again
-([2026-11-28 report](../reports/2026-11-28.md)).
+([2026-11-28 report](../reports/2026-11-28.md)). A Railway boot after the Phase 3 item 2 change
+(three more providers, 201 CRDs applied at boot) is unmeasured; on the harness that boot took 59 s
+on the fix-round run of 2026-11-28, so expect a longer boot than 14 s on the next deploy.
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at

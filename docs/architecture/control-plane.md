@@ -3,7 +3,10 @@
 This provider is one part of a larger system. The goal is a **Crossplane control plane that runs on
 Railway** and provisions Kubernetes clusters on DigitalOcean, AWS and GCP. A user applies a
 cloud-agnostic `KubernetesCluster` object (a namespaced Crossplane 2.x composite resource); a Composition picks the DOKS, EKS or GKE implementation; the
-new cluster's kubeconfig comes back as a Crossplane connection secret. The workloads those clusters
+new cluster's kubeconfig comes back in one Secret, written by the cloud's Crossplane provider and
+named by the object's `spec.connectionSecretName` (see [Cloud and target-cluster
+providers](#cloud-and-target-cluster-providers) for why it is not a Crossplane connection secret of
+the composite itself). The workloads those clusters
 exist for are [Hermes](https://hermes-agent.nousresearch.com) AI agent instances (one long-running
 gateway process per agent, persistent volume, a model-provider key and channel tokens as Secrets,
 expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), reached from the user's Railway-hosted application. A later
@@ -34,7 +37,13 @@ processes:
 | `kube-controller-manager` | Only node-independent controllers: garbage collector, namespace, service accounts, resource quota, TTL |
 | `crossplane core`         | XRDs and Compositions, started with `--package-runtime=External`    |
 | Composition functions     | `function-go-templating` and `function-auto-ready`, gRPC servers on loopback behind mTLS from Crossplane's root CA, started after `crossplane core` so that Crossplane owns metrics port 8080 (see [Composition functions](#composition-functions)) |
-| Providers                 | This one and, later, the cloud providers, each a binary plus its CRDs applied at boot |
+| `provider-upjet-railway`  | This repository's provider, the patched Terraform provider in the image's mirror underneath; its CRDs applied at boot |
+| `provider-upjet-digitalocean` | `crossplane-contrib/provider-upjet-digitalocean` v1.0.2, Terraform CLI mode against `digitalocean/digitalocean` 2.79.0 in the same mirror; the DOKS `Cluster` behind the `KubernetesCluster` Composition (see [Cloud and target-cluster providers](#cloud-and-target-cluster-providers)) |
+| `provider-kubernetes`     | v1.4.1, `Object`s in the clusters the plane provisions; watches off, webhook off |
+| `provider-helm`           | v1.5.0, `Release`s in those clusters; its conversion webhook cannot be turned off and binds one port on all interfaces that nothing routes to (a recorded limit, same section) |
+
+Four providers and two functions: every provider is a binary plus its CRDs applied at boot, pinned
+by tag and commit, built from source in the image and by the harness.
 
 There are no kubelets and no scheduler because nothing here runs pods: providers reconcile objects
 straight into cloud APIs. That is also why providers and composition functions run as processes
@@ -54,8 +63,9 @@ component starts (see Secrets, audit and credential lifetimes). Nothing is baked
 
 **Keep the API server small.** Use family providers, never monoliths: `provider-aws-eks` plus
 `provider-aws-ec2` plus `provider-aws-iam`, `provider-gcp-container` plus `provider-gcp-compute`, and
-`crossplane-contrib/provider-digitalocean` (its maintenance status needs checking). Budget 2–4 GB of
-RAM once AWS is in.
+for DigitalOcean `crossplane-contrib/provider-upjet-digitalocean` (the hand-written
+`provider-digitalocean` is archived; the Upjet one has no family split and brings 141 CRDs, which is
+most of the 201 the plane now applies at boot). Budget 2–4 GB of RAM once AWS is in.
 
 ## What Phase 1 proved
 
@@ -91,7 +101,11 @@ has run on Railway since 2026-11-25 with the smoke test passed over the internet
 ([runbook](../getting-started/deploy-to-railway.md)); Phase 3 is under way: its first item,
 composition functions as supervised processes, is done on the harness and on Railway (2026-11-26,
 [report](../reports/2026-11-26.md): a Composition composed a `Project` on the live plane over the
-internet), and DigitalOcean and the `Workload` catalogue follow; EKS and GKE follow in Phase 4.
+internet); its second item, the DigitalOcean provider with provider-kubernetes and provider-helm as
+supervised processes and the `KubernetesCluster` API, is built and proven on the harness with a fake
+token (2026-11-28, [report](../reports/2026-11-28.md); see [Cloud and target-cluster
+providers](#cloud-and-target-cluster-providers)) and waits for a real token for the live cluster
+proof; the `Workload` catalogue follows; EKS and GKE follow in Phase 4.
 
 ## The state root
 
@@ -165,7 +179,7 @@ stdout instead for a platform log drain to keep (D6).
 in the exported kubeconfig: valid `CP_CLIENT_CERT_DAYS` (default 90), reissued at boot once less than
 half that remains or if it outlives the policy, so a kubeconfig handed to a person expires within 90
 days and a restart past the midpoint hands out a renewed one. The in-container clients (the
-supervisor, Crossplane, the provider, the controller manager) use separate `admin-internal` and
+supervisor, Crossplane, the four providers, the controller manager) use separate `admin-internal` and
 `controller-manager` certificates that are minted fresh on every boot with a long lifetime
 (`CP_INTERNAL_CERT_DAYS`) and never leave the container, so a long-running container cannot lose its
 own credentials. An hourly watchdog restarts the container if any in-container certificate or the
@@ -183,32 +197,53 @@ revocation path, so `CP_ADMIN_TOKEN_ENABLED` is `false` in the image: no token f
 API server, no token kubeconfig is written, and a token file left by an earlier boot is removed. The
 native harness keeps it on. When on, `CP_ADMIN_TOKEN` rotates it as described above.
 
-**The Railway token.** `RAILWAY_TOKEN` is read once before any component starts, right after the
+**The provider tokens.** Two cloud tokens reach the plane, `RAILWAY_TOKEN` (a Railway workspace or
+account token) and, since Phase 3 item 2, `DIGITALOCEAN_TOKEN` (a DigitalOcean personal access token
+with custom scopes), and both go down one path (`take_token` and `write_token_credentials` in the
+supervisor). Each is read once before any component starts, right after the
 privilege drop: leading and trailing whitespace is dropped, anything else outside `[A-Za-z0-9._-]`
 (interior whitespace included) is refused with a fatal error that does not echo the value, and the
 variable is removed from the environment, so etcd, the API server, the controller manager,
-Crossplane, the provider and the terraform processes it forks never inherit it (B4). Refusal is
+Crossplane, the providers and the terraform processes they fork never inherit it (B4). Refusal is
 fail-fast: a malformed value stops the boot, and on Railway that means a restart loop until the
-variable is fixed, the same trade as `CP_ENCRYPTION_KEY`. The `railway-creds` Secret is built from
-the value by a builtin `printf` piped into `kubectl create secret --from-file=credentials=/dev/stdin`
-and written with server-side apply, so the token is on no command line, in no file, and not
-duplicated into a last-applied-configuration annotation; the character check is what makes the
-hand-built JSON safe (the image has no `jq`); the set is deliberately wider than any one token
-format (see [Authentication](../getting-started/authentication.md)). kubectl's diagnostics on a
-failed write are logged
-with the token and its base64 form masked. A boot without a token warns and leaves any Secret from
-an earlier boot in place.
+variable is fixed, the same trade as `CP_ENCRYPTION_KEY`. The credentials Secret (`railway-creds`,
+`digitalocean-creds`; key `credentials`, JSON `{"token":"..."}`, which both Upjet providers read) is
+built from the value by a builtin `printf` piped into `kubectl create secret
+--from-file=credentials=/dev/stdin` and written with server-side apply, so the token is on no
+command line, in no file, and not duplicated into a last-applied-configuration annotation; the
+character check is what makes the hand-built JSON safe (the image has no `jq`); the set is
+deliberately wider than any one token format (see
+[Authentication](../getting-started/authentication.md)). From the Secret the supervisor writes a
+legacy `ProviderConfig/default` and a namespaced `ClusterProviderConfig/default` for each provider
+(`railway.crossplane.io/v1beta1` and `railway.m.crossplane.io/v1beta1`;
+`digitalocean.crossplane.io/v1beta1` and `digitalocean.m.crossplane.io/v1beta1`). kubectl's
+diagnostics on a failed write are logged with the token and its base64 form masked. A boot without
+one of the tokens warns, naming the variable, and leaves any Secret from an earlier boot in place.
 
-Two copies of the token remain and are accepted. The root phase's short-lived helpers (`find`,
+Two copies of each token remain and are accepted. The root phase's short-lived helpers (`find`,
 `chown`, `su-exec`) run before the drop and inherit it; they run as root, which can read anything
 anyway. And bash's `unset` does not scrub a process's own exec-time environment block, so
 `/proc/<supervisor pid>/environ` holds the token for the life of the container. Every process in
 the container runs as the same uid and can read the cluster-admin kubeconfig, and with it the Secret,
 so that copy gives a same-uid process no extra reach. The justification is the single-uid model: if
-the provider ever gets its own uid, or etcd client authentication separates privileges, scrub it, which
-takes a re-exec of the supervisor with the token handed over on a pipe. The harness pins the residual
+a provider ever gets its own uid, or etcd client authentication separates privileges, scrub it, which
+takes a re-exec of the supervisor with the tokens handed over on a pipe. The harness pins the residual
 with a positive control, so closing it without updating this page fails `verify`. The `verify`
-checks for all of this run when it is given the same `RAILWAY_TOKEN` as `up`.
+checks for all of this run, for each token, when it is given the same `RAILWAY_TOKEN` and
+`DIGITALOCEAN_TOKEN` as `up` (`hack/native-cluster-from-files.sh` hands all three secrets over from
+files); the check that no component carries the variable runs regardless.
+
+**One identity for every provider.** The four supervised providers run as the same uid and start
+with the same cluster-admin kubeconfig (`admin-internal`), so each can read every Secret on the
+plane and every file the others own. A compromise of any one of them, and the patched Railway
+Terraform provider is the weakest link (a community binary carrying a local patch, driven by
+Terraform with the token in its configuration), therefore exposes both cloud tokens, the other
+providers' Terraform state and workspaces under `${CP_HOME}/tf*`, and every DOKS kubeconfig the
+plane holds (see [Cloud and target-cluster providers](#cloud-and-target-cluster-providers)). The
+single-uid model is what Phase 2 accepted for one provider; with four it is a recorded risk, and
+narrower per-provider identities (a client certificate plus a Role per provider, or separate uids
+with the uid split described under etcd client authentication below) are a follow-up, raised by the
+security lens of the Phase 3 item 2 review.
 
 **etcd client authentication.** Both of etcd's loopback listeners, client and peer, take TLS only
 and demand a client certificate signed by a CA of its own, `pki/etcd-ca`, which signs nothing else:
@@ -243,7 +278,8 @@ v0.13.3 and `function-auto-ready` v0.7.4, pinned by tag and by commit in the Doc
 in the Makefile, which the harness reads; the build and the harness fail when the tag no longer
 resolves to the pinned commit (see [The control-plane
 image](control-plane-image.md#keeping-the-dockerfile-portable)). Both modules require Go 1.26.11,
-which moved the image's Go pin.
+which moved the image's Go pin at the time (it is 1.27.4 since item 2; see [Cloud and
+target-cluster providers](#cloud-and-target-cluster-providers)).
 
 **Processes and ports.** `CP_FUNCTIONS` (default `function-go-templating function-auto-ready`)
 names the functions, each a binary of that name under `CP_BIN_DIR`; the first listens on
@@ -317,17 +353,24 @@ by this name (`functionRef.name`), so the names in `CP_FUNCTIONS` are part of th
 
 **Validation at boot.** Before anything starts, `CP_FUNCTIONS` is checked and a bad list is fatal
 with a message naming the fix: a name that is not a DNS label; a name listed twice (the second
-registration would silently win); a name equal to a core component (`etcd`, `kube-apiserver`,
-`kube-controller-manager`, `crossplane`, `provider-upjet-railway`), since the name is also the log
-file, the supervised-process name and the `GOMEMLIMIT` component; and a function port range
+registration would silently win); a name equal to one of the eight core components (`etcd`,
+`kube-apiserver`, `kube-controller-manager`, `crossplane`, `provider-upjet-railway`,
+`provider-upjet-digitalocean`, `provider-kubernetes`, `provider-helm`), since the name is also the
+log file, the supervised-process name and the `GOMEMLIMIT` component; and a function port range
 (`CP_FUNCTION_PORT_BASE` plus one port per entry) that overlaps any port the plane itself listens
 on: `CP_APISERVER_PORT`, etcd's client and peer ports, `CP_KCM_PORT`, Crossplane's metrics, health
-and webhook ports, and the provider's metrics port. Without the last check a function that lost
-the race for, say, 8080 would die before readiness and fail the boot with a less direct message.
+and webhook ports, the Railway provider's metrics port, and the three other providers' metrics,
+health and webhook ports (8091 to 8095 and 9444 in the image). Without the last check a function
+that lost the race for, say, 8080 would die before readiness and fail the boot with a less direct
+message.
 
-**Order and drain.** The boot order is etcd, kube-apiserver, kube-controller-manager, CRDs,
-`crossplane core start`, the functions, the provider: the functions are step 6, after Crossplane
-core (step 5), and deliberately not before it. function-sdk-go v0.7.1 (`Serve` in `sdk.go`) starts a
+**Order and drain.** The boot order is etcd (1), kube-apiserver (2), kube-controller-manager (3),
+CRDs (4, the four providers' directories), `crossplane core start` (5), the functions (6), the
+Railway credentials and provider (7), the DigitalOcean credentials and provider (8),
+provider-kubernetes (9), provider-helm (10), and last the plane's own XRDs and Compositions (11; a
+failure there is a warning, not a fatal, see [Cloud and target-cluster
+providers](#cloud-and-target-cluster-providers)): the functions are step 6, after
+Crossplane core (step 5), and deliberately not before it. function-sdk-go v0.7.1 (`Serve` in `sdk.go`) starts a
 Prometheus metrics server on `DefaultMetricsAddress = ":8080"` in every function, on all interfaces,
 with no flag or environment variable in either function's CLI to move or disable it, and it ignores
 a failed bind (`_ = metricsServer.ListenAndServe() // Ignore errors`). Crossplane core's metrics
@@ -351,20 +394,25 @@ The clean long-term fix stays a small upstream patch adding `--metrics-address` 
 carried like `hack/upstream/`.
 
 **Drain.** Shutdown is reverse start
-order, so the functions stop before Crossplane, which costs Crossplane a few failed dials while it is
-itself stopping. With two functions the plane has seven components and the worst-case shutdown is
-7 x `CP_SHUTDOWN_TIMEOUT` = 70 s; the supervisor's Railway warning says `70 is recommended ...
-worst case 7 components x CP_SHUTDOWN_TIMEOUT 10 s`, and the live service's
-`RAILWAY_DEPLOYMENT_DRAINING_SECONDS` was raised from 60 to 70 on 2026-11-26
-([runbook](../getting-started/deploy-to-railway.md)).
+order, so the three providers of item 2 stop first, then the functions before Crossplane, which costs
+Crossplane a few failed dials while it is itself stopping. With eight core processes and two
+functions the plane has ten components (`COMPONENT_COUNT` = 8 + the functions) and the worst-case
+shutdown is 10 x `CP_SHUTDOWN_TIMEOUT` = 100 s; the supervisor's Railway warning says `100 is
+recommended ... worst case 10 components x CP_SHUTDOWN_TIMEOUT 10 s`. The live service's
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS` is still 70 (raised from 60 on 2026-11-26) and must be raised
+to 100 before the next deploy ([runbook](../getting-started/deploy-to-railway.md)). A clean stop of
+the original five core processes took 7 s and a function stops at once; the stop time of the three
+new providers is not measured yet.
 
 **Memory.** Every name in `CP_FUNCTIONS` gets a 3% `GOMEMLIMIT` share (membership in the list,
 not a `function-` prefix, decides what a function is; `CP_GOMEMLIMIT_PCT_<NAME>` overrides one
-share), which brings the total to 91% with the default two; five functions reach exactly 100% and a
-sixth fails the boot, since the shares would promise more than the container has. When the
+share), which brings the total to 94% with the default two on top of the eight core processes' 88%
+(the shares were re-cut for item 2; the table is under [Capacity](#capacity-etcd-quota-snapshots-and-memory)); four functions reach exactly 100% and a
+fifth fails the boot, since the shares would promise more than the container has. When the
 container's limit is known, a function whose share comes to under 64 MiB gets a boot warning that
-names `CP_GOMEMLIMIT_PCT_<NAME>` as the knob: a function idles at about 30 MiB RSS (measured on the
-harness; the per-process numbers are in the [2026-11-26 report](../reports/2026-11-26.md)), and a
+names `CP_GOMEMLIMIT_PCT_<NAME>` as the knob: a function idles at about 30 MiB RSS (34 MiB each on
+the harness run of 2026-11-28; the per-process numbers are in the [2026-11-26
+report](../reports/2026-11-26.md) and the [2026-11-28 report](../reports/2026-11-28.md)), and a
 limit below twice that leaves its GC collecting continuously. A warning, not a failure: the
 function still works, only slower, and the fix is a bigger container.
 
@@ -383,7 +431,8 @@ bind on :8080 as a no-op, because an SDK that made it fatal would break the star
 the name to `CP_FUNCTIONS`, and refer to it from
 a Composition by that name. A listed name without an executable fails the boot with the two ways
 out named. Keep the count low: each function is a process with a port, a certificate, a GOMEMLIMIT
-share and 10 s of worst-case drain.
+share and 10 s of worst-case drain, and with the eight core processes at 88% of the memory, four
+functions reach exactly 100% and a fifth fails the boot.
 
 The harness proves the whole path through the fixture under `hack/fixtures/functions-spike/` (a
 harness fixture, not a product API): the XRD `xspikes.harness.railway.crossplane.io` (kind
@@ -395,6 +444,183 @@ through function-go-templating, `ready` through function-auto-ready). The defaul
 and deleting the XR removes the ConfigMap; nothing leaves the local API server. The second,
 `xspike-railway-project`, renders a Railway `Project` and runs only with `VERIFY_LIVE_RAILWAY=1`,
 because it creates and deletes a real Railway project; without it, that path is one SKIP line.
+
+## Cloud and target-cluster providers
+
+Phase 3 item 2 (built and proven on the harness 2026-11-28, the [report](../reports/2026-11-28.md)
+has the runs; the live DOKS cluster is not created yet) adds three providers beside this
+repository's own: `crossplane-contrib/provider-upjet-digitalocean` v1.0.2, which creates the DOKS
+cluster, and `provider-kubernetes` v1.4.1 and `provider-helm` v1.5.0, which will put `Object`s and
+`Release`s into the clusters it creates (the `Workload` XRD, item 3). They are supervised processes
+for the same reason the Railway provider and the functions are: a provider is distributed as an
+xpkg for the package manager to run as a Deployment, and nothing here can schedule one. Each is
+built from source in the image (`providers-build` stage) and by the harness (`build`), as `go
+build ./cmd/provider` at the tag's root, with the binary named after the supervisor's component
+(`provider-upjet-digitalocean`, `provider-kubernetes`, `provider-helm`), and its CRDs are copied
+from `package/crds/` of the same tree.
+
+**Pins.** Each provider is pinned by tag and by commit in the Dockerfile `ARG`s and the Makefile
+(`PROVIDER_UPJET_DIGITALOCEAN_VERSION` and `_COMMIT`, `PROVIDER_KUBERNETES_*`, `PROVIDER_HELM_*`),
+which the harness reads; the clone is `--depth 1 --branch v<tag>` and the build fails when `HEAD` is
+not the pinned commit, as for the functions. The Terraform provider behind the DigitalOcean one is
+pinned the same way (`TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE` `digitalocean/digitalocean`,
+`_VERSION` 2.79.0, `_COMMIT`), built from its tag unpatched in a `tfprovider-digitalocean-build`
+stage. provider-kubernetes declares `go 1.27.1` and provider-helm `go 1.27.2`, and
+`GOTOOLCHAIN=local` refuses to download a toolchain, so the image's `GO_VERSION` moved from 1.26.11
+to 1.27.4; everything else in the image compiles with it (this repository at 1.26.7, the functions at
+1.26.11, provider-upjet-digitalocean at 1.24.7). Crossplane core and the Railway Terraform provider
+still clone by tag alone; that gap stays open.
+
+**One Terraform, one mirror.** provider-upjet-digitalocean is an Upjet provider in Terraform CLI
+mode like this one: the same `terraform` 1.5.7 binary, the same CLI config (the mirror's `include
+= ["*/*"]` covers both provider namespaces), with `terraform-provider-digitalocean` 2.79.0 placed
+in the same filesystem mirror under `digitalocean/digitalocean`, so `terraform init` resolves it
+offline. Each Upjet provider gets its own plugin cache and `TMPDIR` (`tf-digitalocean/`,
+`cache/tf-plugins-digitalocean/` under `CP_HOME`), so their terraform processes never share a
+workspace tree. The provider takes its `--terraform-version`, `--terraform-provider-source` and
+`--terraform-provider-version` from the `TERRAFORM_*` variables the supervisor sets for it, its
+metrics are moved from the default `:8080` (all interfaces, and Crossplane's port) to
+`127.0.0.1:CP_PROVIDER_DIGITALOCEAN_METRICS_PORT` (8091; the harness uses 18091; extra flags go in
+`CP_PROVIDER_DIGITALOCEAN_ARGS`), and `--certs-dir=""` keeps its webhook server from being
+constructed (`start_provider_digitalocean`, step 8). The harness proves the mirror twice: `terraform
+mirror holds terraform-provider-digitalocean v2.79.0 (digitalocean/digitalocean)` and `terraform
+resolves the digitalocean/digitalocean mirror (offline install)`.
+
+**CRDs at boot.** Step 4 applies `CP_CRD_DIRS`, now four colon-separated directories (image
+defaults `crds/railway`, `crds/digitalocean`, `crds/kubernetes`, `crds/helm` under `CP_HOME`; each
+is required, a missing one fails the boot naming the variable), with server-side apply because
+several of the CRDs are too large for the last-applied-configuration annotation. On this tree the
+boot applies 201 CRDs, 180 of them provider CRDs (23 Railway, 141 DigitalOcean, 9
+provider-kubernetes, 7 provider-helm), and the step is why the harness boot went from about 22 s to
+70 s on the first run of 2026-11-28 (59 s on the fix-round run the same day). With webhooks off
+(`CP_ENABLE_WEBHOOKS=false`, the default) the `spec.conversion` stanza is removed from each CRD on
+the way to `kubectl` (the files on disk are untouched; `awk` drops the lines from the two-space
+`conversion:` key to the next key): provider-kubernetes ships `objects.kubernetes.crossplane.io`
+with `conversion: {strategy: Webhook, webhook: {clientConfig: {service: {path: /convert}}}}`, and a
+CRD applied with that stanza would route every conversion of the kind to a Service nothing backs, so
+the API server would refuse the request. Stripping it leaves Kubernetes's default `None` strategy,
+under which the API server serves every version of the kind from the stored object without
+converting any field. For `Object` that means the older `v1alpha1` version is served unconverted
+and is unsupported on this plane: use the storage version. The strip itself is not taken on trust:
+after applying, the supervisor reads back from the API server the conversion strategy of every CRD
+in the provider groups (`railway`, `digitalocean`, `.kubernetes` and `.helm`, each in its legacy and
+its `.m.` form; Crossplane's own groups are not matched) and fails the boot, naming the CRD, if any
+still reads `spec.conversion.strategy: Webhook` (`assert_no_conversion_webhooks`; the earlier
+file-count log line was only a count of what went in). The boot log then says `conversion strategy
+checked on 180 provider CRD(s): none routes conversions to a webhook`; with `CP_ENABLE_WEBHOOKS=true`
+the files go in as shipped and nothing is asserted. The harness checks the count per group against
+`package/crds/` of each pinned clone (`all <n> digitalocean.crossplane.io CRDs present
+(provider-upjet-digitalocean package/crds)` and the `.m.` twin, for each of the three providers) and
+the result of the strip: `objects.kubernetes.crossplane.io CRD has no webhook conversion (stanza
+stripped by the supervisor; strategy None or empty)`. Crossplane's own CRDs go through `crossplane
+core init` and are not touched.
+
+**Step 11, the plane's own API.** Last of all, once every provider is up, the supervisor applies,
+with server-side apply so a reboot re-asserts the same objects, every file under
+`CP_COMPOSITIONS_DIR` (default `${CP_HOME}/compositions`, filled in the image from the repository's
+`cluster/compositions/`; the harness points it at the checkout; set empty, the step is skipped and
+the boot log says so), then waits up to 120 s for each applied `CompositeResourceDefinition` to be
+`Established`. The step was 6b, before the providers and fatal, until the Phase 3 item 2 review: a
+product-API typo must not take the plane down, and nothing in the directory is needed by a provider,
+so every failure in the step (a missing directory, a rejected apply, an XRD not Established in time)
+is now a `WARNING` in the log that names the fix, and the `control plane UP` banner reads
+`compositions: WARNING: not applied (see log)` instead of `compositions: applied`; the harness's XRD
+`Established` and `ValidPipeline` checks catch a regression. The functions are registered by then,
+so every pipeline step already resolves to a FunctionRevision with the composition capability.
+Today the directory holds the product API in `cluster/compositions/kubernetescluster/`, whose
+[`README.md`](../../cluster/compositions/kubernetescluster/README.md) is the contract (every field,
+default and status): the XRD `kubernetesclusters.platform.railway.crossplane.io` (kind
+`KubernetesCluster`, `apiextensions.crossplane.io/v2`, namespaced, used directly with no claim,
+version `v1alpha1`, `defaultCompositionRef` `kubernetescluster-digitalocean`) and that Composition,
+whose `render` step (function-go-templating) emits one
+`kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster` with `destroyAllAssociatedResources:
+true` and `writeConnectionSecretToRef.name` set to the XR's `spec.connectionSecretName`, plus a
+status document (`kubeconfigSecretName`, `clusterId`, `endpoint`), and whose `ready` step is
+function-auto-ready. The namespaced group (`kubernetes.digitalocean.m.crossplane.io`) is what a
+Composition composes in Crossplane 2.x, as for the Railway `Project`.
+
+**Where the kubeconfig lands.** In one Secret, written by the DigitalOcean provider: the Cluster's
+`writeConnectionSecretToRef` names `spec.connectionSecretName` (default `<name>-kubeconfig`) in the
+XR's namespace, and the provider writes the Cluster's connection details there (Terraform's
+`kube_config` is a sensitive attribute, so Upjet keeps it out of `status.atProvider`; the key names,
+in Upjet's `attribute.<path>` form, are read off the first live run). The Composition reports the
+name in `status.kubeconfigSecretName` from the first reconcile, and that Secret is what the
+`Workload` Composition will read. The composite publishes no connection Secret of its own: a
+Crossplane 2.x namespaced XR has none (in Crossplane 2.2.1
+`internal/controller/apiextensions/definition/reconciler.go` wires the publisher for legacy XRDs
+only), so `spec.crossplane.writeConnectionSecretToRef` is accepted on a `KubernetesCluster` but
+dead. The first draft composed a second Secret, `<name>-cluster-kubeconfig` plus a copy, and the
+review removed it: a composed copy emitted `data: {}` on every pass in which the details were absent
+and its key names were unverified. The name is constrained at the API server: a DNS-1123 name
+(lower-case alphanumerics and hyphens, `pattern` `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, at most 253
+characters) and a CEL rule on the XRD's `spec` that refuses
+`digitalocean-creds` and `railway-creds`, the provider credentials Secrets, with
+`connectionSecretName must not name a provider credentials Secret`, so a `KubernetesCluster` in
+`crossplane-system` cannot overwrite them with a kubeconfig. The Secret is cluster-admin on the DOKS
+cluster: whoever can read Secrets in the XR's namespace holds it, so `KubernetesCluster` objects
+belong in a namespace platform admins own, never `crossplane-system`.
+
+**Credentials.** `DIGITALOCEAN_TOKEN` takes the B4 path of `RAILWAY_TOKEN` (see **The provider
+tokens** above): read and removed from the environment before anything starts, character-checked
+without echoing, written as the `digitalocean-creds` Secret (key `credentials`, JSON `{"token":"..."}`,
+which is the provider's credentials shape) with `ProviderConfig/default`
+(`digitalocean.crossplane.io/v1beta1`) and `ClusterProviderConfig/default`
+(`digitalocean.m.crossplane.io/v1beta1`) pointing at it, step 8, just before the provider starts. A
+boot without the token warns and the provider starts anyway; every reconcile then fails until a
+ProviderConfig with valid credentials exists.
+
+**provider-kubernetes** (step 9) runs with its metrics and health probe on loopback
+(`CP_PROVIDER_KUBERNETES_METRICS_PORT` 8092, `CP_PROVIDER_KUBERNETES_HEALTH_PORT` 8093; harness 18092
+and 18093), `--certs-dir=""`, which its `main.go` documents as the way to run without the conversion
+webhook out of cluster, and `--no-enable-watches`: since v1.4.0 the provider keeps an informer per
+`Object` in the target cluster by default, which this plane does not need and cannot afford in
+memory. At startup it lists its `ProviderConfig`s to size its client cache and exits if that takes
+over 300 s, which is why it starts after the CRDs are established. The supervisor gates on `/healthz`,
+`/readyz` and the `object` controller's workers in the metrics.
+
+**provider-helm** (step 10) has the same loopback metrics and health ports (8094 and 8095; harness
+18094 and 18095) and two things the others do not. It has no `--certs-dir` flag: its `main.go`
+registers the `Release` conversion webhook and a `webhook` readyz check unconditionally, so
+controller-runtime starts the webhook server and fails without `tls.crt` and `tls.key` in
+`TLS_SERVER_CERTS_DIR`. The supervisor therefore mints it a serving certificate every boot from the
+cluster CA with EKU `serverAuth` only (the API server demands `clientAuth` of a client certificate, so
+it authenticates nothing), under the ephemeral `run/tls/provider-helm/`, and the webhook server binds
+`CP_PROVIDER_HELM_WEBHOOK_PORT` (9444 in the image, 19444 on the harness; kept off Crossplane's 9443)
+on all interfaces, because the provider exposes no host option. Nothing routes to it: the conversion
+stanza is stripped from the CRDs and no Service points at it. That is a recorded limit, listed as
+`webhook :9444 (unused)` in the `control plane UP` banner, and the fix is an upstream `--certs-dir`
+flag like the one provider-kubernetes has (added there in its #532). The harness pins it from both sides: `provider-helm
+listens on loopback except its conversion webhook on port <port>, its only all-interfaces bind (known
+limit of provider-helm v1.5.0: no flag turns the webhook off; nothing routes to it)`, while
+`provider-upjet-digitalocean` and `provider-kubernetes` each must pass `<name> listens on loopback
+only`. And it creates a literal `/tmp/content-cache` (and `/tmp/ca-bundles`) at startup, which
+`TMPDIR` does not move, so the supervisor fails the boot with the fix named when `/tmp` is not
+writable; `HOME` is `CP_HOME` so helm's own cache and config land under the state the plane owns. Its
+`/readyz` includes the webhook server's `StartedChecker`, so passing it also proves the certificate
+was accepted.
+
+**What the harness proves** (`hack/native-cluster.sh verify`, 113 PASS, 0 FAIL, 2 SKIP on both
+runs of 2026-11-28 with the fake tokens; the [2026-11-28 report](../reports/2026-11-28.md) has the
+numbers): each of the three processes runs from `$BIN` with its controllers in its metrics on
+loopback and, where it has one, its `/readyz`; the mirror and CRD checks above; the
+`DIGITALOCEAN_TOKEN` checks, which mirror the Railway ones; the GOMEMLIMIT table below; and
+`kubernetescluster_probe`, a hermetic round trip through the fixture
+`hack/fixtures/kubernetescluster/` whose mechanics, fake-token expectation and finalizer cleanup are
+in its [`README.md`](../../hack/fixtures/kubernetescluster/README.md). In short: the XRD
+`Established`, the CompositionRevision at `ValidPipeline=True`, the XR rendered into a `Cluster`
+with `writeConnectionSecretToRef` `probe-kubeconfig`, `XR probe publishes
+status.kubeconfigSecretName probe-kubeconfig (set by the Composition from spec.connectionSecretName)`,
+then `Cluster of XR probe reaches Synced=False with a non-empty message that is not a Terraform init
+or mirror failure (the DigitalOcean API refused the fake token)`, which is the proof that the whole
+chain (Composition, functions, provider, Terraform, mirror, API) ran, and teardown with no
+`probe-kubeconfig` Secret left (with the fake token the provider never writes one). `Ready=True` is
+never expected, and the probe is not meant for a plane that holds a real token, where it would create
+a billable cluster.
+
+Still to prove, with a real token on the live plane: a `KubernetesCluster` reaching `Ready=True`, the
+connection-detail key names, `status.clusterId` and `status.endpoint`, `kubectl get nodes` with the
+provider-written kubeconfig, one `Object` and one `Release` through the two other providers, and
+deletion.
 
 ## Capacity: etcd quota, snapshots and memory
 
@@ -460,16 +686,24 @@ path is not exercised end to end yet; `etcdutl snapshot status` on every harness
 
 **Memory.** Every component is a Go process, and a container at its memory limit gets an OOM kill
 of whichever process the kernel picks. Each component is started with `GOMEMLIMIT` set to a share of
-the container's limit: kube-apiserver 35%, etcd 15%, the provider 15%, kube-controller-manager 10%,
-Crossplane 10%, that is 85 for the five core processes, plus 3% per composition function (91 with
-the default two), leaving the rest for bash, the page cache and the terraform processes;
+the container's limit: kube-apiserver 28%, etcd 12%, provider-upjet-railway 10%,
+kube-controller-manager 7%, Crossplane 9%, provider-upjet-digitalocean 10%, provider-kubernetes 6%,
+provider-helm 6%, that is 88 for the eight core processes, plus 3% per composition function (94 with
+the default two; four functions reach exactly 100 and a fifth fails the boot), leaving the rest for
+bash, the page cache and the terraform processes. The shares were re-cut on 2026-11-28 for the three
+new processes (before: 35/15/15/10/10, 85 for five): the two Upjet providers fork terraform and get
+10 each, provider-kubernetes and provider-helm hold client caches for the target clusters and get 6
+each. For scale, the RSS of the running plane on the harness that day, idle with a fake DigitalOcean
+token, in MiB: etcd 123, kube-apiserver 910, kube-controller-manager 103, crossplane 127,
+provider-upjet-railway 59, provider-upjet-digitalocean 136, provider-kubernetes 62, provider-helm
+73, function-go-templating 34, function-auto-ready 34.
 `CP_GOMEMLIMIT_PCT_<NAME>` overrides one share, and the total must stay at or under 100. The limit comes from `CP_MEMORY_LIMIT_BYTES` or, when
 that is unset, from the cgroup (`memory.max`, then the v1 file), which works where the container
 sees its own cgroup (Railway exposes it, cgroup v2, seen on the first deploy); where it does not, the boot warns and sets nothing, and `CP_MEMORY_LIMIT_BYTES`
 is the supported override. `CP_GOMEMLIMIT_ENABLED=false` turns it off. Three limits to be plain
 about. GOMEMLIMIT is a GC hint, not a cap: a component whose live heap exceeds its share collects
 harder (the runtime caps that work at half its CPU) and can still grow, so real OOM protection is the
-container limit. The terraform processes the provider forks inherit the provider's value each, so
-their total is bounded only by the provider's reconcile concurrency. And etcd's database is
+container limit. The terraform processes the two Upjet providers fork inherit their provider's
+value each, so their total is bounded only by the providers' reconcile concurrency. And etcd's database is
 memory-mapped, so a database near a 2 GiB quota also means up to 2 GiB of page cache. The native
 harness host has no cgroup limit and passes 4 GiB by default.

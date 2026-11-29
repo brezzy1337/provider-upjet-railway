@@ -57,9 +57,11 @@ origin/main...HEAD`) instead of re-implementing.
    `go.mod` or `TERRAFORM_PROVIDER_VERSION` changed; `bash -n` on every changed shell script. When
    `cluster/` or `hack/` changed, read the diff of those files yourself first (the harness runs
    them), then run the native harness through `hack/native-cluster-from-files.sh <keyfile>
-   <tokenfile> up` in the background (it exports `CP_ENCRYPTION_KEY` and `RAILWAY_TOKEN` from the
-   two files, so neither value is on a command line; use the documented fake token unless the
-   change needs real Railway, since the round trip talks to the real API), then
+   <railway-tokenfile> <digitalocean-tokenfile> up` in the background (it exports
+   `CP_ENCRYPTION_KEY`, `RAILWAY_TOKEN` and `DIGITALOCEAN_TOKEN` from the three files, so no value
+   is on a command line; use the documented fake tokens, `fake_token-for-b4-test` and
+   `fake_do_token-for-item2-test`, unless the change needs a real cloud, since the opt-in round
+   trips talk to the real APIs), then
    `hack/native-cluster.sh verify`, then `hack/native-cluster.sh down`. Record only the PASS, FAIL
    and SKIP counts and the text of any FAIL or SKIP line.
 

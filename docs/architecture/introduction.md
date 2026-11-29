@@ -1,6 +1,6 @@
 # Introduction
 
-_Last updated 2026-11-25. This page is the map; [Railway-hosted control plane](control-plane.md)
+_Last updated 2026-11-28. This page is the map; [Railway-hosted control plane](control-plane.md)
 has the mechanics, [The control-plane image on Railway's builder](control-plane-image.md) the build,
 and the [roadmap](../roadmap.md) the status._
 
@@ -21,7 +21,7 @@ flowchart LR
             api["kube-apiserver + etcd"]
             xp["Crossplane core<br/>XRDs, Compositions"]
             prw["provider-upjet-railway"]
-            pdo["provider-digitalocean<br/>(Phase 3)"]
+            pdo["provider-upjet-digitalocean<br/>(Phase 3)"]
             pk8s["provider-kubernetes / helm<br/>(Phase 3, after the cluster XRD)"]
             api --- xp
             xp --- prw
@@ -46,10 +46,17 @@ flowchart LR
    as a sealed variable, and speaks to the API server over HTTPS through the Railway TCP proxy. It
    uses `kubectl`, `client-go` or any Kubernetes client. Railway's own API plays no part in this
    step; Railway hosts both ends.
-2. **A `KubernetesCluster` object** (Phase 3, planned; a namespaced Crossplane composite resource,
-   used directly, no claim) names a provider, a region and a node size.
+2. **A `KubernetesCluster` object** (Phase 3, built 2026-11-28 and proven on the harness without a
+   real cluster; a namespaced Crossplane composite resource, used directly, no claim) names a
+   provider, a region and a node size.
    Crossplane matches it to a Composition, the Composition drives the DigitalOcean provider, and the
-   new cluster's kubeconfig comes back as a Crossplane connection Secret inside the control plane.
+   new cluster's kubeconfig comes back inside the control plane as one Secret, written by the
+   DigitalOcean provider from its `Cluster`'s connection details and named by the object's
+   `spec.connectionSecretName` (default `<name>-kubeconfig`), which the object reports in
+   `status.kubeconfigSecretName`; a Crossplane 2.x namespaced composite publishes no connection
+   Secret of its own ([Cloud and target-cluster
+   providers](control-plane.md#cloud-and-target-cluster-providers) has the finding and the
+   constraints on the name).
 3. **A `Workload` object** (Phase 3, after the cluster XRD, planned) names that cluster and a
    preset: `hermes` for an agent with its own tight schema, or `helm` and `manifests` for anything
    else. The preset's Composition uses provider-kubernetes or provider-helm with the connection
@@ -65,13 +72,13 @@ Railway resource under the same declarative control as the clusters.
 
 ## What exists and what the flow still needs
 
-| Step | State on 2026-11-26 |
+| Step | State on 2026-11-28 |
 |------|---------------------|
 | Control plane on Railway, reachable from a Railway service | done ([2026-11-25 report](../reports/2026-11-25.md)) |
 | Manage Railway objects from `kubectl` | done; `Project` proven live, the other eight kinds generated the same way and unproven |
 | Composition functions as supervised processes | done 2026-11-26 on the harness and on Railway: a Composition composed a `Project` on the live plane over the internet ([Composition functions](control-plane.md#composition-functions), [2026-11-26 report](../reports/2026-11-26.md)) |
-| DigitalOcean provider as a supervised process | Phase 3 |
-| `KubernetesCluster` XRD and a DOKS Composition | Phase 3 |
+| DigitalOcean provider as a supervised process | built and proven on the harness 2026-11-28; live proof pending (`provider-upjet-digitalocean` v1.0.2, with provider-kubernetes v1.4.1 and provider-helm v1.5.0 beside it; `verify` 113 PASS, 0 FAIL, 2 SKIP with a fake token; the live proof waits for the user's `DIGITALOCEAN_TOKEN`; [Cloud and target-cluster providers](control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](../reports/2026-11-28.md)) |
+| `KubernetesCluster` XRD and a DOKS Composition | built and proven hermetically on the harness 2026-11-28: the XR renders into a DOKS `Cluster` whose connection Secret is named by `spec.connectionSecretName`, and the provider ran Terraform until the DigitalOcean API refused the fake token; the real cluster proof is pending |
 | `Workload` XRD with presets (`hermes` first, `helm` and `manifests` as the custom escape hatch) over provider-kubernetes and provider-helm | Phase 3, after the cluster XRD |
 | Endpoint written back to the application as a Railway `Variable` | after that |
 | EKS and GKE as further `KubernetesCluster` variants | Phase 4 |
@@ -141,8 +148,11 @@ that runs etcd, the API server, Crossplane core and the Crossplane provider toge
 and the Terraform provider on its filesystem as the execution engine.
 
 The same pattern applies to every later provider: the AWS and GCP family providers are Upjet
-generated and bring their own Terraform providers; the DigitalOcean provider the roadmap names is a
-hand-written native provider, so it would run without Terraform underneath.
+generated and bring their own Terraform providers, and so does the DigitalOcean provider chosen on
+2026-11-28, `provider-upjet-digitalocean`, which drives `terraform-provider-digitalocean` 2.79.0 from
+the same mirror as the Railway one (the hand-written `provider-digitalocean` the roadmap once named is
+archived). provider-kubernetes and provider-helm are hand-written native providers with no Terraform
+underneath.
 
 ## Where to read next
 

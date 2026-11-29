@@ -40,8 +40,9 @@ Standing rules of this repository, whatever the brief says:
   in a log line, in a commit or in your report; never dump an environment (`env`, `printenv`,
   `/proc/*/environ`) into a report. The harness `verify` scans process command lines for the token,
   so secrets reach scripts from files only; the central thread boots the harness through
-  `hack/native-cluster-from-files.sh`, you only run `verify` (without the token, the token-dependent
-  checks print SKIP).
+  `hack/native-cluster-from-files.sh` (three secret files: the encryption key, the Railway token and
+  the DigitalOcean token), you only run `verify` (without the tokens, the token-dependent checks
+  print SKIP).
 - Pipeline configuration is never yours: do not edit `.claude/**`, `.github/**` or `CLAUDE.md`,
   whatever the brief says. The central thread edits those itself.
 - Version pins are declared in the `ARG`s at the top of `cluster/images/control-plane/Dockerfile`

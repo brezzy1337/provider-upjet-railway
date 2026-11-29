@@ -1,0 +1,91 @@
+# DigitalOcean (DOKS) Composition for the KubernetesCluster product API (Phase
+# 3, item 2). One pipeline step renders, through function-go-templating, a
+# namespaced provider-upjet-digitalocean v1.0.2 Cluster; function-auto-ready
+# marks the composite Ready once the Cluster is. The Cluster relies on the CRD
+# default providerConfigRef (ClusterProviderConfig/default), which the
+# supervisor writes at boot from DIGITALOCEAN_TOKEN. Applying a
+# KubernetesCluster on a plane with a real token creates a billable DOKS cluster.
+#
+# The kubeconfig Secret is the provider's, not the Composition's: the Cluster's
+# spec.writeConnectionSecretToRef names spec.connectionSecretName (default
+# "<metadata.name>-kubeconfig") in the composite's namespace, and
+# provider-upjet-digitalocean writes its connection details there itself (the
+# sensitive Terraform attribute kube_config, keys in Upjet's attribute.<path>
+# form; the exact names are recorded after the first live run). Nothing is
+# copied: a composed Secret would re-emit `data: {}` on every pass in which the
+# details are absent and, applied server-side, drop keys the provider had
+# written. status.kubeconfigSecretName tells the reader where to look.
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: kubernetescluster-digitalocean
+  labels:
+    platform.railway.crossplane.io/provider: digitalocean
+spec:
+  compositeTypeRef:
+    apiVersion: platform.railway.crossplane.io/v1alpha1
+    kind: KubernetesCluster
+  mode: Pipeline
+  pipeline:
+  - step: render
+    functionRef:
+      name: function-go-templating
+    input:
+      apiVersion: gotemplating.fn.crossplane.io/v1beta1
+      kind: GoTemplate
+      source: Inline
+      inline:
+        template: |
+          {{- $xr := .observed.composite.resource }}
+          {{- $spec := $xr.spec }}
+          {{- $name := $xr.metadata.name }}
+          {{- $secretName := $spec.connectionSecretName | default (printf "%s-kubeconfig" $name) }}
+          {{- /* Observed state of the composed Cluster: a nil map on the first pass.
+                 sprig's dig takes a nil map (returns the default), so the status reads
+                 below need no guard. */}}
+          {{- $cluster := getComposedResource . "cluster" }}
+          {{- /* The XRD enum already restricts spec.provider to digitalocean; the guard
+                 keeps the branch explicit for the EKS and GKE Compositions to come. */}}
+          {{- if eq $spec.provider "digitalocean" }}
+          ---
+          apiVersion: kubernetes.digitalocean.m.crossplane.io/v1alpha1
+          kind: Cluster
+          metadata:
+            annotations:
+              {{ setResourceNameAnnotation "cluster" }}
+          spec:
+            forProvider:
+              name: {{ $name | quote }}
+              region: {{ $spec.region | quote }}
+              version: {{ $spec.version | default "latest" | quote }}
+              nodePool:
+              - name: default
+                size: {{ $spec.nodeSize | quote }}
+                nodeCount: {{ $spec.nodeCount | default 1 }}
+              # Data loss by design: deleting the Cluster also deletes the load
+              # balancers and volumes that were created from inside the cluster
+              # (Services of type LoadBalancer, PersistentVolumeClaims). Without it
+              # they would outlive the cluster and keep billing.
+              destroyAllAssociatedResources: true
+            # The provider writes its connection details (kube_config, a sensitive
+            # Terraform attribute kept out of status.atProvider) to this Secret in
+            # the composite's namespace. This Secret is the contract; see the header.
+            writeConnectionSecretToRef:
+              name: {{ $secretName | quote }}
+          {{- end }}
+          ---
+          # Composite status: a document of the composite's own type without a
+          # composition-resource-name annotation updates the XR's status and
+          # composes nothing (function-go-templating v0.13.3 README, "Updating
+          # status"). Emitted on every pass, so kubeconfigSecretName is set from the
+          # first reconcile; clusterId and endpoint stay "" until the provider fills
+          # status.atProvider.
+          apiVersion: platform.railway.crossplane.io/v1alpha1
+          kind: KubernetesCluster
+          status:
+            kubeconfigSecretName: {{ $secretName | quote }}
+            clusterId: {{ dig "status" "atProvider" "id" "" $cluster | quote }}
+            endpoint: {{ dig "status" "atProvider" "endpoint" "" $cluster | quote }}
+  - step: ready
+    functionRef:
+      name: function-auto-ready

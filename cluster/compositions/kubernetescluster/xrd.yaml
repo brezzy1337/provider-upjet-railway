@@ -1,0 +1,109 @@
+# KubernetesCluster: the control plane's product API for a managed Kubernetes
+# cluster (Phase 3, item 2). Unlike harness.railway.crossplane.io (a throwaway
+# fixture for hack/native-cluster.sh verify) this group is what a user of the
+# plane applies. A namespaced apiextensions.crossplane.io/v2 composite resource,
+# used directly (no claim): spec names a cloud provider, a region and a node
+# size; the Composition for that provider drives its Crossplane provider.
+#
+# Where the kubeconfig lands: in the Secret the cloud provider's Crossplane
+# provider writes from its Cluster's spec.writeConnectionSecretToRef, named by
+# spec.connectionSecretName (default "<metadata.name>-kubeconfig"), in the
+# composite's namespace; status.kubeconfigSecretName repeats the name. It is
+# NOT spec.crossplane.writeConnectionSecretToRef: Crossplane 2.2.1 accepts that
+# field on a v2 XR but publishes connection secrets only for LegacyCluster XRDs
+# (internal/controller/apiextensions/definition/reconciler.go wires the secret
+# publisher for SchemaLegacy alone). The Secret holds cluster-admin credentials:
+# anyone who can read Secrets in that namespace holds cluster-admin on the DOKS
+# cluster, so the namespace must be one platform admins own, never
+# crossplane-system. The supervisor applies this file at boot with server-side
+# apply; the harness applies the same directory.
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: kubernetesclusters.platform.railway.crossplane.io
+spec:
+  scope: Namespaced
+  group: platform.railway.crossplane.io
+  names:
+    kind: KubernetesCluster
+    plural: kubernetesclusters
+    singular: kubernetescluster
+  # The only provider so far. EKS and GKE (Phase 4) add Compositions that an
+  # XR selects with spec.crossplane.compositionRef or a compositionSelector.
+  defaultCompositionRef:
+    name: kubernetescluster-digitalocean
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            # Crossplane copies spec-level x-kubernetes-validations from the XRD
+            # into the generated CRD (internal/xcrd/crd.go appends xSpec.XValidations
+            # to the CRD's spec). The two names are the provider credentials Secrets
+            # the supervisor writes in crossplane-system; a KubernetesCluster in that
+            # namespace must not be able to overwrite them with a kubeconfig.
+            x-kubernetes-validations:
+            - rule: "!has(self.connectionSecretName) || !(self.connectionSecretName in ['digitalocean-creds', 'railway-creds'])"
+              message: connectionSecretName must not name a provider credentials Secret
+            properties:
+              provider:
+                type: string
+                description: >-
+                  Cloud that hosts the cluster. Selects the Composition's rendering branch;
+                  only digitalocean exists so far.
+                enum:
+                - digitalocean
+              region:
+                type: string
+                description: >-
+                  The cloud's region slug, as its API spells it. For DigitalOcean a datacenter
+                  slug such as sfo3 or nyc1.
+              nodeSize:
+                type: string
+                description: >-
+                  The cloud's node size slug for the default node pool. For DigitalOcean a
+                  Droplet size slug such as s-1vcpu-2gb.
+              nodeCount:
+                type: integer
+                description: Number of nodes in the default node pool.
+                default: 1
+                minimum: 1
+              version:
+                type: string
+                description: >-
+                  Kubernetes version slug the cloud accepts. For DigitalOcean a version slug
+                  from `doctl kubernetes options versions`, or latest. A lower version than
+                  the running one recreates the cluster.
+                default: latest
+              connectionSecretName:
+                type: string
+                description: >-
+                  Name of the Secret, in this namespace, that the cloud provider's Crossplane
+                  provider writes the cluster's kubeconfig and connection details to (the
+                  Cluster's writeConnectionSecretToRef). Defaults to <metadata.name>-kubeconfig.
+                  A DNS-1123 name; must not be digitalocean-creds or railway-creds.
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 253
+            required:
+            - provider
+            - region
+            - nodeSize
+          status:
+            type: object
+            properties:
+              clusterId:
+                type: string
+                description: The cloud's identifier of the cluster (DigitalOcean cluster UUID).
+              endpoint:
+                type: string
+                description: URL of the cluster's Kubernetes API server.
+              kubeconfigSecretName:
+                type: string
+                description: >-
+                  Name of the Secret in this namespace that holds the kubeconfig
+                  (spec.connectionSecretName or its default).

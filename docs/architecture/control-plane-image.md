@@ -1,7 +1,8 @@
 # The control-plane image on Railway's builder
 
-_Last updated 2026-11-26 (the composition functions and the Go pin); the build observations are
-from the first build of the image on Railway, 2026-11-25. The [Architecture](control-plane.md)
+_Last updated 2026-11-28 (the Phase 3 item 2 stages and the Go pin at 1.27.4; on 2026-11-26 the
+composition functions); the build observations are from the first build of the image on Railway,
+2026-11-25, and the image has not been built on Railway since the item 2 change. The [Architecture](control-plane.md)
 page says what runs inside the image; this page is about getting it built, and in particular about
 what Railway's builder accepts._
 
@@ -73,9 +74,9 @@ snapshot has to contain the Dockerfile the `RAILWAY_DOCKERFILE_PATH` variable na
 
 ## Keeping the Dockerfile portable
 
-- Pins (Go, Alpine, Kubernetes, etcd, Crossplane, Terraform, the Terraform provider, the two
-  composition functions) are `ARG`s at the top of the file; keep them in step with
-  `hack/native-cluster.sh` and the repository Makefile.
+- Pins (Go, Alpine, Kubernetes, etcd, Crossplane, Terraform, the two Terraform providers, the two
+  composition functions, the three Phase 3 providers) are `ARG`s at the top of the file; keep them
+  in step with `hack/native-cluster.sh` and the repository Makefile.
 - The composition functions (`function-go-templating`, `function-auto-ready`; see
   [Composition functions](control-plane.md#composition-functions)) are built from their GitHub tags
   in the `functions-build` stage, a plain `go build` at the root of each cloned module, and copied
@@ -83,16 +84,28 @@ snapshot has to contain the Dockerfile the `RAILWAY_DOCKERFILE_PATH` variable na
   has a commit pin beside it (`FUNCTION_GO_TEMPLATING_COMMIT`, `FUNCTION_AUTO_READY_COMMIT`, the
   same values in the Makefile): a tag can be moved after the fact, the commit it resolved to when
   pinned cannot, so the stage and `hack/native-cluster.sh build` compare the clone's `HEAD` with
-  the pin and fail when they differ. The `crossplane-build` and `tfprovider-build` stages still
-  clone by tag alone, and the fetched Kubernetes, etcd and Terraform binaries have no checksums;
-  both are open items.
+  the pin and fail when they differ. Since 2026-11-28 two more stages do the same:
+  `providers-build` (provider-upjet-digitalocean, provider-kubernetes and provider-helm, `go build
+  ./cmd/provider` at each tag root, asserting `PROVIDER_UPJET_DIGITALOCEAN_COMMIT`,
+  `PROVIDER_KUBERNETES_COMMIT` and `PROVIDER_HELM_COMMIT`) and `tfprovider-digitalocean-build`
+  (`terraform-provider-digitalocean`, unpatched, into the same mirror, asserting
+  `TERRAFORM_PROVIDER_DIGITALOCEAN_COMMIT`). The `crossplane-build` and `tfprovider-build` stages
+  still clone by tag alone, and the fetched Kubernetes, etcd and Terraform binaries have no
+  checksums; both are open items (see [Cloud and target-cluster
+  providers](control-plane.md#cloud-and-target-cluster-providers)).
 - The Go pin follows the newest `go` directive among the modules the image builds: the stages set
-  `GOTOOLCHAIN=local`, which refuses to download a newer toolchain, and both functions' `go.mod`
-  require 1.26.11, which moved `GO_VERSION` from 1.26.7 to 1.26.11 on 2026-11-26. Check a function's
-  `go.mod` before bumping its version, and check that its function-sdk-go still ignores a failed
-  metrics bind on `:8080`: the functions start after Crossplane core so that Crossplane owns that
-  port (see [Composition functions](control-plane.md#composition-functions)). The functions add no
-  `EXPOSE`; they listen on loopback only, and `EXPOSE 8080` remains Crossplane's metrics.
+  `GOTOOLCHAIN=local`, which refuses to download a newer toolchain. Both functions' `go.mod` require
+  1.26.11, which moved `GO_VERSION` from 1.26.7 to 1.26.11 on 2026-11-26; provider-kubernetes
+  declares `go 1.27.1` and provider-helm `go 1.27.2`, which moved it to 1.27.4 on 2026-11-28
+  (`golang:1.27.4-alpine`). Check a module's `go.mod` before bumping its version, and for a function
+  check that its function-sdk-go still ignores a failed metrics bind on `:8080`: the functions start
+  after Crossplane core so that Crossplane owns that port (see [Composition
+  functions](control-plane.md#composition-functions)). The functions and the three providers add no
+  `EXPOSE`; they listen on loopback only (ports 8091 to 8095 for the providers' metrics and health),
+  and `EXPOSE 8080` remains Crossplane's metrics. The one exception, provider-helm's conversion
+  webhook on `CP_PROVIDER_HELM_WEBHOOK_PORT` (9444), binds all interfaces because its v1.5.0 binary
+  offers no way to turn it off; nothing routes to it and the Dockerfile deliberately does not expose
+  it (the comment above the `EXPOSE` line says so).
 - Anything the image needs from the tree (`package/crds/`, `hack/upstream/*.patch`,
   `cluster/images/provider-upjet-railway/terraformrc.hcl`) is copied by path; moving those files
   breaks the build.
