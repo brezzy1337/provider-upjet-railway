@@ -1,13 +1,14 @@
 # Roadmap and status
 
-_Last updated 2026-11-28._
+_Last updated 2026-11-29._
 
 ## End goal
 
 A Crossplane control plane hosted on Railway provisions Kubernetes clusters on DigitalOcean (then
 AWS and GCP). Inside those clusters will run [Hermes](https://hermes-agent.nousresearch.com) AI agent
 instances, to be reached from the user's Railway-hosted application over the cluster's ingress.
-Nothing of that is built yet. Hermes is a Kubernetes workload, not a Railway service, so this provider's job is the Railway side only:
+The cluster and workload APIs are built and proven on the harness; no cluster has been provisioned
+live yet. Hermes is a Kubernetes workload, not a Railway service, so this provider's job is the Railway side only:
 the control-plane service itself and the user application. See
 [Architecture](architecture/control-plane.md).
 
@@ -19,7 +20,7 @@ the control-plane service itself and the user application. See
 | Build and unit tests | Passed 2026-11-20 on Go 1.26.11: `go build`, `go test`, `golangci-lint` with 0 issues. The patched Terraform provider builds from `hack/upstream/` and its tests pass. |
 | Live verification | `Project` create → visible in Railway → delete → gone, via kind + Crossplane 2.2.1 + the provider out-of-cluster (2026-08-25, repeated through the native control plane 2026-08-26, and over the internet from the Railway-hosted control plane 2026-11-25). No other kind has been exercised live. |
 | Upstream dependency | Blocked on [PR #93](https://github.com/terraform-community-providers/terraform-provider-railway/pull/93) (open, no activity since 2026-08-25). Upstream shipped 0.6.3 on 2026-10-19 **without** the fix. We build from a patch; see [The not-found patch](upstream/not-found-patch.md). |
-| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **in progress**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); the live DOKS cluster proof waits for the user's token ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md)). |
+| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **in progress**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); the live DOKS cluster proof waits for the user's token ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md)). Item 3, the `Workload` XRD with presets, **built and proven on the harness 2026-11-29** (all three presets render; `manifests` and `hermes` applied onto the plane itself; `verify` 134 PASS, 0 FAIL, 3 SKIP); its live proof is pending together with item 2's ([The Workload API](architecture/control-plane.md#the-workload-api), [2026-11-29 report](reports/2026-11-29.md)). |
 | Package publishing | No xpkg or image has been pushed to a registry yet. CI workflows exist from the Upjet template but have not been exercised for a release. |
 
 ## Decisions
@@ -105,7 +106,14 @@ Decided 2026-11-26. In order:
    confirm gone, under the $1 ceiling. Design and limits in [Cloud and target-cluster
    providers](architecture/control-plane.md#cloud-and-target-cluster-providers); the runs in the
    [2026-11-28 report](reports/2026-11-28.md).
-3. **The `Workload` XRD with presets.** One namespaced composite resource (Crossplane 2.x: used
+3. **The `Workload` XRD with presets.** Built and proven on the harness 2026-11-29 (all three
+   presets render; `manifests` and `hermes` applied onto the plane itself; live proof on a DOKS
+   cluster pending, together with item 2's). Design in [The Workload
+   API](architecture/control-plane.md#the-workload-api), the contract in
+   `cluster/compositions/workload/README.md`, the runs in the [2026-11-29 report](reports/2026-11-29.md).
+   As built: one Composition, `workload-presets`, branches on `spec.preset` (no selector on the XR),
+   and the `KubernetesCluster` Composition composes the two per-cluster `ProviderConfig`s a
+   `Workload` targets. The design as decided: one namespaced composite resource (Crossplane 2.x: used
    directly, no claim) instead of a `HermesAgent` XRD: `spec.clusterRef` names the
    `KubernetesCluster`, `spec.preset` picks a Composition (by label through
    `spec.crossplane.compositionSelector`, or by a function branching on the field), and the schema
@@ -130,8 +138,11 @@ Decided 2026-11-26. In order:
    provider, closing the loop described in the [Introduction](architecture/introduction.md).
 
 Done when a `Workload` with `preset: hermes` on a provisioned DOKS cluster answers on the cluster's
-ingress, and a `helm` or `manifests` workload lands beside it. The per-platform Railway templates
-follow this phase (see Phase 2). Item 1 was kicked off from the handoff
+ingress, and a `helm` or `manifests` workload lands beside it. The hermes Ingress needs an ingress
+controller on the cluster, which a `helm` Workload installing ingress-nginx provides, so the live
+proof of items 2 and 3 is one sequence: the `KubernetesCluster`, then a `helm` Workload
+(ingress-nginx), then a `hermes` Workload with a real Secret and host. The per-platform Railway
+templates follow this phase (see Phase 2). Item 1 was kicked off from the handoff
 `.claude/handoff/phase-3-functions-spike.md`; item 2 starts from
 `.claude/handoff/phase-3-digitalocean.md`.
 

@@ -9,10 +9,11 @@ providers](#cloud-and-target-cluster-providers) for why it is not a Crossplane c
 the composite itself). The workloads those clusters
 exist for are [Hermes](https://hermes-agent.nousresearch.com) AI agent instances (one long-running
 gateway process per agent, persistent volume, a model-provider key and channel tokens as Secrets,
-expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), reached from the user's Railway-hosted application. A later
-`Workload` XRD, with a `hermes` preset first and custom chart and manifest presets beside it, will
-compose them onto a provisioned cluster through provider-kubernetes or provider-helm; it depends on
-the same composition-function work as the cluster XRD (see the [roadmap](../roadmap.md), Phase 3).
+expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), reached from the user's Railway-hosted application. The
+`Workload` XRD, with a `hermes` preset and the custom `helm` and `manifests` presets beside it,
+composes them onto a provisioned cluster through provider-kubernetes and provider-helm (built and
+proven on the harness 2026-11-29; see [The Workload API](#the-workload-api) and the
+[roadmap](../roadmap.md), Phase 3).
 
 The control plane lives in this repository, under `cluster/images/control-plane/` (Dockerfile,
 Makefile, the `control-plane.sh` supervisor) with `hack/native-cluster.sh` as its Docker-less test
@@ -34,7 +35,7 @@ processes:
 |---------------------------|----------------------------------------------------------------------|
 | `etcd`                    | State, on the Railway volume under `CP_STATE_DIR` (see below)        |
 | `kube-apiserver`          | The API, serving its own TLS end-to-end                              |
-| `kube-controller-manager` | Only node-independent controllers: garbage collector, namespace, service accounts, resource quota, TTL |
+| `kube-controller-manager` | Only node-independent controllers (`CP_CONTROLLERS`): garbage collector, namespace, service accounts and their tokens, resource quota, TTL-after-finished and, since 2026-11-29, PVC protection, which removes the `kubernetes.io/pvc-protection` finalizer from a PVC no Pod uses, that is every PVC on a nodeless plane; without it a PVC applied onto the plane (the `hermes` preset under the harness's `local` ProviderConfig) could never be deleted and its namespace never finished terminating |
 | `crossplane core`         | XRDs and Compositions, started with `--package-runtime=External`    |
 | Composition functions     | `function-go-templating` and `function-auto-ready`, gRPC servers on loopback behind mTLS from Crossplane's root CA, started after `crossplane core` so that Crossplane owns metrics port 8080 (see [Composition functions](#composition-functions)) |
 | `provider-upjet-railway`  | This repository's provider, the patched Terraform provider in the image's mirror underneath; its CRDs applied at boot |
@@ -105,7 +106,9 @@ internet); its second item, the DigitalOcean provider with provider-kubernetes a
 supervised processes and the `KubernetesCluster` API, is built and proven on the harness with a fake
 token (2026-11-28, [report](../reports/2026-11-28.md); see [Cloud and target-cluster
 providers](#cloud-and-target-cluster-providers)) and waits for a real token for the live cluster
-proof; the `Workload` catalogue follows; EKS and GKE follow in Phase 4.
+proof; its third item, the `Workload` API with the `hermes`, `helm` and `manifests` presets, is
+built and proven on the harness against the plane itself (2026-11-29, [report](../reports/2026-11-29.md);
+see [The Workload API](#the-workload-api)) and shares that live proof; EKS and GKE follow in Phase 4.
 
 ## The state root
 
@@ -450,8 +453,8 @@ because it creates and deletes a real Railway project; without it, that path is 
 Phase 3 item 2 (built and proven on the harness 2026-11-28, the [report](../reports/2026-11-28.md)
 has the runs; the live DOKS cluster is not created yet) adds three providers beside this
 repository's own: `crossplane-contrib/provider-upjet-digitalocean` v1.0.2, which creates the DOKS
-cluster, and `provider-kubernetes` v1.4.1 and `provider-helm` v1.5.0, which will put `Object`s and
-`Release`s into the clusters it creates (the `Workload` XRD, item 3). They are supervised processes
+cluster, and `provider-kubernetes` v1.4.1 and `provider-helm` v1.5.0, which put `Object`s and
+`Release`s into the clusters it creates (the `Workload` API, item 3, [below](#the-workload-api)). They are supervised processes
 for the same reason the Railway provider and the functions are: a provider is distributed as an
 xpkg for the package manager to run as a Deployment, and nothing here can schedule one. Each is
 built from source in the image (`providers-build` stage) and by the harness (`build`), as `go
@@ -527,25 +530,29 @@ is now a `WARNING` in the log that names the fix, and the `control plane UP` ban
 `compositions: WARNING: not applied (see log)` instead of `compositions: applied`; the harness's XRD
 `Established` and `ValidPipeline` checks catch a regression. The functions are registered by then,
 so every pipeline step already resolves to a FunctionRevision with the composition capability.
-Today the directory holds the product API in `cluster/compositions/kubernetescluster/`, whose
+Today the directory holds two product APIs, and the boot log reads `compositions applied (4
+object(s), 2 XRD(s))`. The first is `cluster/compositions/kubernetescluster/`, whose
 [`README.md`](../../cluster/compositions/kubernetescluster/README.md) is the contract (every field,
 default and status): the XRD `kubernetesclusters.platform.railway.crossplane.io` (kind
 `KubernetesCluster`, `apiextensions.crossplane.io/v2`, namespaced, used directly with no claim,
 version `v1alpha1`, `defaultCompositionRef` `kubernetescluster-digitalocean`) and that Composition,
 whose `render` step (function-go-templating) emits one
 `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster` with `destroyAllAssociatedResources:
-true` and `writeConnectionSecretToRef.name` set to the XR's `spec.connectionSecretName`, plus a
-status document (`kubeconfigSecretName`, `clusterId`, `endpoint`), and whose `ready` step is
-function-auto-ready. The namespaced group (`kubernetes.digitalocean.m.crossplane.io`) is what a
-Composition composes in Crossplane 2.x, as for the Railway `Project`.
+true` and `writeConnectionSecretToRef.name` set to the XR's `spec.connectionSecretName`, since
+2026-11-29 the two per-cluster `ProviderConfig`s for the `Workload` API (next section), plus a
+status document (`kubeconfigSecretName`, `providerConfig`, `clusterId`, `endpoint`), and whose
+`ready` step is function-auto-ready. The namespaced group (`kubernetes.digitalocean.m.crossplane.io`)
+is what a Composition composes in Crossplane 2.x, as for the Railway `Project`. The second is
+`cluster/compositions/workload/`, [The Workload API](#the-workload-api).
 
 **Where the kubeconfig lands.** In one Secret, written by the DigitalOcean provider: the Cluster's
 `writeConnectionSecretToRef` names `spec.connectionSecretName` (default `<name>-kubeconfig`) in the
 XR's namespace, and the provider writes the Cluster's connection details there (Terraform's
 `kube_config` is a sensitive attribute, so Upjet keeps it out of `status.atProvider`; the key names,
 in Upjet's `attribute.<path>` form, are read off the first live run). The Composition reports the
-name in `status.kubeconfigSecretName` from the first reconcile, and that Secret is what the
-`Workload` Composition will read. The composite publishes no connection Secret of its own: a
+name in `status.kubeconfigSecretName` from the first reconcile, and that Secret is what the two
+per-cluster `ProviderConfig`s the Composition writes for the `Workload` API read (next section). The
+composite publishes no connection Secret of its own: a
 Crossplane 2.x namespaced XR has none (in Crossplane 2.2.1
 `internal/controller/apiextensions/definition/reconciler.go` wires the publisher for legacy XRDs
 only), so `spec.crossplane.writeConnectionSecretToRef` is accepted on a `KubernetesCluster` but
@@ -621,6 +628,92 @@ Still to prove, with a real token on the live plane: a `KubernetesCluster` reach
 connection-detail key names, `status.clusterId` and `status.endpoint`, `kubectl get nodes` with the
 provider-written kubeconfig, one `Object` and one `Release` through the two other providers, and
 deletion.
+
+## The Workload API
+
+Phase 3 item 3 (built and proven on the harness 2026-11-29, the [report](../reports/2026-11-29.md)
+has the runs; nothing live yet). `Workload` is what a user applies to run something inside a cluster
+the plane provisioned: the XRD `workloads.platform.railway.crossplane.io` (kind `Workload`,
+`apiextensions.crossplane.io/v2`, namespaced, used directly, version `v1alpha1`) and one Composition,
+`workload-presets`, under `cluster/compositions/workload/`, whose
+[`README.md`](../../cluster/compositions/workload/README.md) is the contract (every field, default,
+status field and what each preset renders); this section is the design only.
+
+**How a Workload reaches its cluster.** Every composed resource carries `providerConfigRef: {kind:
+ProviderConfig, name: <spec.clusterRef.name>}`, a namespaced `ProviderConfig` of
+`kubernetes.m.crossplane.io` and of `helm.m.crossplane.io` in the XR's namespace, never the
+`ClusterProviderConfig/default` the two CRDs default to (the plane writes none for these providers).
+The `KubernetesCluster` Composition composes both, named after the cluster, with `credentials.source:
+Secret` pointing at the provider-written kubeconfig Secret above at key
+`attribute.kube_config.0.raw_config`, Upjet's flattening of the sensitive Terraform attribute
+`kube_config[0].raw_config`; the key is expected and unconfirmed until a live cluster exists, and a
+wrong key fails loudly and harmlessly (provider-kubernetes's "cannot get credentials"). The cluster
+reports the name in `status.providerConfig`, so `clusterRef.name` is the `KubernetesCluster`'s name
+and a `Workload` sits in the cluster's namespace. Neither ProviderConfig kind has a `Ready` condition
+and function-auto-ready v0.7.4 has no health check for them, so a composed ProviderConfig would stay
+`Unspecified` and hold the `KubernetesCluster` at `Ready=False` forever; the template therefore marks
+both with `gotemplating.fn.crossplane.io/ready: "True"` (a ProviderConfig is ready when it exists),
+argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources, not yet observed on a
+composite that reaches Ready.
+
+**Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template, and
+six CEL rules on the XRD's `spec` require exactly the block of the same name (`hermes`, `helm` or
+`manifests`), `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a
+cluster-scoped kind, and `url` or `repository` plus `name` for a chart; a new preset is a new branch
+and a new schema block, and the XR needs no selector. `manifests` renders a Namespace `Object` plus
+one `Object` per item with the item's `metadata.namespace` overwritten by `targetNamespace`; `helm`
+a Namespace `Object` plus one provider-helm `Release`; `hermes` the Objects for a Namespace, a
+Secret, a PersistentVolumeClaim, a Deployment of `nousresearch/hermes-agent:v0.23.4` running
+`gateway run` with `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
+`HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi) and
+readiness `DeriveFromCelQuery` on `availableReplicas >= 1`, a Service on 8642 and, when `host` is
+set, an Ingress. The hermes Secret never passes through the Composition: the `secret` Object has no
+`data`, and provider-kubernetes copies it at reconcile time from the Secret `spec.hermes.secretRef`
+names in the XR's namespace (`spec.references[].patchesFrom`). Status carries `targetNamespace`,
+`providerConfig`, `endpoint` and `objects` from the first reconcile.
+
+**Guardrails.** The custom presets apply arbitrary manifests with the cluster-admin kubeconfig, so
+the namespace is the Composition's (a manifest's own is overwritten), the CEL deny list refuses the
+eleven built-in cluster-scoped kinds unless `allowClusterScoped` is set, and the template calls
+sprig's `fail` on a `hostPath` volume, a privileged container or init container, or `hostNetwork`,
+`hostPID` or `hostIPC`, which makes function-go-templating return a fatal result: nothing is
+composed, nothing applied, and the XR's `Synced` condition names the item. A reduced-RBAC kubeconfig
+per workload is a follow-up, not built; today every Workload runs with the cluster's admin
+credentials.
+
+**What the harness proves, and the `local` trick.** Any ProviderConfig of the referenced name works,
+so `hack/native-cluster.sh verify` (`workload_probe`, fixtures and mechanics in
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md)) writes a harness-only
+`ProviderConfig/local` in both groups whose credentials are a Secret holding the plane's own internal
+kubeconfig, handed over by file path, and applies Workloads with `clusterRef.name: local`: their
+Objects land on the plane's own API server, and the whole chain (XRD, Composition, functions,
+provider-kubernetes, provider-helm wiring) is proven with no cloud. `source: Secret` rather than
+`InjectedIdentity` because the latter is `rest.InClusterConfig()`, in-cluster service-account
+credentials a supervised process does not have. Harness only: that Secret is the plane's admin
+identity. On the clean run of 2026-11-29 `verify` reported 134 PASS, 0 FAIL, 3 SKIP: the `manifests`
+preset end to end (`Ready=True (manifests preset end to end through provider-kubernetes)`, the
+ConfigMap in `workload-target` with the item's wrong namespace overwritten, status `targetNamespace
+workload-target`, `providerConfig local`, 2 objects); the CEL refusals of a cluster-scoped kind and
+of a preset/block mismatch by server dry run; `the Composition refuses a hostPath volume (fatal
+result in the XR's conditions, nothing applied)`; the `hermes` preset's six Objects applied into
+`workload-hermes` with the env Secret copied by `references` (`keys match, values never printed`),
+the Deployment Object `Synced=True and Ready=False on the nodeless plane (DeriveFromCelQuery
+availableReplicas>=1 cannot hold without nodes)` and `status.endpoint`
+`https://hermes.probe.invalid`; the `helm` preset's Release rendered with chart ingress-nginx
+4.13.0 from `https://kubernetes.github.io/ingress-nginx` into `workload-helm` against
+`ProviderConfig/local`; and `deleting the Workload XRs removes their Objects and Releases and the
+target namespaces`, with no finalizer fallback. The third SKIP is the opt-in chart install
+(`VERIFY_LIVE_HELM=1`; provider-helm pulls the chart from the internet), and on a nodeless plane a
+Release with `wait: true` could not reach Ready anyway, so that opt-in is for a plane with nodes.
+Two limits to be plain about: no Pod ever runs on the plane, so the hermes Deployment never becomes
+available, its Object stays `Ready=False` and the `probe-hermes` Workload never reaches Ready (as
+expected, and asserted); and the probe proves the wiring, not Hermes itself, which is a question for
+the live cluster.
+
+Still to prove, on a DOKS cluster from a real token: the ProviderConfig key name, the Hermes image,
+command, port and data directory, the Ingress (the cluster needs an ingress controller, which a
+`helm` Workload installing ingress-nginx provides), the endpoint answering with `API_SERVER_KEY`,
+and the deletion order.
 
 ## Capacity: etcd quota, snapshots and memory
 
