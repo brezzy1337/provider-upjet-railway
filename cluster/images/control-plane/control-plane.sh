@@ -138,7 +138,12 @@ CP_ENABLE_WEBHOOKS="${CP_ENABLE_WEBHOOKS:-false}"
 # XR goes away. It lives in kube-controller-manager, so we run a stripped-down
 # kube-controller-manager with only the node-independent controllers enabled.
 CP_ENABLE_CONTROLLER_MANAGER="${CP_ENABLE_CONTROLLER_MANAGER:-true}"
-CP_CONTROLLERS="${CP_CONTROLLERS:-garbagecollector,namespace,serviceaccount,serviceaccount-token,resourcequota,ttl-after-finished}"
+# persistentvolumeclaim-protection-controller: removes the kubernetes.io/pvc-protection
+# finalizer from a PVC that no Pod uses, which is every PVC on a nodeless plane.
+# Without it a PVC applied here (the Workload hermes preset targeting the plane
+# itself, as the harness does) can never be deleted and its namespace never
+# finishes terminating (seen 2026-11-29). Needs no nodes.
+CP_CONTROLLERS="${CP_CONTROLLERS:-garbagecollector,namespace,serviceaccount,serviceaccount-token,resourcequota,ttl-after-finished,persistentvolumeclaim-protection-controller}"
 
 CP_PROVIDER_METRICS_PORT="${CP_PROVIDER_METRICS_PORT:-8090}"
 CP_PROVIDER_ARGS="${CP_PROVIDER_ARGS:-}"

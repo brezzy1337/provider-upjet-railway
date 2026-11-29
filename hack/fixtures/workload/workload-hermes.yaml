@@ -1,0 +1,23 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). The
+# hermes preset applied onto the plane itself through ProviderConfig local:
+# the Composition renders the Namespace, the env Secret (copied from
+# hermes-probe-env, secret-hermes-env.yaml, by provider-kubernetes
+# references.patchesFrom), the PVC, the Deployment, the Service and, because
+# host is set, the Ingress. The plane has no nodes, so the Deployment never
+# gets an available replica: verify expects its Object to stay Ready=False
+# (Synced=True) and the Workload never to reach Ready here. The host is in the
+# reserved .invalid TLD, so nothing resolves it.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-hermes
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: hermes
+  targetNamespace: workload-hermes
+  hermes:
+    secretRef:
+      name: hermes-probe-env
+    host: hermes.probe.invalid

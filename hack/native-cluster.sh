@@ -97,6 +97,28 @@
 # cluster; with a real token in `up` it would, so the probe is not meant for a
 # plane that holds one.
 #
+# Workload (Phase 3 item 3): `verify` applies hack/fixtures/workload against
+# the plane's own Workload XRD and its Composition workload-presets from
+# cluster/compositions. The proof is hermetic: a namespaced ProviderConfig
+# `local` in each of kubernetes.m and helm.m points provider-kubernetes and
+# provider-helm at the plane itself, so a Workload with clusterRef.name local
+# has its Objects applied onto the plane and the chain XRD -> Composition ->
+# functions -> providers is proven with no cloud. `local` takes its credential
+# from a Secret verify builds from the plane's internal kubeconfig file (by
+# path, never on a command line): InjectedIdentity is rest.InClusterConfig()
+# in provider-kubernetes v1.4.1, which provider-helm shares, and a supervised
+# process has no service-account files. The manifests preset must land its
+# ConfigMap in the target namespace and reach Ready; the XRD's CEL rules must
+# refuse a cluster-scoped item and a block of the wrong preset (server-side
+# dry run) and the template must refuse a hostPath volume; the hermes preset
+# must apply Deployment, Service, PVC, Ingress and the copied env Secret (keys
+# compared, values never printed) and stay Ready=False on the Deployment,
+# since nothing schedules Pods here; the helm preset must render its Release,
+# which is installed only with VERIFY_LIVE_HELM=1 (provider-helm pulls the
+# chart from the internet); and deleting the XRs must remove Objects, Releases
+# and target namespaces by themselves. Harness only: `local` hands the plane's
+# admin identity to anyone who can create a Workload in workload-probe.
+#
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
 set -euo pipefail
@@ -722,6 +744,242 @@ kubernetescluster_probe() {
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 
+# composed_resources KUBECTL KC NS XR RESOURCES: one line
+# "<metadata.name> <composition-resource-name>" per resource composed from XR
+# among RESOURCES (kubectl resource names, comma-separated). Crossplane labels
+# a composed resource crossplane.io/composite=<XR> and ANNOTATES it
+# crossplane.io/composition-resource-name (xcrd.AnnotationKeyCompositionResourceName;
+# function-go-templating's gotemplating.fn.crossplane.io/composition-resource-name
+# is translated into it), so the resource name is read from the annotation,
+# never from a label. Exported into bash -c probes with `declare -f`.
+composed_resources() {
+  "$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.crossplane\.io/composition-resource-name}{"\n"}{end}' 2>/dev/null
+}
+
+# workload_teardown NS TARGET_NAMESPACES XR...: delete the Workload XRs named
+# and wait until their composed Objects and Releases, the XRs themselves and
+# the target namespaces (space-separated) are gone. The providers reach the
+# target here (it is the plane itself), so finalizers normally clear by
+# themselves; after 60 s the finalizers of whatever is left are stripped, and
+# the target namespaces are then deleted by hand too, since a `namespace`
+# Object whose finalizer was stripped leaves its v1 Namespace behind. For
+# setup only: the end-of-probe check that deletion cascades on its own runs
+# without this fallback (see workload_probe). Returns 0 once everything is
+# gone (within 120 s after the fallback), 1 otherwise.
+workload_teardown() {
+  local ns="$1" tnss="$2" k=("$BIN/kubectl" --kubeconfig "$KC"); shift 2
+  local xrk=workloads.platform.railway.crossplane.io res=object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io
+  local sel x c
+  sel="crossplane.io/composite in ($(IFS=,; printf '%s' "$*"))"
+  for x in "$@"; do
+    "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+  if ! wait_until 60 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ]' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel"; then
+    for c in $("${k[@]}" -n "$ns" get "$res" -l "$sel" -o name 2>/dev/null); do
+      "${k[@]}" -n "$ns" patch "$c" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+    done
+  fi
+  # shellcheck disable=SC2086
+  "${k[@]}" delete ns $tnss --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  wait_until 120 bash -c '
+    "$1" --kubeconfig "$2" get ns "$3" >/dev/null 2>&1 || exit 1
+    [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
+    for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
+    for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel" "$*" "$xrk" "$tnss"
+}
+
+# Round trip through hack/fixtures/workload against the plane's own Workload
+# API (cluster/compositions/workload, Phase 3 item 3), hermetic: ProviderConfig
+# `local` (kubernetes.m and helm.m, source Secret holding the plane's own
+# internal kubeconfig) points provider-kubernetes and provider-helm at the
+# plane itself, so a Workload with clusterRef.name local has its Objects
+# applied onto the plane and the chain XRD -> Composition -> functions ->
+# providers is proven with no cloud. The manifests preset must land its
+# ConfigMap in the target namespace and bring the XR to Ready; the XRD's CEL
+# rules and the template's guards must refuse a cluster-scoped item, a block
+# of the wrong preset and a hostPath volume; the hermes preset must render and
+# apply all six objects with the pinned image, copy the env Secret (compared
+# by keys), stay Ready=False on the Deployment (no nodes) and publish the
+# endpoint; the helm preset must render its Release (installed only with
+# VERIFY_LIVE_HELM=1: provider-helm pulls the chart from the internet); and
+# deleting the XRs must take Objects, Releases and target namespaces with
+# them. Runs inside verify (it uses `check` and `fails`); setup failures are
+# failures, as in functions_probe.
+workload_probe() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/workload"
+  local ns=workload-probe comp=workload-presets
+  local xrd=workloads.platform.railway.crossplane.io xrk=workloads.platform.railway.crossplane.io
+  local obj=object.kubernetes.m.crossplane.io rel=release.helm.m.crossplane.io
+  local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath
+  local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath
+  local kc_secret=local-kubeconfig env_secret=hermes-probe-env
+  local image=nousresearch/hermes-agent:v0.23.4 tmp x msg
+  check "XRD ${xrd} is Established" \
+    "${k[@]}" wait --for=condition=Established "compositeresourcedefinition.apiextensions.crossplane.io/${xrd}" --timeout=60s || return 0
+  check "CompositionRevision of ${comp} reports ValidPipeline=True" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" get compositionrevision -l "crossplane.io/composition-name=$3" \
+      -o jsonpath="{range .items[*]}{range .status.conditions[?(@.type==\"ValidPipeline\")]}{.status}{\"\n\"}{end}{end}" | grep -qx True' \
+    _ "$BIN/kubectl" "$KC" "$comp" || return 0
+  "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
+  # ProviderConfig local needs a kubeconfig Secret: the plane's own internal
+  # kubeconfig ($KC, certificates inline), handed over by file path like the
+  # supervisor's credential Secrets (the value is never on a command line) and
+  # server-side applied so no last-applied-configuration copy is kept.
+  check "ProviderConfig local (kubernetes.m and helm.m) applies in ${ns} with the kubeconfig Secret ${kc_secret} built from the plane's internal kubeconfig file, and Secret ${env_secret} applies" bash -c '
+    "$1" --kubeconfig "$2" -n "$3" create secret generic "$4" --from-file=kubeconfig="$2" --dry-run=client -o yaml \
+      | "$1" --kubeconfig "$2" apply --server-side --force-conflicts -f - >/dev/null || exit 1
+    "$1" --kubeconfig "$2" apply -f "$5/providerconfig-local.yaml" -f "$5/secret-hermes-env.yaml" >/dev/null' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$kc_secret" "$fx" || return 0
+  # Leftovers of an interrupted run would make "rendered" trivially true.
+  workload_teardown "$ns" "$ns_m $ns_h $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_helm" "$xr_hp" \
+    || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
+
+  # 1. manifests preset, end to end through provider-kubernetes onto the plane.
+  check "workload XR ${xr_m} (preset manifests) applies" "${k[@]}" apply -f "$fx/workload-manifests.yaml" || return 0
+  check "Workload ${xr_m} rendered Object namespace and Object manifest-0 (label crossplane.io/composite=${xr_m})" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "manifest-0 namespace " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$obj"
+  check "provider-kubernetes applied ConfigMap probe-cm into namespace ${ns_m} on the plane (the Composition overwrote the item's namespace)" \
+    wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get configmap probe-cm -o jsonpath="{.data.hello}" 2>/dev/null | grep -qx world' \
+    _ "$BIN/kubectl" "$KC" "$ns_m"
+  check "Workload ${xr_m} Ready=True (manifests preset end to end through provider-kubernetes)" \
+    wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" \
+      -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | grep -qx True' _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk"
+  # status.objects is accepted as a count or as a list of two entries (the
+  # Composition's choice); targetNamespace and providerConfig are strings.
+  check "Workload ${xr_m} status reports targetNamespace ${ns_m}, providerConfig local and 2 objects" \
+    wait_until 60 bash -c '
+      s=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.targetNamespace} {.status.providerConfig}") || exit 1
+      [ "$s" = "$6 local" ] || exit 1
+      o=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.objects}") || exit 1
+      case "$o" in
+        "") exit 1 ;;
+        *[!0-9]*) n=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{range .status.objects[*]}x{\"\n\"}{end}" | grep -c x) ;;
+        *) n=$o ;;
+      esac
+      [ "$n" = 2 ]' _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk" "$ns_m"
+
+  # 2. Admission and template guardrails. The CEL refusals use a server-side
+  # dry run: the apply must FAIL (an apply that goes through is the failure),
+  # and the cluster-scoped case must name the field that would allow it.
+  check "Workload with a cluster-scoped kind in manifests.items is refused by the XRD's CEL rule" bash -c '
+    out=$("$1" --kubeconfig "$2" apply --dry-run=server -f "$3" 2>&1) && exit 1
+    printf "%s" "$out" | grep -q allowClusterScoped' _ "$BIN/kubectl" "$KC" "$fx/workload-manifests-denied.yaml"
+  # Derived from the manifests fixture: the same XR with a hermes block added
+  # after its `preset: manifests` line (the fixture's header says to keep it).
+  tmp="$(mktemp)"
+  sed 's/^  preset: manifests$/&\n  hermes: {secretRef: {name: x}}/' "$fx/workload-manifests.yaml" > "$tmp"
+  if grep -q '^  hermes:' "$tmp"; then
+    check "Workload with preset manifests and a hermes block is refused" bash -c '
+      out=$("$1" --kubeconfig "$2" apply --dry-run=server -f "$3" 2>&1) && exit 1
+      printf "%s" "$out" | grep -qiE "preset|hermes"' _ "$BIN/kubectl" "$KC" "$tmp"
+  else
+    printf 'FAIL  Workload with preset manifests and a hermes block is refused (could not derive the case: no "  preset: manifests" line in workload-manifests.yaml)\n'; fails=$((fails+1))
+  fi
+  rm -f "$tmp"
+  # The schema cannot see inside an opaque item, so the hostPath XR is admitted
+  # and the template must refuse it: a fatal result lands in the XR's
+  # conditions and no Object other than (at most) the namespace one may exist.
+  check "workload XR ${xr_hp} (preset manifests, hostPath item) is admitted (the schema cannot see inside an item; the template must refuse it)" \
+    "${k[@]}" apply -f "$fx/workload-manifests-hostpath.yaml" || return 0
+  if wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" \
+      -o jsonpath="{range .status.conditions[*]}{.message}{\"\n\"}{end}" 2>/dev/null | grep -q hostPath' _ "$BIN/kubectl" "$KC" "$ns" "$xr_hp" "$xrk"; then
+    check "Workload ${xr_hp}: the Composition refuses a hostPath volume (fatal result in the XR's conditions, nothing applied)" bash -c "$(declare -f composed_resources)"'
+      [ -z "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | grep -vx namespace)" ]' _ "$BIN/kubectl" "$KC" "$ns" "$xr_hp" "$obj"
+  else
+    printf "FAIL  Workload %s: the Composition refuses a hostPath volume (fatal result in the XR's conditions, nothing applied)\n" "$xr_hp"; fails=$((fails+1))
+    msg="$("${k[@]}" -n "$ns" get "$xrk" "$xr_hp" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.message}; {end}' 2>/dev/null)"
+    printf 'Workload %s conditions: %s\n' "$xr_hp" "${msg:-<none within 120 s>}" >&2
+  fi
+  "${k[@]}" -n "$ns" delete "$xrk" "$xr_hp" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+
+  # 3. hermes preset. The Objects are applied onto the plane; nothing
+  # schedules the Pods, so the Deployment's Object stays Ready=False by its
+  # CEL readiness and the XR never reaches Ready here (not expected).
+  check "workload XR ${xr_h} (preset hermes) applies" "${k[@]}" apply -f "$fx/workload-hermes.yaml" || return 0
+  check "Workload ${xr_h} rendered Objects namespace, secret, pvc, deployment, service and ingress" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "deployment ingress namespace pvc secret service " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$obj"
+  check "provider-kubernetes applied the Hermes Deployment, Service, PVC and Ingress into namespace ${ns_h} on the plane (image ${image}, container hermes args 'gateway run', env API_SERVER_ENABLED, mount /opt/data)" \
+    wait_until 120 bash -c '
+      "$1" --kubeconfig "$2" -n "$3" get "deployment/$4" "service/$4" "persistentvolumeclaim/$4-data" "ingress/$4" >/dev/null 2>&1 || exit 1
+      c=$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+        -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"hermes\")]}{.image}|{.args[*]}|{.env[*].name}|{.volumeMounts[*].mountPath}{end}") || exit 1
+      img=${c%%|*}; r=${c#*|}; args=${r%%|*}; r=${r#*|}; envs=${r%%|*}; mounts=${r#*|}
+      [ "$img" = "$5" ] && [ "$args" = "gateway run" ] || exit 1
+      case " $envs " in *" API_SERVER_ENABLED "*) ;; *) exit 1 ;; esac
+      case " $mounts " in *" /opt/data "*) ;; *) exit 1 ;; esac' _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h" "$image"
+  # Keys only: a go-template over .data prints the (sorted) key names of each
+  # Secret and the two lists must be equal and non-empty. No value is read.
+  check "Secret ${env_secret} was copied into ${ns_h} as ${xr_h}-env by provider-kubernetes references (keys match, values never printed)" \
+    wait_until 120 bash -c '
+      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
+      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
+      [ "$a" = "$b" ]' _ "$BIN/kubectl" "$KC" "$ns" "$env_secret" "$ns_h" "${xr_h}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+  check "Object deployment of ${xr_h} is Synced=True and Ready=False on the nodeless plane (DeriveFromCelQuery availableReplicas>=1 cannot hold without nodes)" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      n=$(composed_resources "$1" "$2" "$3" "$4" "$5" | grep " deployment$" | cut -d" " -f1); [ -n "$n" ] || exit 1
+      [ "$("$1" --kubeconfig "$2" -n "$3" get "$5" "$n" \
+        -o jsonpath="{.status.conditions[?(@.type==\"Synced\")].status} {.status.conditions[?(@.type==\"Ready\")].status}")" = "True False" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$obj"
+  check "Workload ${xr_h} status.endpoint is https://hermes.probe.invalid" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.endpoint}" | grep -qxF "https://hermes.probe.invalid"' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$xrk"
+
+  # 4. helm preset: the render is checked on the composed Release's spec; the
+  # install is opt-in (provider-helm fetches the chart from the internet and
+  # installs it onto the plane). The XR goes right after either way; in the
+  # default path provider-helm may have begun the install in the meantime,
+  # which the delete then uninstalls (checked in the teardown below).
+  check "workload XR ${xr_helm} (preset helm) applies" "${k[@]}" apply -f "$fx/workload-helm.yaml" || return 0
+  check "Workload ${xr_helm} rendered a Release with chart ingress-nginx 4.13.0 from https://kubernetes.github.io/ingress-nginx into namespace ${ns_helm}, providerConfigRef local (kind ProviderConfig)" \
+    wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+      -o jsonpath="{range .items[*]}{.spec.forProvider.chart.name} {.spec.forProvider.chart.version} {.spec.forProvider.chart.repository} {.spec.forProvider.namespace} {.spec.providerConfigRef.kind} {.spec.providerConfigRef.name}{\"\n\"}{end}" \
+      | grep -qxF "ingress-nginx 4.13.0 https://kubernetes.github.io/ingress-nginx $6 ProviderConfig local"' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_helm" "$rel" "$ns_helm"
+  if [ "${VERIFY_LIVE_HELM:-}" = "1" ]; then
+    if wait_until 300 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+        -o jsonpath="{.items[0].status.conditions[?(@.type==\"Ready\")].status}" | grep -qx True' _ "$BIN/kubectl" "$KC" "$ns" "$xr_helm" "$rel"; then
+      printf 'PASS  Release of %s reaches Ready=True (provider-helm installed the chart onto the plane)\n' "$xr_helm"
+    else
+      printf 'FAIL  Release of %s reaches Ready=True (provider-helm installed the chart onto the plane)\n' "$xr_helm"; fails=$((fails+1))
+      msg="$("${k[@]}" -n "$ns" get "$rel" -l "crossplane.io/composite=$xr_helm" \
+        -o jsonpath='{.items[0].status.conditions[?(@.type=="Synced")].message}' 2>/dev/null)"
+      printf 'Release Synced condition: %s\n' "${msg:-<none within 300 s>}" >&2
+    fi
+    "${k[@]}" -n "$ns" delete "$xrk" "$xr_helm" --wait=false >/dev/null 2>&1 || true
+    check "deleting Workload ${xr_helm} uninstalls the chart (its Release is gone)" \
+      wait_until 180 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ]' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$xr_helm" "$rel"
+  else
+    printf 'SKIP  helm preset install (set VERIFY_LIVE_HELM=1; provider-helm pulls the chart from the internet and installs it onto the plane)\n'
+    "${k[@]}" -n "$ns" delete "$xrk" "$xr_helm" --wait=false >/dev/null 2>&1 || true
+  fi
+
+  # 5. Deletion must cascade on its own: XRs -> Objects and Releases -> the
+  # objects they applied, the target namespaces included (the plane's
+  # namespace controller runs, so they do go). No finalizer fallback here;
+  # workload_teardown's is for the leftovers of an interrupted run only. The
+  # probe namespace must still answer, so a dead API server cannot pass this.
+  for x in "$xr_m" "$xr_h" "$xr_helm"; do
+    "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+  check "deleting the Workload XRs removes their Objects and Releases and the target namespaces" \
+    wait_until 180 bash -c '
+      "$1" --kubeconfig "$2" get ns "$3" >/dev/null 2>&1 || exit 1
+      [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
+      for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
+      for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_helm},${xr_hp})" \
+    "$xr_m $xr_h $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_helm $ns_hp"
+  "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
+}
+
 verify() {
   export_env
   local KC="${HOME_DIR}/kubeconfig"
@@ -1087,6 +1345,14 @@ verify() {
   else
     printf 'SKIP  kubernetescluster round trip (CP_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
   fi
+  # Phase 3 item 3: the plane's own Workload API, proven onto the plane itself
+  # through ProviderConfig local; the same pipeline shape, skipped with the
+  # functions as well.
+  if [ -n "$(functions_list)" ]; then
+    workload_probe
+  else
+    printf 'SKIP  workload round trip (CP_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
+  fi
 
   say "cluster contents"
   "${k[@]}" get crd -o name | wc -l | xargs printf 'CRDs: %s\n'
@@ -1094,6 +1360,7 @@ verify() {
   "${k[@]}" get providerconfig.digitalocean.crossplane.io 2>&1 | head -3 || true
   "${k[@]}" get functionrevision.pkg.crossplane.io 2>&1 | head -4 || true
   "${k[@]}" get kubernetesclusters.platform.railway.crossplane.io -A 2>&1 | head -3 || true
+  "${k[@]}" get workloads.platform.railway.crossplane.io -A 2>&1 | head -3 || true
 
   [ "$fails" -eq 0 ] || { echo "$fails check(s) failed" >&2; return 1; }
   say "all checks passed"

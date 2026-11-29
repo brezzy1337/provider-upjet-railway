@@ -107,3 +107,9 @@ spec:
                 description: >-
                   Name of the Secret in this namespace that holds the kubeconfig
                   (spec.connectionSecretName or its default).
+              providerConfig:
+                type: string
+                description: >-
+                  Name of the namespaced ProviderConfigs (kubernetes.m.crossplane.io and
+                  helm.m.crossplane.io) composed in this namespace from the kubeconfig Secret;
+                  what a Workload's spec.clusterRef.name resolves to. Equals metadata.name.

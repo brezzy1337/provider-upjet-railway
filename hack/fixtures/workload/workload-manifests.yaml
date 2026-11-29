@@ -1,0 +1,28 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). The
+# manifests preset of the product API from cluster/compositions/workload: one
+# ConfigMap applied onto the plane itself through ProviderConfig local
+# (providerconfig-local.yaml). The item's metadata.namespace is deliberately
+# wrong: the Composition must overwrite it with spec.targetNamespace, and
+# verify looks for the ConfigMap in workload-target, not in
+# should-be-overwritten. verify also derives the "preset manifests with a
+# hermes block" refusal case from this file with sed, inserting a hermes
+# block after the `preset: manifests` line, so keep that line as it is.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-manifests
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: manifests
+  targetNamespace: workload-target
+  manifests:
+    items:
+    - apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: probe-cm
+        namespace: should-be-overwritten
+      data:
+        hello: world

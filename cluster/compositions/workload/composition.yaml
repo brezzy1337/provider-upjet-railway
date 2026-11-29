@@ -1,0 +1,468 @@
+# The one Composition of the Workload product API (Phase 3, item 3). One
+# pipeline step renders, through function-go-templating, the preset named by
+# spec.preset; function-auto-ready marks the composite Ready once every composed
+# resource is. Everything composed is a namespaced provider-kubernetes Object
+# (kubernetes.m.crossplane.io/v1alpha1) or provider-helm Release
+# (helm.m.crossplane.io/v1beta1) in the composite's namespace, each pointed at
+# providerConfigRef {kind: ProviderConfig, name: spec.clusterRef.name}: the
+# namespaced ProviderConfigs the KubernetesCluster Composition writes from the
+# cluster's kubeconfig Secret, never the ClusterProviderConfig/default the CRDs
+# default to (the plane has none for these two providers).
+#
+# Objects carry explicit names, <xr name>-<composition resource name>, so that
+# spec.references[].dependsOn can name them: provider-kubernetes then puts a
+# finalizer on the referenced Object, which orders deletion (the Namespace
+# Object goes last, the Secret Object after the Deployment). It does not order
+# creation: all composed resources are created in one pass and an Object whose
+# namespace does not exist yet fails its first apply and retries.
+#
+# Guardrails: the namespace inside the target cluster is always
+# spec.targetNamespace (default: metadata.name), written over whatever a
+# manifest said; the manifests preset refuses, with sprig's fail, hostPath
+# volumes, privileged containers and hostNetwork/hostPID/hostIPC. A fail makes
+# the function return a fatal result: nothing is composed and the composite's
+# Synced condition carries the message. The XRD's CEL rules handle the kind
+# deny list and the preset/block pairing before the Composition runs.
+#
+# Nothing sensitive passes through this template: the hermes Secret is copied
+# by provider-kubernetes at reconcile time (spec.references[].patchesFrom from
+# the Secret in the composite's namespace into the Object's manifest data), so
+# the Object's spec on the plane holds no data. The copy is visible in the
+# Object's status.atProvider.manifest, in the same namespace as the source.
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: workload-presets
+  labels:
+    platform.railway.crossplane.io/preset: all
+spec:
+  compositeTypeRef:
+    apiVersion: platform.railway.crossplane.io/v1alpha1
+    kind: Workload
+  mode: Pipeline
+  pipeline:
+  - step: render
+    functionRef:
+      name: function-go-templating
+    input:
+      apiVersion: gotemplating.fn.crossplane.io/v1beta1
+      kind: GoTemplate
+      source: Inline
+      inline:
+        template: |
+          {{- /* The Namespace Object every preset starts with (helm: unless
+                 spec.helm.skipCreateNamespace). Readiness SuccessfulCreate: a
+                 Namespace has no condition worth waiting for. */}}
+          {{- define "workload.namespace" }}
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ .name }}-namespace
+            annotations:
+              {{ setResourceNameAnnotation "namespace" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ .pc | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: {{ .ns | quote }}
+            readiness:
+              policy: SuccessfulCreate
+          {{- end }}
+          {{- $xr := .observed.composite.resource }}
+          {{- $spec := $xr.spec }}
+          {{- $name := $xr.metadata.name }}
+          {{- $xrns := $xr.metadata.namespace }}
+          {{- $pc := $spec.clusterRef.name }}
+          {{- $ns := $spec.targetNamespace | default $name }}
+          {{- $common := dict "name" $name "pc" $pc "ns" $ns }}
+          {{- /* Kinds the XRD's CEL deny list names; they are cluster-scoped, so
+                 they get no namespace override when allowClusterScoped lets them in. */}}
+          {{- $clusterKinds := list "Namespace" "ClusterRole" "ClusterRoleBinding" "CustomResourceDefinition" "PersistentVolume" "StorageClass" "Node" "MutatingWebhookConfiguration" "ValidatingWebhookConfiguration" "APIService" "PriorityClass" }}
+          {{- $objects := 0 }}
+          {{- $endpoint := "" }}
+          {{- if eq $spec.preset "manifests" }}
+          {{- $m := $spec.manifests }}
+          {{- template "workload.namespace" $common }}
+          {{- $objects = 1 }}
+          {{- range $i, $item := $m.items }}
+          {{- /* deepCopy so the walk and the namespace override never touch the
+                 request. dig takes a default for every missing path, so an item
+                 without metadata, spec or pod template is fine. */}}
+          {{- $obj := deepCopy $item }}
+          {{- $meta := dig "metadata" (dict) $obj }}
+          {{- $kind := dig "kind" "" $obj }}
+          {{- $where := printf "spec.manifests.items[%d] (%s %s)" $i $kind (dig "name" "<unnamed>" $meta) }}
+          {{- if not (has $kind $clusterKinds) }}
+          {{- $_ := set $meta "namespace" $ns }}
+          {{- $_ := set $obj "metadata" $meta }}
+          {{- end }}
+          {{- /* Pod specs an item can carry: a Pod's own, a workload's
+                 template, a CronJob's job template. hostPath, privileged and the
+                 host namespaces are refused wherever they appear in them. */}}
+          {{- $podSpecs := list (dig "spec" (dict) $obj) (dig "spec" "template" "spec" (dict) $obj) (dig "spec" "jobTemplate" "spec" "template" "spec" (dict) $obj) }}
+          {{- range $ps := $podSpecs }}
+          {{- if kindIs "map" $ps }}
+          {{- range $flag := list "hostNetwork" "hostPID" "hostIPC" }}
+          {{- if eq (dig $flag false $ps) true }}
+          {{- fail (printf "%s sets %s: true; the manifests preset does not allow host namespaces" $where $flag) }}
+          {{- end }}
+          {{- end }}
+          {{- range $v := dig "volumes" (list) $ps }}
+          {{- if and (kindIs "map" $v) (hasKey $v "hostPath") }}
+          {{- fail (printf "%s mounts a hostPath volume (%s); the manifests preset does not allow hostPath" $where (dig "name" "<unnamed>" $v)) }}
+          {{- end }}
+          {{- end }}
+          {{- range $c := concat (dig "containers" (list) $ps) (dig "initContainers" (list) $ps) }}
+          {{- if and (kindIs "map" $c) (eq (dig "securityContext" "privileged" false $c) true) }}
+          {{- fail (printf "%s runs container %s privileged; the manifests preset does not allow privileged containers" $where (dig "name" "<unnamed>" $c)) }}
+          {{- end }}
+          {{- end }}
+          {{- end }}
+          {{- end }}
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-manifest-{{ $i }}
+            annotations:
+              {{ setResourceNameAnnotation (printf "manifest-%d" $i) }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                {{- toYaml $obj | trimSuffix "\n" | nindent 8 }}
+            readiness:
+              policy: SuccessfulCreate
+          {{- $objects = add1 $objects }}
+          {{- end }}
+          {{- else if eq $spec.preset "helm" }}
+          {{- $h := $spec.helm }}
+          {{- $skip := dig "skipCreateNamespace" false $h }}
+          {{- $release := dig "releaseName" "" $h | default $name }}
+          {{- if not $skip }}
+          {{- template "workload.namespace" $common }}
+          {{- $objects = add1 $objects }}
+          {{- end }}
+          ---
+          # The Release's metadata.name is the Helm release name (the CRD has no
+          # release-name field), so it is set explicitly. wait: true makes the
+          # Release Ready only once the chart's workloads are.
+          apiVersion: helm.m.crossplane.io/v1beta1
+          kind: Release
+          metadata:
+            name: {{ $release | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "release" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            forProvider:
+              chart:
+                {{- range $k, $v := $h.chart }}
+                {{ $k }}: {{ $v | quote }}
+                {{- end }}
+              namespace: {{ $ns | quote }}
+              # true when the Namespace Object above owns the namespace, so Helm
+              # does not race it; false when the user skipped the Object and Helm
+              # creates the namespace itself if it is missing.
+              skipCreateNamespace: {{ not $skip }}
+              wait: true
+              {{- with dig "values" (dict) $h }}
+              values:
+                {{- toYaml . | trimSuffix "\n" | nindent 8 }}
+              {{- end }}
+          {{- $objects = add1 $objects }}
+          {{- else if eq $spec.preset "hermes" }}
+          {{- $hm := $spec.hermes }}
+          {{- $image := dig "image" "nousresearch/hermes-agent:v0.23.4" $hm }}
+          {{- $replicas := dig "replicas" 1 $hm }}
+          {{- $volumeSize := dig "volumeSize" "10Gi" $hm }}
+          {{- $storageClass := dig "storageClassName" "" $hm }}
+          {{- $host := dig "host" "" $hm }}
+          {{- $ingressClass := dig "ingressClassName" "nginx" $hm }}
+          {{- $res := dig "resources" (dict) $hm }}
+          {{- $cpu := dig "cpu" "2" $res }}
+          {{- $memory := dig "memory" "4Gi" $res }}
+          {{- $secretSource := $hm.secretRef.name }}
+          {{- $envSecret := printf "%s-env" $name }}
+          {{- $labels := dict "app.kubernetes.io/name" "hermes-agent" "app.kubernetes.io/instance" $name }}
+          {{- if $host }}
+          {{- $endpoint = printf "https://%s" $host }}
+          {{- else }}
+          {{- $endpoint = printf "http://%s.%s.svc:8642" $name $ns }}
+          {{- end }}
+          {{- template "workload.namespace" $common }}
+          ---
+          # The agent's environment. No data in this template: patchesFrom makes
+          # provider-kubernetes read the Secret spec.hermes.secretRef names, in the
+          # composite's namespace on the plane, and set the manifest's data from
+          # it at reconcile time (fieldPath data -> toFieldPath data). The source
+          # Secret gets a finalizer while this Object exists.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-secret
+            annotations:
+              {{ setResourceNameAnnotation "secret" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            - patchesFrom:
+                apiVersion: v1
+                kind: Secret
+                name: {{ $secretSource | quote }}
+                namespace: {{ $xrns | quote }}
+                fieldPath: data
+              toFieldPath: data
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Secret
+                metadata:
+                  name: {{ $envSecret | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                type: Opaque
+            readiness:
+              policy: SuccessfulCreate
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-pvc
+            annotations:
+              {{ setResourceNameAnnotation "pvc" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: PersistentVolumeClaim
+                metadata:
+                  name: {{ $name }}-data
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  accessModes:
+                  - ReadWriteOnce
+                  {{- with $storageClass }}
+                  storageClassName: {{ . | quote }}
+                  {{- end }}
+                  resources:
+                    requests:
+                      storage: {{ $volumeSize | quote }}
+            readiness:
+              policy: SuccessfulCreate
+          ---
+          # Ready once at least one replica is available: the readiness of a
+          # Deployment is in its status, which SuccessfulCreate would not read.
+          # Optional field selection (object.?status) is enabled in
+          # provider-kubernetes's CEL environment, so a missing status is 0.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-deployment
+            annotations:
+              {{ setResourceNameAnnotation "deployment" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            - dependsOn:
+                name: {{ $name }}-secret
+                namespace: {{ $xrns | quote }}
+            - dependsOn:
+                name: {{ $name }}-pvc
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  replicas: {{ $replicas }}
+                  # Recreate: the data volume is ReadWriteOnce, so the old pod must
+                  # release it before the new one can mount it.
+                  strategy:
+                    type: Recreate
+                  selector:
+                    matchLabels:
+                      {{- toYaml $labels | trimSuffix "\n" | nindent 14 }}
+                  template:
+                    metadata:
+                      labels:
+                        {{- toYaml $labels | trimSuffix "\n" | nindent 16 }}
+                    spec:
+                      containers:
+                      - name: hermes
+                        image: {{ $image | quote }}
+                        args:
+                        - gateway
+                        - run
+                        env:
+                        - name: API_SERVER_ENABLED
+                          value: "true"
+                        - name: API_SERVER_HOST
+                          value: "0.0.0.0"
+                        - name: API_SERVER_PORT
+                          value: "8642"
+                        - name: HERMES_HOME
+                          value: /opt/data
+                        envFrom:
+                        - secretRef:
+                            name: {{ $envSecret | quote }}
+                        ports:
+                        - name: api
+                          containerPort: 8642
+                          protocol: TCP
+                        readinessProbe:
+                          tcpSocket:
+                            port: 8642
+                          initialDelaySeconds: 20
+                          periodSeconds: 10
+                        resources:
+                          requests:
+                            cpu: {{ $cpu | quote }}
+                            memory: {{ $memory | quote }}
+                          limits:
+                            cpu: {{ $cpu | quote }}
+                            memory: {{ $memory | quote }}
+                        volumeMounts:
+                        - name: data
+                          mountPath: /opt/data
+                      volumes:
+                      - name: data
+                        persistentVolumeClaim:
+                          claimName: {{ $name }}-data
+            readiness:
+              policy: DeriveFromCelQuery
+              celQuery: object.?status.?availableReplicas.orValue(0) >= 1
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-service
+            annotations:
+              {{ setResourceNameAnnotation "service" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  type: ClusterIP
+                  selector:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                  ports:
+                  - name: api
+                    port: 8642
+                    targetPort: 8642
+                    protocol: TCP
+            readiness:
+              policy: SuccessfulCreate
+          {{- $objects = 5 }}
+          {{- if $host }}
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-ingress
+            annotations:
+              {{ setResourceNameAnnotation "ingress" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  ingressClassName: {{ $ingressClass | quote }}
+                  rules:
+                  - host: {{ $host | quote }}
+                    http:
+                      paths:
+                      - path: /
+                        pathType: Prefix
+                        backend:
+                          service:
+                            name: {{ $name | quote }}
+                            port:
+                              number: 8642
+            readiness:
+              policy: SuccessfulCreate
+          {{- $objects = add1 $objects }}
+          {{- end }}
+          {{- end }}
+          ---
+          # Composite status: a document of the composite's own type without a
+          # composition-resource-name annotation updates the XR's status and
+          # composes nothing (function-go-templating v0.13.3 README, "Updating
+          # status"). Emitted on every pass, all four fields come from the spec and
+          # from what was rendered, so they are set from the first reconcile.
+          apiVersion: platform.railway.crossplane.io/v1alpha1
+          kind: Workload
+          status:
+            targetNamespace: {{ $ns | quote }}
+            providerConfig: {{ $pc | quote }}
+            endpoint: {{ $endpoint | quote }}
+            objects: {{ $objects }}
+  - step: ready
+    functionRef:
+      name: function-auto-ready
