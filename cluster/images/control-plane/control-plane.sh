@@ -7,7 +7,7 @@
 #
 #   1. etcd                        (then a maintenance pass: defrag, snapshot)
 #   2. kube-apiserver              (own end-to-end TLS on $CP_APISERVER_PORT)
-#   3. kube-controller-manager     (optional; garbage collector + namespace only)
+#   3. kube-controller-manager     (optional; the node-independent controllers in CP_CONTROLLERS)
 #   4. CRDs                        (Crossplane core via `crossplane core init`,
 #                                   plus the four providers' package/crds, CP_CRD_DIRS)
 #   5. crossplane core start       (out-of-cluster, package manager set to External)
@@ -138,7 +138,7 @@ CP_ENABLE_WEBHOOKS="${CP_ENABLE_WEBHOOKS:-false}"
 # XR goes away. It lives in kube-controller-manager, so we run a stripped-down
 # kube-controller-manager with only the node-independent controllers enabled.
 CP_ENABLE_CONTROLLER_MANAGER="${CP_ENABLE_CONTROLLER_MANAGER:-true}"
-# persistentvolumeclaim-protection-controller: removes the kubernetes.io/pvc-protection
+# The persistentvolumeclaim-protection-controller removes the kubernetes.io/pvc-protection
 # finalizer from a PVC that no Pod uses, which is every PVC on a nodeless plane.
 # Without it a PVC applied here (the Workload hermes preset targeting the plane
 # itself, as the harness does) can never be deleted and its namespace never
@@ -2216,7 +2216,11 @@ start_provider_digitalocean() {
 # to the manager); --no-enable-watches is kingpin's negation of
 # --enable-watches, on by default since v1.4.0 and a per-Object informer in
 # the target cluster that this plane does not need and cannot afford in
-# memory. At startup it lists its ProviderConfigs to size the client cache
+# memory.
+# --sanitize-secrets redacts Secret data from an Object's status.atProvider.manifest
+# (an Object that composes a Secret, as the Workload hermes preset does, would
+# otherwise mirror the Secret's data into the plane's etcd and into anything that
+# reads Object status). At startup it lists its ProviderConfigs to size the client cache
 # and exits if that takes over 300 s, so it starts after apply_crds (a group
 # whose CRD is missing counts as zero, not as an error).
 start_provider_kubernetes() {
@@ -2229,6 +2233,7 @@ start_provider_kubernetes() {
       --health-probe-bind-addr "127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}" \
       --certs-dir="" \
       --no-enable-watches \
+      --sanitize-secrets \
       ${CP_DEBUG:+--debug} \
       ${CP_PROVIDER_KUBERNETES_ARGS}
   wait_ready "provider-kubernetes /healthz" "${CP_READY_TIMEOUT}" \

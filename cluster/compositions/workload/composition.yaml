@@ -18,11 +18,25 @@
 #
 # Guardrails: the namespace inside the target cluster is always
 # spec.targetNamespace (default: metadata.name), written over whatever a
-# manifest said; the manifests preset refuses, with sprig's fail, hostPath
-# volumes, privileged containers and hostNetwork/hostPID/hostIPC. A fail makes
-# the function return a fatal result: nothing is composed and the composite's
-# Synced condition carries the message. The XRD's CEL rules handle the kind
-# deny list and the preset/block pairing before the Composition runs.
+# manifest said, and the Namespace this Composition writes carries the Pod
+# Security Admission labels pod-security.kubernetes.io/enforce: baseline and
+# enforce-version: latest. That is the enforceable control: the API server of
+# the target cluster refuses privileged containers, hostPath volumes, host
+# namespaces, hostPort and dangerous capabilities for every Pod created in the
+# namespace, whoever creates it (a Deployment, a Job, a Helm chart, a custom
+# resource's controller). The manifests preset additionally refuses, with
+# sprig's fail, hostPath volumes, privileged containers and
+# hostNetwork/hostPID/hostIPC in the pod specs it can see: a convenience check
+# that fails early with a readable error instead of an admission error on the
+# Pod later. A fail makes the function return a fatal result: nothing is
+# composed and the composite's Synced condition carries the message. The XRD's
+# CEL rules handle the kind deny list, the preset/block pairing and the helm
+# chart pin before the Composition runs.
+#
+# Readiness of the Objects: provider-kubernetes's CRD defaults
+# spec.readiness.policy to SuccessfulCreate (Ready once the apply succeeded),
+# which is right for everything here but the Deployment, so only the Deployment
+# sets a readiness block (DeriveFromCelQuery on its Available condition).
 #
 # Nothing sensitive passes through this template: the hermes Secret is copied
 # by provider-kubernetes at reconcile time (spec.references[].patchesFrom from
@@ -51,8 +65,13 @@ spec:
       inline:
         template: |
           {{- /* The Namespace Object every preset starts with (helm: unless
-                 spec.helm.skipCreateNamespace). Readiness SuccessfulCreate: a
-                 Namespace has no condition worth waiting for. */}}
+                 spec.helm.skipCreateNamespace). The Pod Security Admission
+                 labels make the target cluster enforce the baseline profile on
+                 every Pod in it; a workload that needs more than baseline brings
+                 its own namespace (manifests with allowClusterScoped, or helm
+                 with skipCreateNamespace) and answers for it. Readiness is the
+                 CRD default, SuccessfulCreate: a Namespace has no condition
+                 worth waiting for. */}}
           {{- define "workload.namespace" }}
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
@@ -71,8 +90,9 @@ spec:
                 kind: Namespace
                 metadata:
                   name: {{ .ns | quote }}
-            readiness:
-              policy: SuccessfulCreate
+                  labels:
+                    pod-security.kubernetes.io/enforce: baseline
+                    pod-security.kubernetes.io/enforce-version: latest
           {{- end }}
           {{- $xr := .observed.composite.resource }}
           {{- $spec := $xr.spec }}
@@ -81,9 +101,11 @@ spec:
           {{- $pc := $spec.clusterRef.name }}
           {{- $ns := $spec.targetNamespace | default $name }}
           {{- $common := dict "name" $name "pc" $pc "ns" $ns }}
-          {{- /* Kinds the XRD's CEL deny list names; they are cluster-scoped, so
-                 they get no namespace override when allowClusterScoped lets them in. */}}
-          {{- $clusterKinds := list "Namespace" "ClusterRole" "ClusterRoleBinding" "CustomResourceDefinition" "PersistentVolume" "StorageClass" "Node" "MutatingWebhookConfiguration" "ValidatingWebhookConfiguration" "APIService" "PriorityClass" }}
+          {{- /* Kinds the XRD's CEL deny list names; they are cluster-scoped (or,
+                 for List, a wrapper around arbitrary objects), so they get no
+                 namespace override when allowClusterScoped lets them in. Keep in
+                 sync with the deny-list rule in xrd.yaml. */}}
+          {{- $clusterKinds := list "Namespace" "ClusterRole" "ClusterRoleBinding" "CustomResourceDefinition" "PersistentVolume" "StorageClass" "Node" "MutatingWebhookConfiguration" "ValidatingWebhookConfiguration" "APIService" "PriorityClass" "List" }}
           {{- $objects := 0 }}
           {{- $endpoint := "" }}
           {{- if eq $spec.preset "manifests" }}
@@ -143,8 +165,6 @@ spec:
             forProvider:
               manifest:
                 {{- toYaml $obj | trimSuffix "\n" | nindent 8 }}
-            readiness:
-              policy: SuccessfulCreate
           {{- $objects = add1 $objects }}
           {{- end }}
           {{- else if eq $spec.preset "helm" }}
@@ -192,6 +212,7 @@ spec:
           {{- $volumeSize := dig "volumeSize" "10Gi" $hm }}
           {{- $storageClass := dig "storageClassName" "" $hm }}
           {{- $host := dig "host" "" $hm }}
+          {{- $tls := dig "tlsSecretName" "" $hm }}
           {{- $ingressClass := dig "ingressClassName" "nginx" $hm }}
           {{- $res := dig "resources" (dict) $hm }}
           {{- $cpu := dig "cpu" "2" $res }}
@@ -199,8 +220,13 @@ spec:
           {{- $secretSource := $hm.secretRef.name }}
           {{- $envSecret := printf "%s-env" $name }}
           {{- $labels := dict "app.kubernetes.io/name" "hermes-agent" "app.kubernetes.io/instance" $name }}
-          {{- if $host }}
+          {{- /* The endpoint is what the rendered Ingress serves: https only
+                 when a TLS Secret is named, plain http on the host otherwise,
+                 the in-cluster Service URL without an Ingress. */}}
+          {{- if and $host $tls }}
           {{- $endpoint = printf "https://%s" $host }}
+          {{- else if $host }}
+          {{- $endpoint = printf "http://%s" $host }}
           {{- else }}
           {{- $endpoint = printf "http://%s.%s.svc:8642" $name $ns }}
           {{- end }}
@@ -242,8 +268,6 @@ spec:
                   labels:
                     {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
                 type: Opaque
-            readiness:
-              policy: SuccessfulCreate
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
@@ -277,13 +301,13 @@ spec:
                   resources:
                     requests:
                       storage: {{ $volumeSize | quote }}
-            readiness:
-              policy: SuccessfulCreate
           ---
-          # Ready once at least one replica is available: the readiness of a
-          # Deployment is in its status, which SuccessfulCreate would not read.
-          # Optional field selection (object.?status) is enabled in
-          # provider-kubernetes's CEL environment, so a missing status is 0.
+          # Ready once the Deployment reports Available=True: its readiness is
+          # in its status, which the default SuccessfulCreate would not read.
+          # Optional field selection (object.?status.?conditions.orValue([])) is
+          # what provider-kubernetes v1.4.1 documents for DeriveFromCelQuery and
+          # is enabled in its CEL environment, so a Deployment without a status
+          # yet evaluates to false instead of erroring.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
@@ -327,9 +351,26 @@ spec:
                       labels:
                         {{- toYaml $labels | trimSuffix "\n" | nindent 16 }}
                     spec:
+                      # The agent calls no Kubernetes API, so no service-account
+                      # token is mounted. Pod and container hardening below is what
+                      # the restricted PSA profile asks for, minus runAsNonRoot and
+                      # readOnlyRootFilesystem: the image's uid and the paths it
+                      # writes outside /opt/data are unconfirmed, so those two wait
+                      # for a live run rather than guess and crash-loop.
+                      automountServiceAccountToken: false
+                      securityContext:
+                        seccompProfile:
+                          type: RuntimeDefault
                       containers:
                       - name: hermes
                         image: {{ $image | quote }}
+                        securityContext:
+                          allowPrivilegeEscalation: false
+                          capabilities:
+                            drop:
+                            - ALL
+                          seccompProfile:
+                            type: RuntimeDefault
                         args:
                         - gateway
                         - run
@@ -370,7 +411,7 @@ spec:
                           claimName: {{ $name }}-data
             readiness:
               policy: DeriveFromCelQuery
-              celQuery: object.?status.?availableReplicas.orValue(0) >= 1
+              celQuery: object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
@@ -404,8 +445,6 @@ spec:
                     port: 8642
                     targetPort: 8642
                     protocol: TCP
-            readiness:
-              policy: SuccessfulCreate
           {{- $objects = 5 }}
           {{- if $host }}
           ---
@@ -434,6 +473,15 @@ spec:
                     {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
                 spec:
                   ingressClassName: {{ $ingressClass | quote }}
+                  {{- with $tls }}
+                  # The TLS Secret is the user's (or cert-manager's), in the
+                  # target namespace; the Composition never sees it. Without it
+                  # the Ingress serves http and the bearer token travels in clear.
+                  tls:
+                  - hosts:
+                    - {{ $host | quote }}
+                    secretName: {{ . | quote }}
+                  {{- end }}
                   rules:
                   - host: {{ $host | quote }}
                     http:
@@ -445,8 +493,6 @@ spec:
                             name: {{ $name | quote }}
                             port:
                               number: 8642
-            readiness:
-              policy: SuccessfulCreate
           {{- $objects = add1 $objects }}
           {{- end }}
           {{- end }}

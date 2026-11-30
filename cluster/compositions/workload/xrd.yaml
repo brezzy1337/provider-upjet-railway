@@ -15,7 +15,10 @@
 # cluster is spec.targetNamespace (default: metadata.name) and is written by
 # the Composition over whatever a manifest said; cluster-scoped kinds in the
 # manifests preset need spec.manifests.allowClusterScoped; the Composition
-# refuses hostPath volumes, privileged containers and host namespaces. The
+# labels the namespace for Pod Security Admission at the baseline level, which
+# is the enforceable control on what runs there (its template-level refusal of
+# hostPath, privileged and host namespaces is a convenience check with an
+# early, readable error); the helm preset requires a pinned chart version. The
 # supervisor applies this file at boot with server-side apply; the harness
 # applies the same directory.
 apiVersion: apiextensions.crossplane.io/v2
@@ -55,10 +58,15 @@ spec:
               message: spec.manifests is required when preset is manifests and not allowed otherwise
             - rule: "!has(self.manifests) || self.manifests.items.all(i, has(i.apiVersion) && has(i.kind))"
               message: every spec.manifests.items entry needs apiVersion and kind
-            - rule: "!has(self.manifests) || self.manifests.allowClusterScoped || !self.manifests.items.exists(i, has(i.kind) && i.kind in ['Namespace', 'ClusterRole', 'ClusterRoleBinding', 'CustomResourceDefinition', 'PersistentVolume', 'StorageClass', 'Node', 'MutatingWebhookConfiguration', 'ValidatingWebhookConfiguration', 'APIService', 'PriorityClass'])"
+            # Keep this kind list in sync with $clusterKinds in composition.yaml.
+            # List is in it because a kind: List wraps arbitrary objects, which
+            # the namespace override and the pod-spec walk would not see into.
+            - rule: "!has(self.manifests) || self.manifests.allowClusterScoped || !self.manifests.items.exists(i, has(i.kind) && i.kind in ['Namespace', 'ClusterRole', 'ClusterRoleBinding', 'CustomResourceDefinition', 'PersistentVolume', 'StorageClass', 'Node', 'MutatingWebhookConfiguration', 'ValidatingWebhookConfiguration', 'APIService', 'PriorityClass', 'List'])"
               message: cluster-scoped kinds in spec.manifests.items need spec.manifests.allowClusterScoped
             - rule: "!has(self.helm) || has(self.helm.chart.url) || (has(self.helm.chart.repository) && has(self.helm.chart.name))"
               message: spec.helm.chart needs url, or repository and name
+            - rule: "!has(self.helm) || has(self.helm.chart.version)"
+              message: helm.chart.version is required (an unpinned chart floats)
             properties:
               clusterRef:
                 type: object
@@ -145,12 +153,25 @@ spec:
                     type: string
                     description: >-
                       Host of an Ingress in front of the agent's API. No Ingress is rendered when
-                      unset; status.endpoint is then the in-cluster Service URL.
+                      unset; status.endpoint is then the in-cluster Service URL. With host and
+                      without tlsSecretName the Ingress serves plain HTTP and status.endpoint is
+                      http://<host>.
                     maxLength: 253
                   ingressClassName:
                     type: string
                     description: ingressClassName of the Ingress rendered when host is set.
                     default: nginx
+                  tlsSecretName:
+                    type: string
+                    description: >-
+                      Name of a TLS Secret (type kubernetes.io/tls) in targetNamespace inside the
+                      target cluster, which must already exist there or be created by cert-manager.
+                      When set with host, the Ingress gets spec.tls for that host and
+                      status.endpoint is https://<host>. Hermes's API authenticates with a bearer
+                      token (API_SERVER_KEY), so without TLS the token travels in clear; an ingress
+                      controller with a default certificate is not assumed. Ignored without host.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 63
                   resources:
                     type: object
                     description: CPU and memory of the agent container, used as both requests and limits.
@@ -174,7 +195,8 @@ spec:
                     type: object
                     description: >-
                       The chart, as provider-helm's Release takes it: url (a chart package URL,
-                      overrides the rest) or repository plus name, and optionally version.
+                      overrides the rest) or repository plus name, and version, which a CEL rule
+                      requires.
                     properties:
                       repository:
                         type: string
@@ -187,7 +209,10 @@ spec:
                         description: Chart name in the repository. Required when url is unset.
                       version:
                         type: string
-                        description: Chart version. Unset means the latest the repository offers, late-initialised by the provider.
+                        description: >-
+                          Chart version, an exact pin. Required by a CEL rule: unset would mean
+                          whatever the repository offers at reconcile time, late-initialised by the
+                          provider, so the installed chart would float.
                   values:
                     type: object
                     description: Chart values, passed to the Release as spec.forProvider.values.
@@ -219,9 +244,10 @@ spec:
                     description: >-
                       Kubernetes objects to apply, one provider-kubernetes Object each. Every item
                       needs apiVersion and kind; metadata.namespace is overwritten with
-                      targetNamespace. Cluster-scoped kinds need allowClusterScoped. The Composition
-                      refuses hostPath volumes, privileged containers and hostNetwork, hostPID or
-                      hostIPC.
+                      targetNamespace. Cluster-scoped kinds (and List) need allowClusterScoped. The
+                      Composition refuses hostPath volumes, privileged containers and hostNetwork,
+                      hostPID or hostIPC early; Pod Security Admission (baseline) on
+                      targetNamespace is what enforces it for every Pod.
                     minItems: 1
                     maxItems: 50
                     items:
@@ -244,9 +270,10 @@ spec:
                     description: >-
                       Allow cluster-scoped kinds (Namespace, ClusterRole, ClusterRoleBinding,
                       CustomResourceDefinition, PersistentVolume, StorageClass, Node, the webhook
-                      configurations, APIService, PriorityClass) in items. Items of those kinds get
-                      no namespace override; any other kind, including a cluster-scoped custom
-                      resource the list does not know, does.
+                      configurations, APIService, PriorityClass) and List (a wrapper around
+                      arbitrary objects) in items. Items of those kinds get no namespace override;
+                      any other kind, including a cluster-scoped custom resource the list does not
+                      know, does.
                     default: false
                 required:
                 - items
@@ -265,8 +292,10 @@ spec:
               endpoint:
                 type: string
                 description: >-
-                  hermes: https://<host> when spec.hermes.host is set, else the in-cluster URL
-                  http://<name>.<targetNamespace>.svc:8642. Empty for helm and manifests.
+                  hermes: https://<host> when spec.hermes.host and spec.hermes.tlsSecretName are
+                  set, http://<host> with host alone (what the Ingress then serves), else the
+                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. Empty for helm and
+                  manifests.
               objects:
                 type: integer
                 description: Number of composed resources (Objects and Releases) the Composition rendered.

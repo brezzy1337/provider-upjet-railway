@@ -100,6 +100,17 @@ the `gotemplating.fn.crossplane.io/ready: "True"` annotation (function-go-templa
 sets the desired resource's readiness): a ProviderConfig is ready when it exists. The composite's
 readiness is then the Cluster's alone, as before.
 
+The ProviderConfig name is reserved. Both ProviderConfigs are named after the `KubernetesCluster`,
+so a user-created `ProviderConfig` of either group with the cluster's name in that namespace
+contends for ownership with the composed one (the Composition applies its version on every
+reconcile, so the two fight over `spec.credentials`), and which credentials a `Workload` with that
+`clusterRef.name` reaches is then undefined. Do not create ProviderConfigs named after a
+`KubernetesCluster` by hand, and do not name a `KubernetesCluster` after an existing ProviderConfig.
+The two ProviderConfigs also go with the cluster XR, so delete the namespace's `Workload`s first:
+their Objects and Releases need the ProviderConfig to reach the cluster and finalize, and a
+`Workload` deleted after its cluster hangs on those finalizers (see
+[`../workload/README.md`](../workload/README.md), "Tenancy and ordering").
+
 ## Where the kubeconfig lands
 
 In one Secret, the provider's own: `provider-upjet-digitalocean` writes the Cluster's connection

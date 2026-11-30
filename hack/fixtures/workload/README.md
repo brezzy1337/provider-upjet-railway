@@ -77,22 +77,30 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `namespace` and `manifest-0`; for `kubectl -n workload-target get configmap probe-cm` to show
    `data.hello: world` (so the Composition overwrote `should-be-overwritten`); for the XR to be
    `Ready=True`; and for `status.targetNamespace workload-target`, `status.providerConfig local`
-   and `status.objects` of 2 (a count or a two-entry list are both accepted).
+   and `status.objects 2` (an integer: the namespace plus one per item).
 2. **Guardrails.** `kubectl apply --dry-run=server` of `workload-manifests-denied.yaml` must fail
    with a message containing `allowClusterScoped`; the same dry run of `workload-manifests.yaml`
    with a `hermes: {secretRef: {name: x}}` block inserted (by `sed`, after the `preset: manifests`
    line) must fail with a message that mentions `preset` or `hermes`; `workload-manifests-hostpath.yaml`
    is applied for real, a condition message of the XR must mention `hostPath` within 120 s, and no
-   composed Object other than (at most) `namespace` may exist. The XR is then deleted.
+   composed Object other than (at most) `namespace` may exist. The XR is then deleted. The
+   template's `fail` is only an early error for the one pattern it can see; what the plane
+   enforces is Pod Security Admission at `baseline` on every target namespace (next step), which
+   refuses a `hostPath` volume, privileged containers and the rest of the baseline list on the
+   target cluster whatever the item looks like.
 3. **hermes preset.** Applies `workload-hermes.yaml`; waits for Objects `namespace`, `secret`,
    `pvc`, `deployment`, `service`, `ingress`; for `deployment/probe-hermes`, `service/probe-hermes`,
    `persistentvolumeclaim/probe-hermes-data` and `ingress/probe-hermes` in `workload-hermes` with
    the container `hermes` at image `nousresearch/hermes-agent:v0.23.4`, args `gateway run`, an env
-   var `API_SERVER_ENABLED` and a mount at `/opt/data`; for the key list of
+   var `API_SERVER_ENABLED` and a mount at `/opt/data`; for the namespace `workload-hermes` to
+   carry the label `pod-security.kubernetes.io/enforce=baseline` (written by the Composition); for
+   the Deployment's Pod template to have `automountServiceAccountToken: false` and the `hermes`
+   container `securityContext.allowPrivilegeEscalation: false`; for the key list of
    `workload-hermes/probe-hermes-env` to equal that of `workload-probe/hermes-probe-env`; for the
-   `deployment` Object to be `Synced=True` and `Ready=False` (its `DeriveFromCelQuery`
-   `availableReplicas >= 1` cannot hold without nodes); and for `status.endpoint` to be
-   `https://hermes.probe.invalid`.
+   `deployment` Object to be `Synced=True` and `Ready=False` (its readiness follows the
+   Deployment's `Available` condition, which cannot be `True` without nodes); and for
+   `status.endpoint` to be `http://hermes.probe.invalid` (the fixture sets `host` and no
+   `tlsSecretName`, so the Ingress serves plain HTTP and the endpoint says so).
 4. **helm preset.** Applies `workload-helm.yaml` and reads the composed Release's spec:
    `chart.name ingress-nginx`, `chart.version 4.13.0`, `chart.repository
    https://kubernetes.github.io/ingress-nginx`, `namespace workload-helm`, `providerConfigRef
@@ -124,9 +132,18 @@ next run.
 ## What this proves and what it cannot
 
 Proven: the XRD admits and refuses what its CEL rules say; the Composition renders every preset's
-objects with the right names, namespaces, image and wiring; provider-kubernetes applies them (and
-copies the Secret through `references.patchesFrom`) through a namespaced `ProviderConfig`;
-provider-helm receives a well-formed Release; status fields are published; deletion cascades.
+objects with the right names, namespaces, image and wiring, labels the target namespace for Pod
+Security Admission `baseline` and gives the Hermes Pod template no ServiceAccount token and a
+container that cannot escalate privileges; provider-kubernetes applies them (and copies the Secret
+through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
+well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
+is set without `tlsSecretName`); deletion cascades.
+
+PSA `baseline` on the target namespace is the guardrail the target cluster enforces on whatever a
+`Workload` applies; the template's `fail` on a `hostPath` volume is an early error for one pattern,
+not the enforcement. On the plane the Hermes ReplicaSet's Pods are admitted (they pass `baseline`)
+and then stay `Pending` for want of a node; the probe asserts the label the Composition wrote, not
+a refusal, which is a question for a real cluster.
 
 Not proven here: no Pod ever runs on the plane (no kubelet, no scheduler), so the Hermes Deployment
 never becomes available, its Object stays `Ready=False`, the `probe-hermes` Workload never reaches

@@ -579,9 +579,11 @@ ProviderConfig with valid credentials exists.
 **provider-kubernetes** (step 9) runs with its metrics and health probe on loopback
 (`CP_PROVIDER_KUBERNETES_METRICS_PORT` 8092, `CP_PROVIDER_KUBERNETES_HEALTH_PORT` 8093; harness 18092
 and 18093), `--certs-dir=""`, which its `main.go` documents as the way to run without the conversion
-webhook out of cluster, and `--no-enable-watches`: since v1.4.0 the provider keeps an informer per
-`Object` in the target cluster by default, which this plane does not need and cannot afford in
-memory. At startup it lists its `ProviderConfig`s to size its client cache and exits if that takes
+webhook out of cluster, `--no-enable-watches` and `--sanitize-secrets`: since v1.4.0 the provider
+keeps an informer per `Object` in the target cluster by default, which this plane does not need and
+cannot afford in memory, and `--sanitize-secrets` redacts a managed Secret's `data` from the
+Object's `status.atProvider.manifest`, so the `hermes` preset's copied env Secret is not mirrored
+into the plane's etcd or into anything that reads Object status. At startup it lists its `ProviderConfig`s to size its client cache and exits if that takes
 over 300 s, which is why it starts after the CRDs are established. The supervisor gates on `/healthz`,
 `/readyz` and the `object` controller's workers in the metrics.
 
@@ -657,29 +659,56 @@ argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources, not yet
 composite that reaches Ready.
 
 **Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template, and
-six CEL rules on the XRD's `spec` require exactly the block of the same name (`hermes`, `helm` or
+seven CEL rules on the XRD's `spec` require exactly the block of the same name (`hermes`, `helm` or
 `manifests`), `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a
-cluster-scoped kind, and `url` or `repository` plus `name` for a chart; a new preset is a new branch
+cluster-scoped kind, `url` or `repository` plus `name` for a chart, and `version` on a chart; a new preset is a new branch
 and a new schema block, and the XR needs no selector. `manifests` renders a Namespace `Object` plus
 one `Object` per item with the item's `metadata.namespace` overwritten by `targetNamespace`; `helm`
 a Namespace `Object` plus one provider-helm `Release`; `hermes` the Objects for a Namespace, a
 Secret, a PersistentVolumeClaim, a Deployment of `nousresearch/hermes-agent:v0.23.4` running
 `gateway run` with `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
 `HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi) and
-readiness `DeriveFromCelQuery` on `availableReplicas >= 1`, a Service on 8642 and, when `host` is
-set, an Ingress. The hermes Secret never passes through the Composition: the `secret` Object has no
+readiness `DeriveFromCelQuery` on the Deployment's `Available` condition
+(`object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')`),
+a Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
+`spec.hermes.tlsSecretName` is set. `status.endpoint` is `https://<host>` with a TLS Secret,
+`http://<host>` with `host` alone (the earlier `https://` claim for an untls'd Ingress was wrong),
+and `http://<name>.<targetNamespace>.svc:8642` without a host. The Deployment is hardened for PSA
+`baseline` with `automountServiceAccountToken: false`, pod `seccompProfile: RuntimeDefault`, and
+container `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and
+`seccompProfile: RuntimeDefault`; `runAsNonRoot` and `readOnlyRootFilesystem` are deliberately not
+set until a live run shows the image supports them ([the workload
+README](../../cluster/compositions/workload/README.md) has the detail). provider-kubernetes runs
+with `--sanitize-secrets` here, so the `data` of the Secret the `hermes` preset copies is redacted
+from the Object's status ([Tenancy and
+ordering](../../cluster/compositions/workload/README.md#tenancy-and-ordering)). The hermes Secret
+never passes through the Composition: the `secret` Object has no
 `data`, and provider-kubernetes copies it at reconcile time from the Secret `spec.hermes.secretRef`
 names in the XR's namespace (`spec.references[].patchesFrom`). Status carries `targetNamespace`,
 `providerConfig`, `endpoint` and `objects` from the first reconcile.
 
 **Guardrails.** The custom presets apply arbitrary manifests with the cluster-admin kubeconfig, so
 the namespace is the Composition's (a manifest's own is overwritten), the CEL deny list refuses the
-eleven built-in cluster-scoped kinds unless `allowClusterScoped` is set, and the template calls
-sprig's `fail` on a `hostPath` volume, a privileged container or init container, or `hostNetwork`,
-`hostPID` or `hostIPC`, which makes function-go-templating return a fatal result: nothing is
-composed, nothing applied, and the XR's `Synced` condition names the item. A reduced-RBAC kubeconfig
-per workload is a follow-up, not built; today every Workload runs with the cluster's admin
-credentials.
+eleven built-in cluster-scoped kinds and `List` unless `allowClusterScoped` is set, and the template
+calls sprig's `fail` on a `hostPath` volume, a privileged container or init container, or
+`hostNetwork`, `hostPID` or `hostIPC`, which makes function-go-templating return a fatal result:
+nothing is composed, nothing applied, and the XR's `Synced` condition names the item. The `fail` is
+a convenience, an early and readable error for the patterns it can see; what the target cluster
+enforces is Pod Security Admission. Every composed target Namespace carries
+`pod-security.kubernetes.io/enforce: baseline` and `enforce-version: latest`, so the target
+cluster's API server refuses privileged containers, `hostPath` volumes, host namespaces, `hostPort`
+and dangerous capabilities on every Pod created in it, whoever creates the Pod (a `manifests` item,
+a chart's workload, a controller), and a workload that needs more than `baseline` must bring its own
+namespace. The `helm` preset is admin-equivalent on the target cluster, since a chart can create
+cluster-scoped objects and privileged workloads in namespaces of its own, so `create workloads`
+belongs to the cluster's operators, never to tenants; `helm.chart.version` is required by a CEL rule
+so the installed chart is what was reviewed. A reduced-RBAC kubeconfig per workload is a follow-up,
+not built; today every Workload runs with the cluster's admin credentials.
+
+The namespace is also the tenancy boundary: `create workloads` in it is, in effect, read of its
+Secrets and admin on every cluster whose ProviderConfigs live there, so keep one Workload per target
+namespace and delete Workloads before their `KubernetesCluster` ([the workload
+README](../../cluster/compositions/workload/README.md#tenancy-and-ordering)).
 
 **What the harness proves, and the `local` trick.** Any ProviderConfig of the referenced name works,
 so `hack/native-cluster.sh verify` (`workload_probe`, fixtures and mechanics in
@@ -690,22 +719,16 @@ Objects land on the plane's own API server, and the whole chain (XRD, Compositio
 provider-kubernetes, provider-helm wiring) is proven with no cloud. `source: Secret` rather than
 `InjectedIdentity` because the latter is `rest.InClusterConfig()`, in-cluster service-account
 credentials a supervised process does not have. Harness only: that Secret is the plane's admin
-identity. On the clean run of 2026-11-29 `verify` reported 134 PASS, 0 FAIL, 3 SKIP: the `manifests`
-preset end to end (`Ready=True (manifests preset end to end through provider-kubernetes)`, the
-ConfigMap in `workload-target` with the item's wrong namespace overwritten, status `targetNamespace
-workload-target`, `providerConfig local`, 2 objects); the CEL refusals of a cluster-scoped kind and
-of a preset/block mismatch by server dry run; `the Composition refuses a hostPath volume (fatal
-result in the XR's conditions, nothing applied)`; the `hermes` preset's six Objects applied into
-`workload-hermes` with the env Secret copied by `references` (`keys match, values never printed`),
-the Deployment Object `Synced=True and Ready=False on the nodeless plane (DeriveFromCelQuery
-availableReplicas>=1 cannot hold without nodes)` and `status.endpoint`
-`https://hermes.probe.invalid`; the `helm` preset's Release rendered with chart ingress-nginx
-4.13.0 from `https://kubernetes.github.io/ingress-nginx` into `workload-helm` against
-`ProviderConfig/local`; and `deleting the Workload XRs removes their Objects and Releases and the
-target namespaces`, with no finalizer fallback. The third SKIP is the opt-in chart install
-(`VERIFY_LIVE_HELM=1`; provider-helm pulls the chart from the internet), and on a nodeless plane a
-Release with `wait: true` could not reach Ready anyway, so that opt-in is for a plane with nodes.
-Two limits to be plain about: no Pod ever runs on the plane, so the hermes Deployment never becomes
+identity. On the reboot after the review round, 2026-11-29, `verify` reported 138 PASS, 0 FAIL,
+3 SKIP and the plane reached `control plane UP` 86 s after its first supervisor line. The
+`manifests` preset runs end to end through provider-kubernetes onto the plane, the `hermes` preset's
+six Objects are applied, the env Secret is copied by provider-kubernetes `references` (`keys match,
+values never printed`), the namespace carries the PSA
+`baseline` label and the Deployment runs without a ServiceAccount token, the CEL rules and the
+template's `fail` refuse their cases, the `helm` Release renders with its pinned chart, and teardown
+removes Objects, Releases and target namespaces; the [2026-11-29 report](../reports/2026-11-29.md)
+has every check by its text. Two limits to be plain about: no Pod ever runs on the plane, so the
+hermes Deployment never becomes
 available, its Object stays `Ready=False` and the `probe-hermes` Workload never reaches Ready (as
 expected, and asserted); and the probe proves the wiring, not Hermes itself, which is a question for
 the live cluster.

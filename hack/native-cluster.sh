@@ -89,13 +89,15 @@
 # (one XR `probe`, spec.provider digitalocean) against the plane's own XRD and
 # Composition from cluster/compositions and checks that the pipeline rendered
 # the provider-upjet-digitalocean Cluster with writeConnectionSecretToRef set
-# to spec.connectionSecretName and published that name in the XR's
-# status.kubeconfigSecretName (the provider writes the kubeconfig Secret
-# itself; nothing is composed for it), then that the Cluster reaches
-# Synced=False with the API's refusal of the fake token (a Terraform init or
-# mirror failure is a FAIL). It never expects Ready and never creates a
-# cluster; with a real token in `up` it would, so the probe is not meant for a
-# plane that holds one.
+# to spec.connectionSecretName, rendered one ProviderConfig each for
+# kubernetes.m and helm.m (named after the XR, credentials from that Secret's
+# attribute.kube_config.0.raw_config key) and published the names in the XR's
+# status.kubeconfigSecretName and status.providerConfig (the provider writes
+# the kubeconfig Secret itself; nothing is composed for it), then that the
+# Cluster reaches Synced=False with the API's refusal of the fake token (a
+# Terraform init or mirror failure is a FAIL). It never expects Ready and never
+# creates a cluster; with a real token in `up` it would, so the probe is not
+# meant for a plane that holds one.
 #
 # Workload (Phase 3 item 3): `verify` applies hack/fixtures/workload against
 # the plane's own Workload XRD and its Composition workload-presets from
@@ -112,8 +114,11 @@
 # refuse a cluster-scoped item and a block of the wrong preset (server-side
 # dry run) and the template must refuse a hostPath volume; the hermes preset
 # must apply Deployment, Service, PVC, Ingress and the copied env Secret (keys
-# compared, values never printed) and stay Ready=False on the Deployment,
-# since nothing schedules Pods here; the helm preset must render its Release,
+# compared, values never printed) into a namespace labelled for Pod Security
+# Admission baseline, with no ServiceAccount token and no privilege escalation,
+# publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
+# Ready=False on the Deployment, since nothing schedules Pods here; the helm
+# preset must render its Release,
 # which is installed only with VERIFY_LIVE_HELM=1 (provider-helm pulls the
 # chart from the internet); and deleting the XRs must remove Objects, Releases
 # and target namespaces by themselves. Harness only: `local` hands the plane's
@@ -512,15 +517,15 @@ functions_probe() {
   # probe runs and short names depend on a discovery cache.
   local xrd=xspikes.harness.railway.crossplane.io xrk=xspikes.harness.railway.crossplane.io
   local c want msg
-  check "functions-spike XRD and both Compositions apply" \
+  checked "functions-spike XRD and both Compositions apply" \
     "${k[@]}" apply -f "$fx/xrd.yaml" -f "$fx/composition.yaml" -f "$fx/composition-railway-project.yaml" || return 0
-  check "XRD ${xrd} is Established" \
+  checked "XRD ${xrd} is Established" \
     "${k[@]}" wait --for=condition=Established "compositeresourcedefinition.apiextensions.crossplane.io/${xrd}" --timeout=60s || return 0
   # ValidPipeline is set by the revision controller only after every function
   # in the pipeline has an active FunctionRevision advertising the composition
   # capability; it is the proof that the hand-written registrations are read.
   for c in "$comp" "$comp_live"; do
-    check "CompositionRevision of ${c} reports ValidPipeline=True (functions advertise the composition capability)" \
+    checked "CompositionRevision of ${c} reports ValidPipeline=True (functions advertise the composition capability)" \
       wait_until 60 bash -c '"$1" --kubeconfig "$2" get compositionrevision -l "crossplane.io/composition-name=$3" \
         -o jsonpath="{range .items[*]}{range .status.conditions[?(@.type==\"ValidPipeline\")]}{.status}{\"\n\"}{end}{end}" | grep -qx True' \
       _ "$BIN/kubectl" "$KC" "$c" || return 0
@@ -535,7 +540,7 @@ functions_probe() {
 
   # Default path: hermetic. function-auto-ready knows how to judge a ConfigMap,
   # so the XR reaches Ready with no provider in the loop.
-  check "functions-spike XR ${xr} (Composition ${comp}) applies" "${k[@]}" apply -f "$fx/xr.yaml" || return 0
+  checked "functions-spike XR ${xr} (Composition ${comp}) applies" "${k[@]}" apply -f "$fx/xr.yaml" || return 0
   want="$("${k[@]}" -n "$ns" get "$xrk" "$xr" -o jsonpath='{.spec.name}' 2>/dev/null)"
   [ -n "$want" ] || { printf 'FAIL  XR %s has no spec.name to compare against\n' "$xr"; fails=$((fails+1)); return 0; }
   check "composition pipeline rendered a ConfigMap through function-go-templating (label crossplane.io/composite=${xr}, data.name = spec.name)" \
@@ -555,7 +560,7 @@ functions_probe() {
   # get a Ready Project too, so this is never run by default).
   if [ "${VERIFY_LIVE_RAILWAY:-}" = "1" ]; then
     xr="$xr_live"
-    check "functions-spike XR ${xr} (Composition ${comp_live}) applies" "${k[@]}" apply -f "$fx/xr-railway-project.yaml" || return 0
+    checked "functions-spike XR ${xr} (Composition ${comp_live}) applies" "${k[@]}" apply -f "$fx/xr-railway-project.yaml" || return 0
     want="$("${k[@]}" -n "$ns" get "$xrk" "$xr" -o jsonpath='{.spec.name}' 2>/dev/null)"
     [ -n "$want" ] || { printf 'FAIL  XR %s has no spec.name to compare against\n' "$xr"; fails=$((fails+1)); return 0; }
     check "composition pipeline rendered the Project through function-go-templating (label crossplane.io/composite=${xr}, spec.forProvider.name = spec.name)" \
@@ -654,18 +659,44 @@ token_checks() {
   fi
 }
 
+# product_api_ready XRD COMPOSITION: the two checks every probe of a product
+# API (cluster/compositions) opens with. The XRD must be Established and the
+# CompositionRevision of COMPOSITION must report ValidPipeline=True, which the
+# revision controller sets only after every function in the pipeline has an
+# active FunctionRevision advertising the composition capability. Returns 1 as
+# soon as one of the two fails, so a caller can end its probe instead of
+# cascading. The failure is read off the `fails` counter: `check` itself always
+# returns 0 (its else branch ends in an assignment), which keeps bare `check`
+# calls alive under set -e. Runs inside verify (it uses `check` and `fails`).
+product_api_ready() {
+  local xrd="$1" comp="$2" k=("$BIN/kubectl" --kubeconfig "$KC") before="$fails"
+  check "XRD ${xrd} is Established" \
+    "${k[@]}" wait --for=condition=Established "compositeresourcedefinition.apiextensions.crossplane.io/${xrd}" --timeout=60s
+  [ "$fails" = "$before" ] || return 1
+  check "CompositionRevision of ${comp} reports ValidPipeline=True" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" get compositionrevision -l "crossplane.io/composition-name=$3" \
+      -o jsonpath="{range .items[*]}{range .status.conditions[?(@.type==\"ValidPipeline\")]}{.status}{\"\n\"}{end}{end}" | grep -qx True' \
+    _ "$BIN/kubectl" "$KC" "$comp"
+  [ "$fails" = "$before" ]
+}
+
 # kubernetescluster_teardown NS XR SECRET: delete the probe XR and make sure
-# its composed Cluster goes. A managed resource whose provider cannot reach the
-# cloud API (the fake token) keeps its finalizer while the delete fails, which
-# would hold the XR forever; after 20 s the Cluster's finalizers are removed by
-# hand. Nothing real is leaked by that: with the fake token no cluster ever
-# existed. SECRET is the kubeconfig Secret the provider writes for the Cluster
+# its composed Cluster and its two composed ProviderConfigs (kubernetes.m and
+# helm.m, named after the XR) go. A managed resource whose provider cannot
+# reach the cloud API (the fake token) keeps its finalizer while the delete
+# fails, which would hold the XR forever; after 20 s the Cluster's finalizers
+# are removed by hand. Nothing real is leaked by that: with the fake token no
+# cluster ever existed. The ProviderConfigs carry no such finalizer (no managed
+# resource references them), so they go with the XR unaided. SECRET is the
+# kubeconfig Secret the provider writes for the Cluster
 # (spec.connectionSecretName); with the fake token it is never written, so it
 # is only required to be absent, not to have existed. Returns 0 once the
-# Cluster and the XR are gone and no SECRET remains (within 90 s), 1 otherwise.
+# Cluster, both ProviderConfigs and the XR are gone and no SECRET remains
+# (within 90 s), 1 otherwise.
 kubernetescluster_teardown() {
   local ns="$1" xr="$2" secret="$3" k=("$BIN/kubectl" --kubeconfig "$KC")
   local xrk=kubernetesclusters.platform.railway.crossplane.io cl=cluster.kubernetes.digitalocean.m.crossplane.io c
+  local pcs=providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io
   "${k[@]}" -n "$ns" delete "$xrk" "$xr" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   if ! wait_until 20 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ]' \
       _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl"; then
@@ -674,8 +705,9 @@ kubernetescluster_teardown() {
     done
   fi
   wait_until 90 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
+      && [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$8" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
       && ! "$1" --kubeconfig "$2" -n "$3" get "$6" "$4" >/dev/null 2>&1 \
-      && ! "$1" --kubeconfig "$2" -n "$3" get secret "$7" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk" "$secret"
+      && ! "$1" --kubeconfig "$2" -n "$3" get secret "$7" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk" "$secret" "$pcs"
 }
 
 # Round trip through hack/fixtures/kubernetescluster against the plane's own
@@ -683,46 +715,58 @@ kubernetescluster_teardown() {
 # Established and the Composition's pipeline valid, an XR must render a
 # provider-upjet-digitalocean Cluster with the spec the Composition promises
 # (writeConnectionSecretToRef named by spec.connectionSecretName; the provider
-# writes that kubeconfig Secret itself, the Composition composes no copy) and
-# publish the name in status.kubeconfigSecretName, and the Cluster must reach
-# Synced=False because the DigitalOcean API refused the fake token, which
-# proves the provider ran Terraform through the mirror (an init or mirror
-# failure reads differently and is a FAIL). Ready is never expected and no
-# cluster is ever created, so the kubeconfig Secret is never written either.
-# Runs inside verify (it uses `check` and `fails`); setup failures are
+# writes that kubeconfig Secret itself, the Composition composes no copy),
+# render one ProviderConfig each for kubernetes.m and helm.m, named after the
+# XR and reading their credentials from that Secret's
+# attribute.kube_config.0.raw_config key, and publish the names in
+# status.kubeconfigSecretName and status.providerConfig; and the Cluster must
+# reach Synced=False because the DigitalOcean API refused the fake token,
+# which proves the provider ran Terraform through the mirror (an init or
+# mirror failure reads differently and is a FAIL). Ready is never expected and
+# no cluster is ever created, so the kubeconfig Secret is never written
+# either. Runs inside verify (it uses `check` and `fails`); setup failures are
 # failures, as in functions_probe.
 kubernetescluster_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/kubernetescluster"
   local ns=kubernetescluster-probe xr=probe comp=kubernetescluster-digitalocean
   # spec.connectionSecretName in xr.yaml; the Composition hands it to the
-  # Cluster's writeConnectionSecretToRef and to status.kubeconfigSecretName.
-  local secret=probe-kubeconfig
+  # Cluster's writeConnectionSecretToRef, to both ProviderConfigs'
+  # credentials.secretRef and to status.kubeconfigSecretName.
+  local secret=probe-kubeconfig key=attribute.kube_config.0.raw_config
   local xrd=kubernetesclusters.platform.railway.crossplane.io xrk=kubernetesclusters.platform.railway.crossplane.io
   local cl=cluster.kubernetes.digitalocean.m.crossplane.io msg
+  local pck=providerconfig.kubernetes.m.crossplane.io pch=providerconfig.helm.m.crossplane.io
   # Messages that mean Terraform never reached the API: the mirror or the
   # init failed, or a ProviderConfig was missing so no setup ran at all.
   local init_failed='Failed to query available provider packages|Failed to install provider|could not retrieve the list of available versions|no such file|executable file not found|cannot get referenced ProviderConfig|cannot get terraform setup'
-  check "XRD ${xrd} is Established" \
-    "${k[@]}" wait --for=condition=Established "compositeresourcedefinition.apiextensions.crossplane.io/${xrd}" --timeout=60s || return 0
-  check "CompositionRevision of ${comp} reports ValidPipeline=True" \
-    wait_until 60 bash -c '"$1" --kubeconfig "$2" get compositionrevision -l "crossplane.io/composition-name=$3" \
-      -o jsonpath="{range .items[*]}{range .status.conditions[?(@.type==\"ValidPipeline\")]}{.status}{\"\n\"}{end}{end}" | grep -qx True' \
-    _ "$BIN/kubectl" "$KC" "$comp" || return 0
+  product_api_ready "$xrd" "$comp" || return 0
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
   # A leftover XR from an interrupted run would make "rendered" trivially true.
   kubernetescluster_teardown "$ns" "$xr" "$secret" \
     || { printf 'FAIL  a previous kubernetescluster XR (%s) could not be removed before the round trip\n' "$xr"; fails=$((fails+1)); return 0; }
 
-  check "kubernetescluster XR ${xr} (Composition ${comp}) applies" "${k[@]}" apply -f "$fx/xr.yaml" || return 0
+  checked "kubernetescluster XR ${xr} (Composition ${comp}) applies" "${k[@]}" apply -f "$fx/xr.yaml" || return 0
   check "composition pipeline rendered a Cluster (${cl}, label crossplane.io/composite=${xr}) with region sfo3, nodePool[0] s-1vcpu-2gb x1, destroyAllAssociatedResources true, writeConnectionSecretToRef ${secret} (spec.connectionSecretName; the provider writes that Secret, nothing is composed for it)" \
     wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
       -o jsonpath="{range .items[*]}{.spec.forProvider.region} {.spec.forProvider.nodePool[0].size} {.spec.forProvider.nodePool[0].nodeCount} {.spec.forProvider.destroyAllAssociatedResources} {.spec.writeConnectionSecretToRef.name}{\"\n\"}{end}" \
       | grep -qxF "sfo3 s-1vcpu-2gb 1 true $6"' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$secret"
-  # The Composition sets this from the spec on its first pass, before any
-  # observed state exists, so it does not depend on the provider's result.
+  # Both ProviderConfigs are fetched by name (the XR's), must carry the
+  # composite label and must read the kubeconfig the provider will write, from
+  # the key upjet derives for kube_config[0].raw_config.
+  check "Composition rendered ProviderConfig ${xr} (kubernetes.m.crossplane.io) and ProviderConfig ${xr} (helm.m.crossplane.io) with credentials from Secret ${secret} key ${key}" \
+    wait_until 90 bash -c '
+      for r in "$5" "$6"; do
+        [ "$("$1" --kubeconfig "$2" -n "$3" get "$r" "$4" \
+          -o jsonpath="{.metadata.labels.crossplane\.io/composite}|{.spec.credentials.secretRef.name} {.spec.credentials.secretRef.key}" 2>/dev/null)" = "$4|$7 $8" ] || exit 1
+      done' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$pck" "$pch" "$secret" "$key"
+  # The Composition sets these from the spec on its first pass, before any
+  # observed state exists, so they do not depend on the provider's result.
   check "XR ${xr} publishes status.kubeconfigSecretName ${secret} (set by the Composition from spec.connectionSecretName)" \
     wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.kubeconfigSecretName}" 2>/dev/null | grep -qxF "$6"' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk" "$secret"
+  check "XR ${xr} publishes status.providerConfig ${xr}" \
+    wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.providerConfig}" 2>/dev/null | grep -qxF "$4"' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk"
   # The provider must have run Terraform (init from the mirror, then a refresh
   # against the API) and been refused: Synced=False with a message that is not
   # one of the init-stage failures. Printed on FAIL so the run says why.
@@ -739,7 +783,7 @@ kubernetescluster_probe() {
     printf 'FAIL  Cluster of XR %s reaches Synced=False with a non-empty message that is not a Terraform init or mirror failure (the DigitalOcean API refused the fake token)\n' "$xr"; fails=$((fails+1))
     printf 'Cluster Synced condition: %s\n' "${msg:-<none within 180 s>}" >&2
   fi
-  check "deleting XR ${xr} removes the composed Cluster and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
+  check "deleting XR ${xr} removes the composed Cluster, both composed ProviderConfigs and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
     kubernetescluster_teardown "$ns" "$xr" "$secret"
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
@@ -800,14 +844,18 @@ workload_teardown() {
 # providers is proven with no cloud. The manifests preset must land its
 # ConfigMap in the target namespace and bring the XR to Ready; the XRD's CEL
 # rules and the template's guards must refuse a cluster-scoped item, a block
-# of the wrong preset and a hostPath volume; the hermes preset must render and
-# apply all six objects with the pinned image, copy the env Secret (compared
-# by keys), stay Ready=False on the Deployment (no nodes) and publish the
-# endpoint; the helm preset must render its Release (installed only with
-# VERIFY_LIVE_HELM=1: provider-helm pulls the chart from the internet); and
-# deleting the XRs must take Objects, Releases and target namespaces with
-# them. Runs inside verify (it uses `check` and `fails`); setup failures are
-# failures, as in functions_probe.
+# of the wrong preset and a hostPath volume (the early error; what the plane
+# enforces is the PSA baseline label the Composition puts on every target
+# namespace); the hermes preset must render and apply all six objects with the
+# pinned image, label its namespace for PSA baseline, run the Deployment
+# without a ServiceAccount token and with allowPrivilegeEscalation=false, copy
+# the env Secret (compared by keys), stay Ready=False on the Deployment (no
+# nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
+# helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
+# provider-helm pulls the chart from the internet); and deleting the XRs must
+# take Objects, Releases and target namespaces with them. Runs inside verify
+# (it uses `check` and `fails`); setup failures are failures, as in
+# functions_probe.
 workload_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/workload"
   local ns=workload-probe comp=workload-presets
@@ -816,13 +864,8 @@ workload_probe() {
   local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath
   local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath
   local kc_secret=local-kubeconfig env_secret=hermes-probe-env
-  local image=nousresearch/hermes-agent:v0.23.4 tmp x msg
-  check "XRD ${xrd} is Established" \
-    "${k[@]}" wait --for=condition=Established "compositeresourcedefinition.apiextensions.crossplane.io/${xrd}" --timeout=60s || return 0
-  check "CompositionRevision of ${comp} reports ValidPipeline=True" \
-    wait_until 60 bash -c '"$1" --kubeconfig "$2" get compositionrevision -l "crossplane.io/composition-name=$3" \
-      -o jsonpath="{range .items[*]}{range .status.conditions[?(@.type==\"ValidPipeline\")]}{.status}{\"\n\"}{end}{end}" | grep -qx True' \
-    _ "$BIN/kubectl" "$KC" "$comp" || return 0
+  local image=nousresearch/hermes-agent:v0.23.4 tmp x msg desc
+  product_api_ready "$xrd" "$comp" || return 0
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
   # ProviderConfig local needs a kubeconfig Secret: the plane's own internal
   # kubeconfig ($KC, certificates inline), handed over by file path like the
@@ -838,7 +881,7 @@ workload_probe() {
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
 
   # 1. manifests preset, end to end through provider-kubernetes onto the plane.
-  check "workload XR ${xr_m} (preset manifests) applies" "${k[@]}" apply -f "$fx/workload-manifests.yaml" || return 0
+  checked "workload XR ${xr_m} (preset manifests) applies" "${k[@]}" apply -f "$fx/workload-manifests.yaml" || return 0
   check "Workload ${xr_m} rendered Object namespace and Object manifest-0 (label crossplane.io/composite=${xr_m})" \
     wait_until 120 bash -c "$(declare -f composed_resources)"'
       [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "manifest-0 namespace " ]' \
@@ -849,19 +892,12 @@ workload_probe() {
   check "Workload ${xr_m} Ready=True (manifests preset end to end through provider-kubernetes)" \
     wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" \
       -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | grep -qx True' _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk"
-  # status.objects is accepted as a count or as a list of two entries (the
-  # Composition's choice); targetNamespace and providerConfig are strings.
-  check "Workload ${xr_m} status reports targetNamespace ${ns_m}, providerConfig local and 2 objects" \
+  # status.objects is an integer (the number of composed resources: the
+  # namespace plus one per item); targetNamespace and providerConfig are strings.
+  check "Workload ${xr_m} status reports targetNamespace ${ns_m}, providerConfig local and objects 2" \
     wait_until 60 bash -c '
-      s=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.targetNamespace} {.status.providerConfig}") || exit 1
-      [ "$s" = "$6 local" ] || exit 1
-      o=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.objects}") || exit 1
-      case "$o" in
-        "") exit 1 ;;
-        *[!0-9]*) n=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{range .status.objects[*]}x{\"\n\"}{end}" | grep -c x) ;;
-        *) n=$o ;;
-      esac
-      [ "$n" = 2 ]' _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk" "$ns_m"
+      s=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.targetNamespace} {.status.providerConfig} {.status.objects}") || exit 1
+      [ "$s" = "$6 local 2" ]' _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk" "$ns_m"
 
   # 2. Admission and template guardrails. The CEL refusals use a server-side
   # dry run: the apply must FAIL (an apply that goes through is the failure),
@@ -884,23 +920,24 @@ workload_probe() {
   # The schema cannot see inside an opaque item, so the hostPath XR is admitted
   # and the template must refuse it: a fatal result lands in the XR's
   # conditions and no Object other than (at most) the namespace one may exist.
-  check "workload XR ${xr_hp} (preset manifests, hostPath item) is admitted (the schema cannot see inside an item; the template must refuse it)" \
+  checked "workload XR ${xr_hp} (preset manifests, hostPath item) is admitted (the schema cannot see inside an item; the template must refuse it)" \
     "${k[@]}" apply -f "$fx/workload-manifests-hostpath.yaml" || return 0
+  desc="Workload ${xr_hp}: the Composition refuses a hostPath volume (fatal result in the XR's conditions, nothing applied)"
   if wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" \
       -o jsonpath="{range .status.conditions[*]}{.message}{\"\n\"}{end}" 2>/dev/null | grep -q hostPath' _ "$BIN/kubectl" "$KC" "$ns" "$xr_hp" "$xrk"; then
-    check "Workload ${xr_hp}: the Composition refuses a hostPath volume (fatal result in the XR's conditions, nothing applied)" bash -c "$(declare -f composed_resources)"'
+    check "$desc" bash -c "$(declare -f composed_resources)"'
       [ -z "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | grep -vx namespace)" ]' _ "$BIN/kubectl" "$KC" "$ns" "$xr_hp" "$obj"
   else
-    printf "FAIL  Workload %s: the Composition refuses a hostPath volume (fatal result in the XR's conditions, nothing applied)\n" "$xr_hp"; fails=$((fails+1))
+    printf 'FAIL  %s\n' "$desc"; fails=$((fails+1))
     msg="$("${k[@]}" -n "$ns" get "$xrk" "$xr_hp" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.message}; {end}' 2>/dev/null)"
     printf 'Workload %s conditions: %s\n' "$xr_hp" "${msg:-<none within 120 s>}" >&2
   fi
   "${k[@]}" -n "$ns" delete "$xrk" "$xr_hp" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
   # 3. hermes preset. The Objects are applied onto the plane; nothing
-  # schedules the Pods, so the Deployment's Object stays Ready=False by its
-  # CEL readiness and the XR never reaches Ready here (not expected).
-  check "workload XR ${xr_h} (preset hermes) applies" "${k[@]}" apply -f "$fx/workload-hermes.yaml" || return 0
+  # schedules the Pods, so the Deployment never reports Available, its Object
+  # stays Ready=False and the XR never reaches Ready here (not expected).
+  checked "workload XR ${xr_h} (preset hermes) applies" "${k[@]}" apply -f "$fx/workload-hermes.yaml" || return 0
   check "Workload ${xr_h} rendered Objects namespace, secret, pvc, deployment, service and ingress" \
     wait_until 120 bash -c "$(declare -f composed_resources)"'
       [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "deployment ingress namespace pvc secret service " ]' \
@@ -914,6 +951,16 @@ workload_probe() {
       [ "$img" = "$5" ] && [ "$args" = "gateway run" ] || exit 1
       case " $envs " in *" API_SERVER_ENABLED "*) ;; *) exit 1 ;; esac
       case " $mounts " in *" /opt/data "*) ;; *) exit 1 ;; esac' _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h" "$image"
+  # The guardrails the target cluster enforces: Pod Security Admission at
+  # baseline on the namespace (the template's hostPath `fail` is only the early
+  # error), no ServiceAccount token mounted, no privilege escalation.
+  check "Namespace ${ns_h} carries pod-security.kubernetes.io/enforce=baseline (written by the Composition)" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" get ns "$3" -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/enforce}" 2>/dev/null | grep -qx baseline' \
+    _ "$BIN/kubectl" "$KC" "$ns_h"
+  check "Hermes Deployment runs without a ServiceAccount token and with allowPrivilegeEscalation=false" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{.spec.template.spec.automountServiceAccountToken} {range .spec.template.spec.containers[?(@.name==\"hermes\")]}{.securityContext.allowPrivilegeEscalation}{end}" 2>/dev/null)" = "false false" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h"
   # Keys only: a go-template over .data prints the (sorted) key names of each
   # Secret and the two lists must be equal and non-empty. No value is read.
   check "Secret ${env_secret} was copied into ${ns_h} as ${xr_h}-env by provider-kubernetes references (keys match, values never printed)" \
@@ -921,14 +968,14 @@ workload_probe() {
       a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
       b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
       [ "$a" = "$b" ]' _ "$BIN/kubectl" "$KC" "$ns" "$env_secret" "$ns_h" "${xr_h}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
-  check "Object deployment of ${xr_h} is Synced=True and Ready=False on the nodeless plane (DeriveFromCelQuery availableReplicas>=1 cannot hold without nodes)" \
+  check "Object deployment of ${xr_h} is Synced=True and Ready=False on the nodeless plane (readiness follows the Deployment's Available condition, which cannot be True without nodes)" \
     wait_until 120 bash -c "$(declare -f composed_resources)"'
       n=$(composed_resources "$1" "$2" "$3" "$4" "$5" | grep " deployment$" | cut -d" " -f1); [ -n "$n" ] || exit 1
       [ "$("$1" --kubeconfig "$2" -n "$3" get "$5" "$n" \
         -o jsonpath="{.status.conditions[?(@.type==\"Synced\")].status} {.status.conditions[?(@.type==\"Ready\")].status}")" = "True False" ]' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$obj"
-  check "Workload ${xr_h} status.endpoint is https://hermes.probe.invalid" \
-    wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.endpoint}" | grep -qxF "https://hermes.probe.invalid"' \
+  check "Workload ${xr_h} status.endpoint is http://hermes.probe.invalid (host set, no tlsSecretName, so the Ingress serves plain HTTP)" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.endpoint}" | grep -qxF "http://hermes.probe.invalid"' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$xrk"
 
   # 4. helm preset: the render is checked on the composed Release's spec; the
@@ -936,7 +983,7 @@ workload_probe() {
   # installs it onto the plane). The XR goes right after either way; in the
   # default path provider-helm may have begun the install in the meantime,
   # which the delete then uninstalls (checked in the teardown below).
-  check "workload XR ${xr_helm} (preset helm) applies" "${k[@]}" apply -f "$fx/workload-helm.yaml" || return 0
+  checked "workload XR ${xr_helm} (preset helm) applies" "${k[@]}" apply -f "$fx/workload-helm.yaml" || return 0
   check "Workload ${xr_helm} rendered a Release with chart ingress-nginx 4.13.0 from https://kubernetes.github.io/ingress-nginx into namespace ${ns_helm}, providerConfigRef local (kind ProviderConfig)" \
     wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
       -o jsonpath="{range .items[*]}{.spec.forProvider.chart.name} {.spec.forProvider.chart.version} {.spec.forProvider.chart.repository} {.spec.forProvider.namespace} {.spec.providerConfigRef.kind} {.spec.providerConfigRef.name}{\"\n\"}{end}" \
@@ -985,11 +1032,19 @@ verify() {
   local KC="${HOME_DIR}/kubeconfig"
   local k=("$BIN/kubectl" --kubeconfig "$KC")
   local fails=0
+  # check always returns 0 so a bare call never trips `set -e`; it records the
+  # outcome in _check_ok for checked (below).
   check() {
     local desc="$1"; shift
-    if "$@" >/dev/null 2>&1; then printf 'PASS  %s\n' "$desc"
-    else printf 'FAIL  %s\n' "$desc"; fails=$((fails+1)); fi
+    if "$@" >/dev/null 2>&1; then printf 'PASS  %s\n' "$desc"; _check_ok=1
+    else printf 'FAIL  %s\n' "$desc"; fails=$((fails+1)); _check_ok=0; fi
+    return 0
   }
+  # checked: a check whose failure ends the caller's probe (`checked ... || return 0`).
+  # Setup steps use it so a dead API server or a bad fixture does not cascade into
+  # every later check of the probe. Before 2026-11-29 those early returns were on
+  # plain check, which never returned non-zero, so they never fired.
+  checked() { check "$@"; [ "${_check_ok}" = 1 ]; }
 
   say "verifying"
   # B1: the PKI and etcd must share the persistent state root, and the root
