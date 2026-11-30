@@ -1,0 +1,45 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). HARNESS
+# ONLY: these two ProviderConfigs point provider-kubernetes and provider-helm
+# at the plane's OWN API server, so a Workload with clusterRef.name: local has
+# its Objects and Releases applied onto the nodeless plane itself and the whole
+# chain (XRD, Composition, functions, both providers) is proven without a
+# cloud. Never ship this to a plane users apply Workloads to: whoever can
+# create a Workload in workload-probe then writes arbitrary objects into the
+# plane with its admin identity.
+#
+# Why source: Secret and not InjectedIdentity: in provider-kubernetes v1.4.1
+# (pkg/kube/client/client.go, resolve) InjectedIdentity is rest.InClusterConfig(),
+# which needs KUBERNETES_SERVICE_HOST and the service-account files under
+# /var/run/secrets/kubernetes.io/serviceaccount; a supervised process outside
+# a Pod has neither, and provider-helm v1.5.0 builds its clients with the same
+# package. verify therefore creates the Secret local-kubeconfig in
+# workload-probe from the plane's internal kubeconfig file (the one verify
+# itself uses) with `kubectl create secret generic --from-file`, so the
+# credential travels by file path, never on a command line, and is encrypted
+# at rest like every Secret on the plane (B3). The Secret and both
+# ProviderConfigs go with the namespace at the end of the probe.
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: local
+  namespace: workload-probe
+spec:
+  credentials:
+    source: Secret
+    secretRef:
+      namespace: workload-probe
+      name: local-kubeconfig
+      key: kubeconfig
+---
+apiVersion: helm.m.crossplane.io/v1beta1
+kind: ProviderConfig
+metadata:
+  name: local
+  namespace: workload-probe
+spec:
+  credentials:
+    source: Secret
+    secretRef:
+      namespace: workload-probe
+      name: local-kubeconfig
+      key: kubeconfig

@@ -13,7 +13,7 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | File                            | What it is                                                                                                                                                                                              |
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `xrd.yaml`                      | Namespaced v2 XRD `kubernetesclusters.platform.railway.crossplane.io`, kind `KubernetesCluster`, version `v1alpha1`, `defaultCompositionRef: kubernetescluster-digitalocean`.                            |
-| `composition-digitalocean.yaml` | Composition `kubernetescluster-digitalocean`: `render` (function-go-templating, one `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster` plus the XR status), `ready` (function-auto-ready).      |
+| `composition-digitalocean.yaml` | Composition `kubernetescluster-digitalocean`: `render` (function-go-templating, one `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster`, two namespaced `ProviderConfig`s named after the XR for the `Workload` API, plus the XR status), `ready` (function-auto-ready). |
 | `README.md`                     | This file.                                                                                                                                                                                              |
 
 ## API contract
@@ -34,6 +34,7 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | Field                  | Meaning                                                                                                       |
 |------------------------|---------------------------------------------------------------------------------------------------------------|
 | `kubeconfigSecretName` | Name of the kubeconfig Secret in the XR's namespace (`spec.connectionSecretName` or its default). Set from the first reconcile. |
+| `providerConfig`       | Name of the two namespaced `ProviderConfig`s (`kubernetes.m.crossplane.io`, `helm.m.crossplane.io`) composed in the XR's namespace; what a `Workload`'s `spec.clusterRef.name` resolves to. Equals `metadata.name`; set from the first reconcile. |
 | `clusterId`            | The cloud's cluster identifier (DigitalOcean cluster UUID); `""` until the Cluster's `status.atProvider` has it. |
 | `endpoint`             | URL of the cluster's Kubernetes API server; `""` until the Cluster's `status.atProvider` has it.               |
 
@@ -48,7 +49,7 @@ cluster running.
 
 The template reads the composite (`$xr`), looks up the observed composed Cluster with
 `getComposedResource . "cluster"` (a nil map on the first pass; sprig's `dig` returns its default
-for a nil map, so no guard is needed) and emits two documents:
+for a nil map, so no guard is needed) and emits four documents:
 
 1. **`Cluster`** (`kubernetes.digitalocean.m.crossplane.io/v1alpha1`, composition resource name
    `cluster`), inside `{{ if eq $spec.provider "digitalocean" }}`. `spec.forProvider.name` is the
@@ -58,12 +59,57 @@ for a nil map, so no guard is needed) and emits two documents:
    `spec.connectionSecretName` or `<metadata.name>-kubeconfig`. `providerConfigRef` is left to the
    CRD default `ClusterProviderConfig/default`, which the supervisor writes from
    `DIGITALOCEAN_TOKEN`. `kubeconfigExpireSeconds` is not set (see below).
-2. **Status** of the composite: a document with the XR's own `apiVersion`/`kind`, no
+2. **Two `ProviderConfig`s** for the `Workload` API (composition resource names
+   `providerconfig-kubernetes` and `providerconfig-helm`): `kubernetes.m.crossplane.io/v1alpha1
+   ProviderConfig` and `helm.m.crossplane.io/v1beta1 ProviderConfig` (the only version each CRD
+   serves in provider-kubernetes v1.4.1 and provider-helm v1.5.0), both with an explicit
+   `metadata.name` equal to the XR's name, in the XR's namespace, and `spec.credentials: {source:
+   Secret, secretRef: {name: <kubeconfig Secret>, namespace: <XR namespace>, key:
+   attribute.kube_config.0.raw_config}}`. A `Workload` with `spec.clusterRef.name: <this XR>` points
+   every Object and Release at them. See [the key name](#the-providerconfig-key) and
+   [readiness](#providerconfig-readiness) below. Inside the `digitalocean` branch, because the key
+   name is this provider's.
+3. **Status** of the composite: a document with the XR's own `apiVersion`/`kind`, no
    composition-resource-name annotation and only a `status`, which function-go-templating treats as
    a status update rather than a composed resource (it merges the document's `status` into the
    desired composite's, creating it when absent). Emitted on every pass: `kubeconfigSecretName` is
-   the Secret name above, `clusterId` is `status.atProvider.id` and `endpoint` is
-   `status.atProvider.endpoint` of the observed Cluster, `""` until the provider fills them.
+   the Secret name above, `providerConfig` is the XR's name, `clusterId` is `status.atProvider.id`
+   and `endpoint` is `status.atProvider.endpoint` of the observed Cluster, `""` until the provider
+   fills them.
+
+### The ProviderConfig key
+
+`attribute.kube_config.0.raw_config` is Upjet's flattening of the sensitive Terraform attribute
+`kube_config[0].raw_config` (the full kubeconfig as one document) into a connection-detail key:
+brackets become dots (`pkg/resource/sensitive.go` in upjet v2.2.0). It is **expected, not yet
+observed** on a live cluster. The first live run reads the keys off the Secret (`kubectl get secret
+... -o jsonpath='{.data}' | jq keys`, never the values) and either confirms the name or corrects
+it in `composition-digitalocean.yaml` and here. Until then a `Workload` against a real cluster
+would fail with provider-kubernetes's "cannot get credentials" if the key is wrong, which is a
+loud, harmless failure.
+
+### ProviderConfig readiness
+
+Neither ProviderConfig kind reports a `Ready` condition (their controllers only track usage), and
+function-auto-ready v0.7.4 has no resource-specific health check for them (its registry covers
+ConfigMap, Secret, Namespace, Deployment, Service and the other core kinds, which is why the
+functions-spike ConfigMap reached Ready). A composed resource it cannot judge stays `Unspecified`,
+which Crossplane counts as not ready, so the two ProviderConfigs would hold the `KubernetesCluster`
+at `Ready=False` ("Unready resources") forever. The template therefore marks them ready itself with
+the `gotemplating.fn.crossplane.io/ready: "True"` annotation (function-go-templating strips it and
+sets the desired resource's readiness): a ProviderConfig is ready when it exists. The composite's
+readiness is then the Cluster's alone, as before.
+
+The ProviderConfig name is reserved. Both ProviderConfigs are named after the `KubernetesCluster`,
+so a user-created `ProviderConfig` of either group with the cluster's name in that namespace
+contends for ownership with the composed one (the Composition applies its version on every
+reconcile, so the two fight over `spec.credentials`), and which credentials a `Workload` with that
+`clusterRef.name` reaches is then undefined. Do not create ProviderConfigs named after a
+`KubernetesCluster` by hand, and do not name a `KubernetesCluster` after an existing ProviderConfig.
+The two ProviderConfigs also go with the cluster XR, so delete the namespace's `Workload`s first:
+their Objects and Releases need the ProviderConfig to reach the cluster and finalize, and a
+`Workload` deleted after its cluster hangs on those finalizers (see
+[`../workload/README.md`](../workload/README.md), "Tenancy and ordering").
 
 ## Where the kubeconfig lands
 
@@ -74,8 +120,10 @@ Terraform attribute `kube_config` (`raw_config`, `host`, `token`, `cluster_ca_ce
 `client_certificate`, `client_key`, `expires_at`) is sensitive, so Upjet keeps it out of
 `status.atProvider` and writes it here, with keys in Upjet's `attribute.<path>` form (expected
 `attribute.kube_config.0.raw_config` and siblings); the exact names are to be read off the first
-live run and recorded here. This Secret is the contract the `Workload` Composition (next item)
-reads; `status.kubeconfigSecretName` names it.
+live run and recorded here. This Secret is the contract: the two composed `ProviderConfig`s read
+`attribute.kube_config.0.raw_config` from it, and that is how the `Workload` Composition
+([`../workload/`](../workload/README.md)) reaches the cluster; `status.kubeconfigSecretName` names
+it.
 
 Nothing is copied. Crossplane 2.2.1 publishes composite connection secrets only for
 `LegacyCluster` XRDs (`internal/controller/apiextensions/definition/reconciler.go` wires the secret
@@ -132,6 +180,7 @@ spec:
 kubectl apply -f kubernetescluster.yaml
 kubectl get kubernetescluster hermes-dev -n platform            # SYNCED, READY
 kubectl get cluster.kubernetes.digitalocean.m.crossplane.io -n platform -l crossplane.io/composite=hermes-dev
+kubectl get providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io -n platform   # both named hermes-dev
 kubectl get secret hermes-dev-kubeconfig -n platform -o jsonpath='{.data}' | head -c 200   # keys only; do not print values
 kubectl delete kubernetescluster hermes-dev -n platform         # the Cluster and its Secret go with it
 ```
@@ -155,7 +204,12 @@ v0.13.3 source and README, and the Crossplane v2.2.1 source, all checked out und
   reached the API). Mechanics, the fake-token expectation and the finalizer cleanup are in
   [`hack/fixtures/kubernetescluster/README.md`](../../../hack/fixtures/kubernetescluster/README.md).
   With a fake token no Secret is written, the XR stays `Ready=False` and `clusterId` and `endpoint`
-  are not proven here.
+  are not proven here. The two ProviderConfigs (added 2026-11-29 for the `Workload` API) were
+  rendered offline with the function's template engine (a throwaway test, deleted afterwards:
+  `Cluster`, `ProviderConfig/hermes-dev` of both groups with the `ready` annotation, and the status
+  with `providerConfig`); the probe does not assert them yet, and the `ready` annotation's effect
+  on the composite is argued from the function-auto-ready and Crossplane sources, not observed.
 - **Live cluster** (waits for the user to set `DIGITALOCEAN_TOKEN` on Railway): proves the
-  Secret's key names, the status fields, `Ready=True`, `kubectl get nodes` against the kubeconfig,
-  the credential refresh and the deletion. Costs money while the cluster exists.
+  Secret's key names (and so the ProviderConfigs' `secretRef.key`), the status fields, `Ready=True`,
+  `kubectl get nodes` against the kubeconfig, the credential refresh and the deletion. Costs money
+  while the cluster exists.

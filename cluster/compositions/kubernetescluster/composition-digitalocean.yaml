@@ -1,10 +1,13 @@
 # DigitalOcean (DOKS) Composition for the KubernetesCluster product API (Phase
 # 3, item 2). One pipeline step renders, through function-go-templating, a
-# namespaced provider-upjet-digitalocean v1.0.2 Cluster; function-auto-ready
-# marks the composite Ready once the Cluster is. The Cluster relies on the CRD
-# default providerConfigRef (ClusterProviderConfig/default), which the
-# supervisor writes at boot from DIGITALOCEAN_TOKEN. Applying a
-# KubernetesCluster on a plane with a real token creates a billable DOKS cluster.
+# namespaced provider-upjet-digitalocean v1.0.2 Cluster and the two namespaced
+# ProviderConfigs (kubernetes.m.crossplane.io, helm.m.crossplane.io) named after
+# the composite that the Workload API (item 3) targets; function-auto-ready
+# marks the composite Ready once the Cluster is (the ProviderConfigs are marked
+# ready by the template). The Cluster relies on the CRD default
+# providerConfigRef (ClusterProviderConfig/default), which the supervisor writes
+# at boot from DIGITALOCEAN_TOKEN. Applying a KubernetesCluster on a plane with
+# a real token creates a billable DOKS cluster.
 #
 # The kubeconfig Secret is the provider's, not the Composition's: the Cluster's
 # spec.writeConnectionSecretToRef names spec.connectionSecretName (default
@@ -72,18 +75,63 @@ spec:
             # the composite's namespace. This Secret is the contract; see the header.
             writeConnectionSecretToRef:
               name: {{ $secretName | quote }}
+          ---
+          # Per-cluster ProviderConfigs for the Workload API (item 3): a Workload
+          # with spec.clusterRef.name = this composite's name points its Objects
+          # and Releases at ProviderConfig/<name> of each group, namespaced
+          # objects in the composite's namespace (metadata.name explicit, so the
+          # name is the contract). Both read the kubeconfig from the Secret above.
+          # The key is Upjet's flattening of the Terraform attribute
+          # kube_config[0].raw_config (brackets become dots: pkg/resource/sensitive.go
+          # in upjet v2.2.0), expected and not yet observed on a live cluster; the
+          # first live run confirms it or corrects it here and in the README.
+          # Neither ProviderConfig reports a Ready condition and function-auto-ready
+          # v0.7.4 has no health check for the kind, so without the ready
+          # annotation they would keep the composite at Creating forever; a
+          # ProviderConfig is ready when it exists. Inside the digitalocean branch
+          # because the key name is the DigitalOcean provider's.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: ProviderConfig
+          metadata:
+            name: {{ $name | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "providerconfig-kubernetes" }}
+              gotemplating.fn.crossplane.io/ready: "True"
+          spec:
+            credentials:
+              source: Secret
+              secretRef:
+                namespace: {{ $xr.metadata.namespace | quote }}
+                name: {{ $secretName | quote }}
+                key: attribute.kube_config.0.raw_config
+          ---
+          apiVersion: helm.m.crossplane.io/v1beta1
+          kind: ProviderConfig
+          metadata:
+            name: {{ $name | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "providerconfig-helm" }}
+              gotemplating.fn.crossplane.io/ready: "True"
+          spec:
+            credentials:
+              source: Secret
+              secretRef:
+                namespace: {{ $xr.metadata.namespace | quote }}
+                name: {{ $secretName | quote }}
+                key: attribute.kube_config.0.raw_config
           {{- end }}
           ---
           # Composite status: a document of the composite's own type without a
           # composition-resource-name annotation updates the XR's status and
           # composes nothing (function-go-templating v0.13.3 README, "Updating
-          # status"). Emitted on every pass, so kubeconfigSecretName is set from the
-          # first reconcile; clusterId and endpoint stay "" until the provider fills
-          # status.atProvider.
+          # status"). Emitted on every pass, so kubeconfigSecretName and
+          # providerConfig are set from the first reconcile; clusterId and endpoint
+          # stay "" until the provider fills status.atProvider.
           apiVersion: platform.railway.crossplane.io/v1alpha1
           kind: KubernetesCluster
           status:
             kubeconfigSecretName: {{ $secretName | quote }}
+            providerConfig: {{ $name | quote }}
             clusterId: {{ dig "status" "atProvider" "id" "" $cluster | quote }}
             endpoint: {{ dig "status" "atProvider" "endpoint" "" $cluster | quote }}
   - step: ready

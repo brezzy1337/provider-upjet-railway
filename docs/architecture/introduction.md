@@ -1,6 +1,6 @@
 # Introduction
 
-_Last updated 2026-11-28. This page is the map; [Railway-hosted control plane](control-plane.md)
+_Last updated 2026-11-29. This page is the map; [Railway-hosted control plane](control-plane.md)
 has the mechanics, [The control-plane image on Railway's builder](control-plane-image.md) the build,
 and the [roadmap](../roadmap.md) the status._
 
@@ -22,7 +22,7 @@ flowchart LR
             xp["Crossplane core<br/>XRDs, Compositions"]
             prw["provider-upjet-railway"]
             pdo["provider-upjet-digitalocean<br/>(Phase 3)"]
-            pk8s["provider-kubernetes / helm<br/>(Phase 3, after the cluster XRD)"]
+            pk8s["provider-kubernetes / helm<br/>(Phase 3)"]
             api --- xp
             xp --- prw
             xp --- pdo
@@ -57,12 +57,16 @@ flowchart LR
    Secret of its own ([Cloud and target-cluster
    providers](control-plane.md#cloud-and-target-cluster-providers) has the finding and the
    constraints on the name).
-3. **A `Workload` object** (Phase 3, after the cluster XRD, planned) names that cluster and a
-   preset: `hermes` for an agent with its own tight schema, or `helm` and `manifests` for anything
-   else. The preset's Composition uses provider-kubernetes or provider-helm with the connection
-   Secret to apply the Deployment, PersistentVolumeClaim, Service and Ingress, or the chart or
-   manifests, inside the cluster. Nothing in this step goes through Railway. The [roadmap](../roadmap.md#phase-3-first-cloud-and-the-workload-catalogue-under-way)
-   has the preset catalogue and the guardrails for the custom presets.
+3. **A `Workload` object** (Phase 3, built 2026-11-29 and proven on the harness against the plane
+   itself; the live proof on a DOKS cluster is pending) names that cluster in `spec.clusterRef` and
+   a `spec.preset`: `hermes` for an agent with its own tight schema, or `helm` and `manifests` for
+   anything else. One Composition branches on the preset and renders provider-kubernetes `Object`s
+   and provider-helm `Release`s pointed at the per-cluster `ProviderConfig`s the `KubernetesCluster`
+   composes from that kubeconfig Secret, so the Deployment, PersistentVolumeClaim, Service and
+   Ingress, or the chart or manifests, land inside the cluster. Nothing in this step goes through
+   Railway. [The Workload API](control-plane.md#the-workload-api) has the design and the guardrails,
+   [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md) the
+   contract.
 4. **The agent answers on the cluster's ingress**, and the application calls it there.
 
 The Railway provider closes the loop and manages the hosting: it can write the agent's endpoint as a
@@ -72,14 +76,14 @@ Railway resource under the same declarative control as the clusters.
 
 ## What exists and what the flow still needs
 
-| Step | State on 2026-11-28 |
+| Step | State on 2026-11-29 |
 |------|---------------------|
 | Control plane on Railway, reachable from a Railway service | done ([2026-11-25 report](../reports/2026-11-25.md)) |
 | Manage Railway objects from `kubectl` | done; `Project` proven live, the other eight kinds generated the same way and unproven |
 | Composition functions as supervised processes | done 2026-11-26 on the harness and on Railway: a Composition composed a `Project` on the live plane over the internet ([Composition functions](control-plane.md#composition-functions), [2026-11-26 report](../reports/2026-11-26.md)) |
 | DigitalOcean provider as a supervised process | built and proven on the harness 2026-11-28; live proof pending (`provider-upjet-digitalocean` v1.0.2, with provider-kubernetes v1.4.1 and provider-helm v1.5.0 beside it; `verify` 113 PASS, 0 FAIL, 2 SKIP with a fake token; the live proof waits for the user's `DIGITALOCEAN_TOKEN`; [Cloud and target-cluster providers](control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](../reports/2026-11-28.md)) |
 | `KubernetesCluster` XRD and a DOKS Composition | built and proven hermetically on the harness 2026-11-28: the XR renders into a DOKS `Cluster` whose connection Secret is named by `spec.connectionSecretName`, and the provider ran Terraform until the DigitalOcean API refused the fake token; the real cluster proof is pending |
-| `Workload` XRD with presets (`hermes` first, `helm` and `manifests` as the custom escape hatch) over provider-kubernetes and provider-helm | Phase 3, after the cluster XRD |
+| `Workload` XRD with presets (`hermes`, `helm` and `manifests`) over provider-kubernetes and provider-helm | harness-proven 2026-11-29: all three presets render; `manifests` and `hermes` applied onto the plane itself through a harness-only `ProviderConfig/local`; the live proof on a DOKS cluster is pending, together with the cluster's ([The Workload API](control-plane.md#the-workload-api), [2026-11-29 report](../reports/2026-11-29.md)) |
 | Endpoint written back to the application as a Railway `Variable` | after that |
 | EKS and GKE as further `KubernetesCluster` variants | Phase 4 |
 

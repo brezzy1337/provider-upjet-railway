@@ -23,10 +23,16 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    `spec.forProvider.nodePool[0].size` is `s-1vcpu-2gb`, `spec.forProvider.nodePool[0].nodeCount`
    is `1`, `spec.forProvider.destroyAllAssociatedResources` is `true` and
    `spec.writeConnectionSecretToRef.name` is `probe-kubeconfig` (the XR's
-   `spec.connectionSecretName`); and for the XR's `status.kubeconfigSecretName` to read
-   `probe-kubeconfig`, which the Composition sets from the spec on its first pass. The
-   Composition composes no Secret: the DigitalOcean provider writes the kubeconfig Secret itself,
-   under the `writeConnectionSecretToRef` name, once a cluster exists.
+   `spec.connectionSecretName`); for the two composed `ProviderConfig`s named `probe`
+   (`kubernetes.m.crossplane.io/v1alpha1` and `helm.m.crossplane.io/v1beta1`, resource names
+   `providerconfig-kubernetes` and `providerconfig-helm`) to exist in `kubernetescluster-probe`
+   with the label `crossplane.io/composite=probe` and
+   `spec.credentials.secretRef` `probe-kubeconfig` / key `attribute.kube_config.0.raw_config`;
+   and for the XR's `status.kubeconfigSecretName` to read `probe-kubeconfig` and
+   `status.providerConfig` to read `probe`, both of which the Composition sets from the spec on
+   its first pass. The Composition composes no Secret: the DigitalOcean provider writes the
+   kubeconfig Secret itself, under the `writeConnectionSecretToRef` name, once a cluster exists,
+   and the ProviderConfigs read it from there.
 4. Waits up to 180 s for the Cluster to reach `Synced=False` with a non-empty message, then
    requires that the message is **not** a Terraform init or mirror failure
    (`Failed to query available provider packages`, `Failed to install provider`,
@@ -34,9 +40,11 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    `executable file not found`) and not a missing-ProviderConfig message
    (`cannot get referenced ProviderConfig`, `cannot get terraform setup`). The message is printed
    on FAIL.
-5. Deletes the XR and checks that the Cluster and the XR are gone and that no Secret
-   `probe-kubeconfig` remains within 90 s (with the fake token the provider never wrote it, so
-   absent is the expected state, not proof of a deletion), then deletes the namespace.
+5. Deletes the XR and checks that the Cluster, both ProviderConfigs and the XR are gone and that
+   no Secret `probe-kubeconfig` remains within 90 s (with the fake token the provider never wrote
+   it, so absent is the expected state, not proof of a deletion), then deletes the namespace. The
+   ProviderConfigs are composed, so the XR's deletion removes them; no managed resource references
+   them here, so they carry no in-use finalizer and need no cleanup of their own.
 
 ## The fake-token expectation
 
@@ -58,8 +66,8 @@ finalizer, because every delete attempt fails the same way the observe did, and 
 waits for its composed resources before releasing itself. `verify` therefore deletes the XR with
 `--wait=false`, gives the Cluster 20 s to disappear and then patches its finalizers to `null`
 (`kubectl patch cluster.kubernetes.digitalocean.m.crossplane.io <name> -n kubernetescluster-probe --type=merge -p '{"metadata":{"finalizers":null}}'`),
-after which the Cluster and the XR must be gone, and no `probe-kubeconfig` Secret remain, within
-90 s. Nothing real is leaked by the patch: with the fake token nothing existed on DigitalOcean. On a plane with a real
+after which the Cluster, both composed ProviderConfigs and the XR must be gone, and no
+`probe-kubeconfig` Secret remain, within 90 s. Nothing real is leaked by the patch: with the fake token nothing existed on DigitalOcean. On a plane with a real
 token never strip a Cluster's finalizer; let the provider delete the cluster.
 
 Validate structurally with:

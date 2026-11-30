@@ -1,0 +1,35 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). A
+# NEGATIVE case the XRD's schema cannot catch (the item is an opaque object):
+# a Pod with a hostPath volume. The Composition's template must `fail` on it,
+# which surfaces as a fatal result in the Workload's conditions, and nothing
+# may be applied to the target cluster. verify applies this XR for real, waits
+# for a condition message that names hostPath, asserts that no composed Object
+# other than (at most) the namespace one exists, and deletes it.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-hostpath
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: manifests
+  targetNamespace: workload-hostpath
+  manifests:
+    items:
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: probe-hostpath
+      spec:
+        containers:
+        - name: shell
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 3600"]
+          volumeMounts:
+          - name: host
+            mountPath: /host
+        volumes:
+        - name: host
+          hostPath:
+            path: /

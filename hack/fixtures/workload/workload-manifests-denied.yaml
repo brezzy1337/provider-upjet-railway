@@ -1,0 +1,28 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). A
+# NEGATIVE case: manifests.items carries a cluster-scoped kind (v1 Namespace)
+# without allowClusterScoped: true, which the XRD's CEL rule must refuse at
+# admission. verify applies it with --dry-run=server and requires the apply to
+# FAIL with a message that names allowClusterScoped; nothing is ever created
+# from this file.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-denied
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: manifests
+  targetNamespace: workload-target
+  manifests:
+    items:
+    - apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: probe-denied-namespace
+    - apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: probe-cm
+      data:
+        hello: world

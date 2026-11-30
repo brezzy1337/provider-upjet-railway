@@ -1,0 +1,301 @@
+# Workload: the control plane's product API for something that runs inside a
+# cluster the plane provisioned (Phase 3, item 3). One namespaced
+# apiextensions.crossplane.io/v2 composite resource, used directly (no claim):
+# spec.clusterRef names the KubernetesCluster in the same namespace,
+# spec.preset picks what is rendered (hermes, helm or manifests) and exactly one
+# block of the same name carries that preset's settings; CEL rules on spec
+# enforce the pairing. Every preset renders to the same two kinds, a
+# provider-kubernetes Object and a provider-helm Release, each pointed at the
+# namespaced ProviderConfig/<clusterRef.name> (kubernetes.m.crossplane.io and
+# helm.m.crossplane.io) that the KubernetesCluster Composition writes from the
+# cluster's kubeconfig Secret. Any ProviderConfig of that name works, which is
+# how the harness proves the presets on the plane itself.
+#
+# Guardrails live here and in the Composition: the namespace inside the target
+# cluster is spec.targetNamespace (default: metadata.name) and is written by
+# the Composition over whatever a manifest said; cluster-scoped kinds in the
+# manifests preset need spec.manifests.allowClusterScoped; the Composition
+# labels the namespace for Pod Security Admission at the baseline level, which
+# is the enforceable control on what runs there (its template-level refusal of
+# hostPath, privileged and host namespaces is a convenience check with an
+# early, readable error); the helm preset requires a pinned chart version. The
+# supervisor applies this file at boot with server-side apply; the harness
+# applies the same directory.
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: workloads.platform.railway.crossplane.io
+spec:
+  scope: Namespaced
+  group: platform.railway.crossplane.io
+  names:
+    kind: Workload
+    plural: workloads
+    singular: workload
+  # One Composition branches on spec.preset; a preset that outgrows the branch
+  # becomes its own Composition selected with spec.crossplane.compositionRef.
+  defaultCompositionRef:
+    name: workload-presets
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            # Crossplane copies spec-level x-kubernetes-validations from the XRD
+            # into the generated CRD (internal/xcrd/crd.go). Defaults are applied
+            # before validation, so allowClusterScoped is always present here.
+            x-kubernetes-validations:
+            - rule: "(self.preset == 'hermes') == has(self.hermes)"
+              message: spec.hermes is required when preset is hermes and not allowed otherwise
+            - rule: "(self.preset == 'helm') == has(self.helm)"
+              message: spec.helm is required when preset is helm and not allowed otherwise
+            - rule: "(self.preset == 'manifests') == has(self.manifests)"
+              message: spec.manifests is required when preset is manifests and not allowed otherwise
+            - rule: "!has(self.manifests) || self.manifests.items.all(i, has(i.apiVersion) && has(i.kind))"
+              message: every spec.manifests.items entry needs apiVersion and kind
+            # Keep this kind list in sync with $clusterKinds in composition.yaml.
+            # List is in it because a kind: List wraps arbitrary objects, which
+            # the namespace override and the pod-spec walk would not see into.
+            - rule: "!has(self.manifests) || self.manifests.allowClusterScoped || !self.manifests.items.exists(i, has(i.kind) && i.kind in ['Namespace', 'ClusterRole', 'ClusterRoleBinding', 'CustomResourceDefinition', 'PersistentVolume', 'StorageClass', 'Node', 'MutatingWebhookConfiguration', 'ValidatingWebhookConfiguration', 'APIService', 'PriorityClass', 'List'])"
+              message: cluster-scoped kinds in spec.manifests.items need spec.manifests.allowClusterScoped
+            - rule: "!has(self.helm) || has(self.helm.chart.url) || (has(self.helm.chart.repository) && has(self.helm.chart.name))"
+              message: spec.helm.chart needs url, or repository and name
+            - rule: "!has(self.helm) || has(self.helm.chart.version)"
+              message: helm.chart.version is required (an unpinned chart floats)
+            properties:
+              clusterRef:
+                type: object
+                description: >-
+                  The KubernetesCluster, in this namespace, that the workload runs in. Resolved
+                  through the namespaced ProviderConfig of the same name (kubernetes.m.crossplane.io
+                  and helm.m.crossplane.io) that the KubernetesCluster Composition writes; any
+                  ProviderConfig of that name in this namespace works.
+                properties:
+                  name:
+                    type: string
+                    description: Name of the KubernetesCluster (and of the ProviderConfigs). A DNS-1123 label.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 63
+                required:
+                - name
+              preset:
+                type: string
+                description: >-
+                  What to render. hermes runs a Hermes agent (Deployment, PersistentVolumeClaim,
+                  Service, optional Ingress, a Secret copied from spec.hermes.secretRef); helm
+                  installs one chart as a provider-helm Release; manifests applies the given
+                  objects, one provider-kubernetes Object each. Exactly the block of the same name
+                  must be set.
+                enum:
+                - hermes
+                - helm
+                - manifests
+              targetNamespace:
+                type: string
+                description: >-
+                  Namespace inside the target cluster that every rendered object gets, created by
+                  the Composition. Defaults to metadata.name (applied by the Composition, so
+                  metadata.name must then be a DNS-1123 label itself). A manifest's own namespace
+                  is overwritten with this value.
+                pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                maxLength: 63
+              hermes:
+                type: object
+                description: Settings of the hermes preset. Required when preset is hermes.
+                properties:
+                  image:
+                    type: string
+                    description: >-
+                      Container image of the agent. The default is the pinned Hermes release; a
+                      newer tag is a deliberate bump, not a floating default.
+                    default: nousresearch/hermes-agent:v0.23.4
+                  replicas:
+                    type: integer
+                    description: >-
+                      Replicas of the Deployment. Fixed at 1: the data volume is ReadWriteOnce and
+                      the gateway keeps session state on it.
+                    default: 1
+                    minimum: 1
+                    maximum: 1
+                  volumeSize:
+                    type: string
+                    description: Size of the data volume mounted at /opt/data (HERMES_HOME), a Kubernetes quantity.
+                    default: 10Gi
+                    pattern: '^[0-9]+(\.[0-9]+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k|m)?$'
+                  storageClassName:
+                    type: string
+                    description: >-
+                      StorageClass of the data volume. Leave unset to take the cluster's default
+                      (do-block-storage on DOKS).
+                  secretRef:
+                    type: object
+                    description: >-
+                      A Secret in this namespace whose keys are Hermes environment variables: at
+                      least API_SERVER_KEY (the bearer token of the agent's API) and one model key
+                      such as ANTHROPIC_API_KEY or OPENROUTER_API_KEY, optionally channel tokens such
+                      as TELEGRAM_BOT_TOKEN. provider-kubernetes copies its data into the target
+                      cluster at reconcile time; the Composition never sees it. The Secret carries a
+                      finalizer while the Workload exists.
+                    properties:
+                      name:
+                        type: string
+                        description: Name of the Secret.
+                        pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                        maxLength: 253
+                    required:
+                    - name
+                  host:
+                    type: string
+                    description: >-
+                      Host of an Ingress in front of the agent's API. No Ingress is rendered when
+                      unset; status.endpoint is then the in-cluster Service URL. With host and
+                      without tlsSecretName the Ingress serves plain HTTP and status.endpoint is
+                      http://<host>.
+                    maxLength: 253
+                  ingressClassName:
+                    type: string
+                    description: ingressClassName of the Ingress rendered when host is set.
+                    default: nginx
+                  tlsSecretName:
+                    type: string
+                    description: >-
+                      Name of a TLS Secret (type kubernetes.io/tls) in targetNamespace inside the
+                      target cluster, which must already exist there or be created by cert-manager.
+                      When set with host, the Ingress gets spec.tls for that host and
+                      status.endpoint is https://<host>. Hermes's API authenticates with a bearer
+                      token (API_SERVER_KEY), so without TLS the token travels in clear; an ingress
+                      controller with a default certificate is not assumed. Ignored without host.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 63
+                  resources:
+                    type: object
+                    description: CPU and memory of the agent container, used as both requests and limits.
+                    default: {}
+                    properties:
+                      cpu:
+                        type: string
+                        description: CPU quantity.
+                        default: "2"
+                      memory:
+                        type: string
+                        description: Memory quantity.
+                        default: 4Gi
+                required:
+                - secretRef
+              helm:
+                type: object
+                description: Settings of the helm preset. Required when preset is helm.
+                properties:
+                  chart:
+                    type: object
+                    description: >-
+                      The chart, as provider-helm's Release takes it: url (a chart package URL,
+                      overrides the rest) or repository plus name, and version, which a CEL rule
+                      requires.
+                    properties:
+                      repository:
+                        type: string
+                        description: Helm repository URL. Required when url is unset.
+                      url:
+                        type: string
+                        description: URL of the chart package (.tgz or oci://). Overrides repository and name.
+                      name:
+                        type: string
+                        description: Chart name in the repository. Required when url is unset.
+                      version:
+                        type: string
+                        description: >-
+                          Chart version, an exact pin. Required by a CEL rule: unset would mean
+                          whatever the repository offers at reconcile time, late-initialised by the
+                          provider, so the installed chart would float.
+                  values:
+                    type: object
+                    description: Chart values, passed to the Release as spec.forProvider.values.
+                    x-kubernetes-preserve-unknown-fields: true
+                  releaseName:
+                    type: string
+                    description: >-
+                      Helm release name and name of the composed Release. Defaults to metadata.name.
+                      Helm limits it to 53 characters.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 53
+                  skipCreateNamespace:
+                    type: boolean
+                    description: >-
+                      When true the Composition composes no Namespace Object for targetNamespace and
+                      the Release is left to create the namespace on install if it is missing
+                      (nothing deletes it with the Workload then). When false (the default) a
+                      Namespace Object owns the namespace and the Release is told
+                      skipCreateNamespace so the two do not race.
+                    default: false
+                required:
+                - chart
+              manifests:
+                type: object
+                description: Settings of the manifests preset. Required when preset is manifests.
+                properties:
+                  items:
+                    type: array
+                    description: >-
+                      Kubernetes objects to apply, one provider-kubernetes Object each. Every item
+                      needs apiVersion and kind; metadata.namespace is overwritten with
+                      targetNamespace. Cluster-scoped kinds (and List) need allowClusterScoped. The
+                      Composition refuses hostPath volumes, privileged containers and hostNetwork,
+                      hostPID or hostIPC early; Pod Security Admission (baseline) on
+                      targetNamespace is what enforces it for every Pod.
+                    minItems: 1
+                    maxItems: 50
+                    items:
+                      type: object
+                      # apiVersion and kind are declared so the CEL rules on spec can read
+                      # i.kind: the API server type-checks rules against the schema and
+                      # rejects an untyped field ("undefined field 'kind'", seen on the
+                      # harness on 2026-11-29). Everything else stays open.
+                      properties:
+                        apiVersion:
+                          type: string
+                        kind:
+                          type: string
+                        metadata:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-preserve-unknown-fields: true
+                  allowClusterScoped:
+                    type: boolean
+                    description: >-
+                      Allow cluster-scoped kinds (Namespace, ClusterRole, ClusterRoleBinding,
+                      CustomResourceDefinition, PersistentVolume, StorageClass, Node, the webhook
+                      configurations, APIService, PriorityClass) and List (a wrapper around
+                      arbitrary objects) in items. Items of those kinds get no namespace override;
+                      any other kind, including a cluster-scoped custom resource the list does not
+                      know, does.
+                    default: false
+                required:
+                - items
+            required:
+            - clusterRef
+            - preset
+          status:
+            type: object
+            properties:
+              targetNamespace:
+                type: string
+                description: Namespace inside the target cluster that the rendered objects live in.
+              providerConfig:
+                type: string
+                description: Name of the namespaced ProviderConfigs (kubernetes and helm) the composed resources use.
+              endpoint:
+                type: string
+                description: >-
+                  hermes: https://<host> when spec.hermes.host and spec.hermes.tlsSecretName are
+                  set, http://<host> with host alone (what the Ingress then serves), else the
+                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. Empty for helm and
+                  manifests.
+              objects:
+                type: integer
+                description: Number of composed resources (Objects and Releases) the Composition rendered.
