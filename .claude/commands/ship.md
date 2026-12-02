@@ -1,5 +1,5 @@
 ---
-description: Ship the current branch — preflight (build, test, lint, regenerate check), open a PR against main, run the five-lens review panel, merge, and notify Slack — with human approval gates before opening and before merging
+description: Ship the current branch — preflight (build, test, lint, regenerate check), open a PR against main, run the five-lens review panel, apply the review's should-fixes and re-verify, merge, and notify Slack — with human approval gates before opening and before merging
 argument-hint: [one-line summary of the change]
 allowed-tools: Bash(git status:*), Bash(git diff:*), Bash(git branch:*), Bash(git log:*), Bash(git merge-base:*), Bash(git fetch:*), Bash(gh auth status:*), Bash(gh pr view:*), Bash(gh pr list:*), Bash(gh pr checks:*), Bash(go build:*), Bash(go vet:*), Bash(go test:*), Bash(golangci-lint run:*), Bash(make generate:*), Read, Grep, Glob, Agent
 ---
@@ -18,6 +18,11 @@ an optional one-line summary of the change, optionally followed by `--slack-thre
 Slack thread `/code-todo` opened for this change, which every update below then continues. The chain is sequential and you, the central thread,
 own it: sub-agents cannot spawn sub-agents. Slack destination and state rules are in the
 "Ship workflow" section of `CLAUDE.md`.
+
+**When Slack is unavailable.** If the Slack MCP tools are not connected in this session
+(`slack-notifier` cannot post), keep the pipeline moving: record the same content as a PR comment
+with `gh pr comment` and say in your messages to me that Slack was skipped and why. Never block a
+gate, a merge or a verification on Slack.
 
 **Refuse to run on `main`.** If the current branch is `main`, stop and say that `/ship` needs a
 feature branch (`git switch -c <name>`), then exit. Nothing below applies.
@@ -58,12 +63,36 @@ to the first stage that is not yet recorded there.
    overall verdict (APPROVE, APPROVE WITH NOTES, or CHANGES REQUESTED). Summarize the blocking
    issues for me. Delegate to `slack-notifier` with `REVIEW_POSTED`.
 
-4. **GATE 2: do not merge.** Show me the consolidated review and your merge recommendation and wait
-   for my explicit "yes". `gh pr merge` is not pre-authorized and will prompt. Merge with
-   `gh pr merge --squash --delete-branch`. If CI checks are still running (`gh pr checks`), say so
-   and wait for them rather than merging on red or unknown.
+4. **Apply the review's should-fixes, then re-verify.** Unless every should-fix is a judgement call
+   for me (then list them and skip), fix them on this branch before the merge gate:
+   - Route by the **Domain boundaries** in `CLAUDE.md` exactly as `/code-todo` does: one
+     `implementer` per domain, in parallel only across domains that touch different globs, and
+     pipeline configuration (`.claude/`, `.github/`, `CLAUDE.md`) yourself, never an implementer.
+     Each brief carries the finding, the file references, and the verification commands for that
+     domain.
+   - Re-run the preflight on the amended tree, and the native harness (through
+     `hack/native-cluster-from-files.sh` with the documented fake tokens) whenever `cluster/` or
+     `hack/` changed. A red re-verification halts the pipeline: report what failed and stop.
+   - Commit as `fix: apply the PR #<n> review notes (<one-line theme>)`, stage explicit paths, and
+     check the staged diff for secrets first. Push, then post one summary (what changed per note,
+     the new run's PASS/FAIL/SKIP) as a PR comment, and to the Slack thread when Slack is
+     available.
+   - Before the gate, re-read `gh pr checks`: the fix push starts a new CI run, and stage 5 may
+     only merge a green head. Find the head commit (`gh pr view --json headRefOid`) and say which
+     one is green.
 
-5. **Notify.** Delegate to `slack-notifier` with `MERGED`. All updates go in the same thread.
+5. **GATE 2: do not merge.** Show me the consolidated review, the fix round's result and your merge
+   recommendation, and wait for my explicit "yes". `gh pr merge` is not pre-authorized and will
+   prompt. If any CI check is still running or not green on the current head (`gh pr checks`), say
+   so and wait rather than merging on red or unknown. Merge with
+   `gh pr merge --squash --delete-branch`. The **squash title becomes the commit subject on `main`**:
+   keep it imperative and under 72 characters (the `main` history style is `feat: run ...`,
+   `docs: record ...`).
+
+6. **Notify and settle.** Delegate to `slack-notifier` with `MERGED` (or the PR comment when Slack is
+   unavailable). Then `git fetch origin`, `git switch main`, `git pull --ff-only origin main`,
+   delete the local branch, and report the merge commit (`gh pr view --json mergeCommit`) in your
+   final message.
 
 Never work around a gate, a red preflight, a blocking review, or failing CI to ship faster. If
 something blocks, stop and tell me the reason.

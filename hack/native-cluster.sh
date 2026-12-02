@@ -124,6 +124,31 @@
 # and target namespaces by themselves. Harness only: `local` hands the plane's
 # admin identity to anyone who can create a Workload in workload-probe.
 #
+# Workload publish (Phase 3 item 4): `verify` also applies
+# hack/fixtures/workload/workload-publish.yaml, a hermes Workload with
+# spec.publish.railway holding fake service and environment IDs. The
+# Composition renders, in the XR namespace, a core Secret <xr>-endpoint
+# (stringData.value = the endpoint) and a namespaced Railway Variable
+# <xr>-endpoint-var that reads it through valueSecretRef, once the
+# status.endpoint observed on the previous pass is a non-empty https URL. The
+# Composition seeds that status from the spec itself, so the endpoint-empty
+# state lasts one reconcile and the probe checks the rendered result rather
+# than sampling it: the preset's six Objects, status.publishedVariable, the
+# Secret's value and the Variable's forProvider fields, after patching
+# https://hermes.probe.invalid into the status subresource (what a real cluster
+# would report for host+tlsSecretName; nothing here reads the TLS Secret). The
+# XRD's CEL rules must refuse publish
+# without hermes, host and tlsSecretName and publish with the manifests preset
+# (server-side dry run). The Variable then reconciles against the real Railway
+# API: with the fake token `up` was given the API refuses it before any write,
+# so the probe expects Synced=False with an authorization message and creates
+# nothing. It leaves the plane (as the KubernetesCluster probe does against
+# DigitalOcean), so it needs the documented fake RAILWAY_TOKEN; with a real
+# token the fake IDs would fail differently, and the probe is not meant for a
+# plane that holds one. Teardown
+# deletes the XR; the Secret goes with it and the Variable's finalizer is
+# stripped after 60 s because its provider cannot reach the API.
+#
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
 set -euo pipefail
@@ -621,7 +646,16 @@ token_checks() {
     sup=$(sup_pid); [ -n "$sup" ] || { echo "no supervisor" >&2; exit 1; }
     pids=$(descend "$sup"); [ -n "$pids" ] || { echo "no processes under supervisor $sup" >&2; exit 1; }
     for p in $pids; do
-      e=$(tr "\0" "\n" < "/proc/$p/environ") || { echo "cannot read environ of pid $p" >&2; exit 1; }
+      # A pid that vanished between pgrep and this read is one of the
+      # short-lived children the supervisor spawns (the once-a-minute etcdctl
+      # alarm poll, maintenance, readiness probes): a dead process holds no
+      # environment, so it is skipped, not failed. A pid that is alive but
+      # unreadable stays a FAIL (fail closed).
+      e=$(tr "\0" "\n" < "/proc/$p/environ" 2>/dev/null) || {
+        st=$(awk '"'"'{print $3}'"'"' "/proc/$p/stat" 2>/dev/null)
+        case "$st" in ""|Z) continue ;; esac
+        echo "cannot read environ of live pid $p (state $st)" >&2; exit 1
+      }
       if printf "%s\n" "$e" | grep -q "^$1="; then
         echo "pid $p: $(tr "\0" " " < "/proc/$p/cmdline" | cut -c1-80)" >&2; exit 1
       fi
@@ -802,26 +836,33 @@ composed_resources() {
 }
 
 # workload_teardown NS TARGET_NAMESPACES XR...: delete the Workload XRs named
-# and wait until their composed Objects and Releases, the XRs themselves and
-# the target namespaces (space-separated) are gone. The providers reach the
-# target here (it is the plane itself), so finalizers normally clear by
-# themselves; after 60 s the finalizers of whatever is left are stripped, and
-# the target namespaces are then deleted by hand too, since a `namespace`
-# Object whose finalizer was stripped leaves its v1 Namespace behind. For
-# setup only: the end-of-probe check that deletion cascades on its own runs
-# without this fallback (see workload_probe). Returns 0 once everything is
-# gone (within 120 s after the fallback), 1 otherwise.
+# and wait until their composed Objects and Releases, the publish probe's
+# endpoint Secret and Railway Variable, the XRs themselves and the target
+# namespaces (space-separated) are gone. The providers reach the target here
+# (it is the plane itself), so Object and Release finalizers normally clear by
+# themselves; after 60 s the finalizers of whatever is left are stripped, and a
+# Railway Variable left over by the publish probe gets the same treatment (its
+# provider cannot reach the API with the fake token, so a deletion request
+# would sit on it forever). The target namespaces are then deleted by hand too,
+# since a `namespace` Object whose finalizer was stripped leaves its v1
+# Namespace behind. Used for setup and for the publish probe's teardown; the
+# end-of-probe check that the other presets cascade on their own runs without
+# this fallback (see workload_probe). Returns 0 once everything is gone (within
+# 120 s after the fallback), 1 otherwise.
 workload_teardown() {
   local ns="$1" tnss="$2" k=("$BIN/kubectl" --kubeconfig "$KC"); shift 2
   local xrk=workloads.platform.railway.crossplane.io res=object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io
+  local var=variables.railway.m.crossplane.io
   local sel x c
   sel="crossplane.io/composite in ($(IFS=,; printf '%s' "$*"))"
   for x in "$@"; do
     "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
-  if ! wait_until 60 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ]' \
-      _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel"; then
-    for c in $("${k[@]}" -n "$ns" get "$res" -l "$sel" -o name 2>/dev/null); do
+  if ! wait_until 60 bash -c '
+      [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
+      [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$6" -l "$5" -o name 2>/dev/null)" ]' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel" "$var"; then
+    for c in $("${k[@]}" -n "$ns" get "$res,$var" -l "$sel" -o name 2>/dev/null); do
       "${k[@]}" -n "$ns" patch "$c" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
     done
   fi
@@ -830,9 +871,13 @@ workload_teardown() {
   wait_until 120 bash -c '
     "$1" --kubeconfig "$2" get ns "$3" >/dev/null 2>&1 || exit 1
     [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
-    for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
+    [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$9" -l "$5" -o name 2>/dev/null)" ] || exit 1
+    for x in $6; do
+      ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1
+      ! "$1" --kubeconfig "$2" -n "$3" get secret "$x-endpoint" >/dev/null 2>&1 || exit 1
+    done
     for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel" "$*" "$xrk" "$tnss"
+    _ "$BIN/kubectl" "$KC" "$ns" "$res" "$sel" "$*" "$xrk" "$tnss" "$var"
 }
 
 # Round trip through hack/fixtures/workload against the plane's own Workload
@@ -852,18 +897,30 @@ workload_teardown() {
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
-# provider-helm pulls the chart from the internet); and deleting the XRs must
-# take Objects, Releases and target namespaces with them. Runs inside verify
-# (it uses `check` and `fails`); setup failures are failures, as in
+# provider-helm pulls the chart from the internet); deleting the XRs must
+# take Objects, Releases and target namespaces with them. Phase 3 item 4 adds
+# the publish probe: a hermes Workload with spec.publish.railway renders a core
+# Secret and a Railway Variable once it observes a non-empty https
+# status.endpoint (the probe patches one in), the Variable's forProvider must
+# point at the Secret with the fake IDs from the spec, and its reconcile must
+# be refused by the real Railway API (fake token) before any write. Runs inside
+# verify (it uses `check` and `fails`); setup failures are failures, as in
 # functions_probe.
 workload_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/workload"
   local ns=workload-probe comp=workload-presets
   local xrd=workloads.platform.railway.crossplane.io xrk=workloads.platform.railway.crossplane.io
   local obj=object.kubernetes.m.crossplane.io rel=release.helm.m.crossplane.io
-  local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath
-  local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath
+  local var=variables.railway.m.crossplane.io
+  local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath xr_p=probe-publish
+  local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath ns_p=workload-publish
   local kc_secret=local-kubeconfig env_secret=hermes-probe-env
+  local ep_secret=probe-publish-endpoint ep_var=probe-publish-endpoint-var pub_name=PROBE_PUBLISH_ENDPOINT
+  local ep=https://hermes.probe.invalid
+  # Messages that mean Terraform never reached the API (mirrors
+  # kubernetescluster_probe): the mirror or the init failed, or a
+  # ProviderConfig was missing so no setup ran at all.
+  local init_failed='Failed to query available provider packages|Failed to install provider|could not retrieve the list of available versions|no such file|executable file not found|cannot get referenced ProviderConfig|cannot get terraform setup'
   local image=nousresearch/hermes-agent:v0.23.4 tmp x msg desc
   product_api_ready "$xrd" "$comp" || return 0
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
@@ -877,7 +934,7 @@ workload_probe() {
     "$1" --kubeconfig "$2" apply -f "$5/providerconfig-local.yaml" -f "$5/secret-hermes-env.yaml" >/dev/null' \
     _ "$BIN/kubectl" "$KC" "$ns" "$kc_secret" "$fx" || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_helm" "$xr_hp" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_helm $ns_hp $ns_p" "$xr_m" "$xr_h" "$xr_helm" "$xr_hp" "$xr_p" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
 
   # 1. manifests preset, end to end through provider-kubernetes onto the plane.
@@ -1008,11 +1065,93 @@ workload_probe() {
     "${k[@]}" -n "$ns" delete "$xrk" "$xr_helm" --wait=false >/dev/null 2>&1 || true
   fi
 
-  # 5. Deletion must cascade on its own: XRs -> Objects and Releases -> the
+  # 5. publish.railway (Phase 3 item 4). The Composition renders a core Secret
+  # <xr>-endpoint and a namespaced Railway Variable <xr>-endpoint-var into the
+  # XR namespace once the status.endpoint it observed on the previous pass is a
+  # non-empty https URL; it seeds that status from the spec itself, so the
+  # endpoint-empty state is one reconcile wide and is not sampled here. The
+  # probe patches in the endpoint a real cluster would report (host +
+  # tlsSecretName -> https), then checks the two resources and the provider's
+  # refusal of the fake token. The Variable reconcile reaches the real Railway
+  # API; with the documented fake token the API refuses it before any write, so
+  # unlike the opt-in Project round trip nothing is created and this runs by
+  # default.
+
+  # 5a. CEL guardrails: publish is allowed only with the hermes preset, host
+  # and tlsSecretName. Both cases are derived from an admitted fixture and
+  # must be refused by a server-side dry run (an admitted apply is the failure).
+  tmp="$(mktemp)"
+  sed '/^[[:space:]]*tlsSecretName:/d' "$fx/workload-publish.yaml" > "$tmp"
+  if grep -q '^[[:space:]]*tlsSecretName:' "$tmp"; then
+    printf '%s\n' "FAIL  Workload with preset hermes, host but no tlsSecretName and publish set is refused by the XRD's CEL rule (could not derive the case: no tlsSecretName key line in workload-publish.yaml)"; fails=$((fails+1))
+  else
+    check "Workload with preset hermes, host but no tlsSecretName and publish set is refused by the XRD's CEL rule" bash -c '
+      out=$("$1" --kubeconfig "$2" apply --dry-run=server -f "$3" 2>&1) && exit 1
+      printf "%s" "$out" | grep -qiE "publish|tls"' _ "$BIN/kubectl" "$KC" "$tmp"
+  fi
+  rm -f "$tmp"
+  tmp="$(mktemp)"
+  { cat "$fx/workload-manifests.yaml"; printf '%s\n' '  publish:' '    railway:' '      serviceId: 00000000-0000-4000-8000-000000000001' '      environmentId: 00000000-0000-4000-8000-000000000002'; } > "$tmp"
+  check "Workload with preset manifests and publish set is refused by the XRD's CEL rule" bash -c '
+    out=$("$1" --kubeconfig "$2" apply --dry-run=server -f "$3" 2>&1) && exit 1
+    printf "%s" "$out" | grep -qiE "publish|hermes|preset|tls"' _ "$BIN/kubectl" "$KC" "$tmp"
+  rm -f "$tmp"
+
+  checked "workload XR ${xr_p} (preset hermes, spec.publish.railway) applies" "${k[@]}" apply -f "$fx/workload-publish.yaml" || return 0
+  # The Composition renders the publish resources only when the status.endpoint
+  # it observed on the previous pass is a non-empty https URL. It also writes
+  # status.endpoint from the spec in the pass that renders them, and Crossplane
+  # re-reconciles the XR on that status write (the engine watches the XR with no
+  # generation predicate), so the endpoint-empty state lasts exactly one
+  # reconcile and cannot be sampled from outside: the probe asserts the preset
+  # rendered and the two resources' contents; the two-pass gating is proven by
+  # the Composition's offline render test (cluster/compositions/workload).
+  check "Workload ${xr_p} rendered its hermes Objects (the preset still renders when spec.publish.railway is set)" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "deployment ingress namespace pvc secret service " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_p" "$obj"
+  check "XR ${xr_p} publishes status.publishedVariable ${pub_name} before the endpoint exists (the name it will publish)" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.publishedVariable}" 2>/dev/null | grep -qxF "$6"' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_p" "$xrk" "$pub_name"
+  checked "XR ${xr_p} status.endpoint accepts the endpoint a real cluster would report (${ep})" \
+    "${k[@]}" -n "$ns" patch "$xrk" "$xr_p" --subresource=status --type=merge \
+      -p "{\"status\":{\"endpoint\":\"${ep}\"}}" || return 0
+  # The API server stores stringData as data (base64), so data.value is read
+  # and decoded; stringData itself is never persisted.
+  check "Composition rendered Secret ${ep_secret} with the endpoint value and Variable ${ep_var} pointing at it (variable name ${pub_name}, valueSecretRef name/key, serviceId/environmentId from spec.publish.railway)" \
+    wait_until 90 bash -c '
+      v=$("$1" --kubeconfig "$2" -n "$3" get secret "$6" -o jsonpath="{.data.value}" 2>/dev/null | base64 -d) || exit 1
+      [ "$v" = "$9" ] || exit 1
+      s=$("$1" --kubeconfig "$2" -n "$3" get "$7" "$8" \
+        -o jsonpath="{.spec.forProvider.name}|{.spec.forProvider.valueSecretRef.name}|{.spec.forProvider.valueSecretRef.key}|{.spec.forProvider.serviceId}|{.spec.forProvider.environmentId}" 2>/dev/null) || exit 1
+      [ "$s" = "${10}|${6}|value|00000000-0000-4000-8000-000000000001|00000000-0000-4000-8000-000000000002" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_p" "$obj" "$ep_secret" "$var" "$ep_var" "$ep" "$pub_name"
+  # The provider must have run Terraform (init from the mirror, then the API
+  # call) and been refused: Synced=False with an authorization message, never
+  # an init or mirror failure (kubernetescluster_probe's list). Printed on FAIL
+  # so the run says why.
+  if wait_until 180 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" \
+      -o jsonpath="{.status.conditions[?(@.type==\"Synced\")].status}" 2>/dev/null | grep -qx False' _ "$BIN/kubectl" "$KC" "$ns" "$ep_var" "$var"; then
+    msg="$("${k[@]}" -n "$ns" get "$var" "$ep_var" -o jsonpath='{.status.conditions[?(@.type=="Synced")].message}' 2>/dev/null)"
+  else
+    msg=""
+  fi
+  if [ -n "$msg" ] && ! printf '%s' "$msg" | grep -qE "$init_failed" \
+      && printf '%s' "$msg" | grep -qiE 'not authorized|401|authoriz|token'; then
+    printf 'PASS  Variable %s reaches Synced=False with an authorization message (the Railway API refused the fake token)\n' "$ep_var"
+  else
+    printf 'FAIL  Variable %s reaches Synced=False with an authorization message (the Railway API refused the fake token)\n' "$ep_var"; fails=$((fails+1))
+    printf 'Variable Synced condition: %s\n' "${msg:-<none within 180 s>}" >&2
+  fi
+  check "deleting Workload ${xr_p} removes its endpoint Secret ${ep_secret}, Variable ${ep_var}, composed Objects and target namespace ${ns_p} (the Variable's finalizer is stripped after 60 s: its provider cannot reach the Railway API with the fake token)" \
+    workload_teardown "$ns" "$ns_p" "$xr_p"
+
+  # 6. Deletion must cascade on its own: XRs -> Objects and Releases -> the
   # objects they applied, the target namespaces included (the plane's
   # namespace controller runs, so they do go). No finalizer fallback here;
-  # workload_teardown's is for the leftovers of an interrupted run only. The
-  # probe namespace must still answer, so a dead API server cannot pass this.
+  # workload_teardown's is used for the leftovers of an interrupted run and by
+  # the publish probe's own teardown. The probe namespace must still answer, so
+  # a dead API server cannot pass this.
   for x in "$xr_m" "$xr_h" "$xr_helm"; do
     "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done

@@ -43,6 +43,18 @@
 # the Secret in the composite's namespace into the Object's manifest data), so
 # the Object's spec on the plane holds no data. The copy is visible in the
 # Object's status.atProvider.manifest, in the same namespace as the source.
+# The one value the template itself writes is the endpoint URL of
+# spec.publish (see below): a URL, not a credential, and one the XR already
+# publishes in status.endpoint, placed in a composed Secret only because the
+# Variable CRD takes its value through valueSecretRef {name, key}.
+#
+# Publishing (spec.publish.railway): once the hermes endpoint is known, the
+# Composition renders a Secret holding it and a Railway Variable that reads it,
+# which writes the endpoint back to an existing Railway service. Nothing is
+# rendered for publish on the first pass (the observed status.endpoint is empty
+# then); the CEL rule on the XRD allows publish only with hermes host and
+# tlsSecretName, so the value is always an https URL and the render-side preset
+# and prefix checks are a second guarantee.
 apiVersion: apiextensions.crossplane.io/v1
 kind: Composition
 metadata:
@@ -108,6 +120,7 @@ spec:
           {{- $clusterKinds := list "Namespace" "ClusterRole" "ClusterRoleBinding" "CustomResourceDefinition" "PersistentVolume" "StorageClass" "Node" "MutatingWebhookConfiguration" "ValidatingWebhookConfiguration" "APIService" "PriorityClass" "List" }}
           {{- $objects := 0 }}
           {{- $endpoint := "" }}
+          {{- $publishedVariable := "" }}
           {{- if eq $spec.preset "manifests" }}
           {{- $m := $spec.manifests }}
           {{- template "workload.namespace" $common }}
@@ -496,18 +509,80 @@ spec:
           {{- $objects = add1 $objects }}
           {{- end }}
           {{- end }}
+          {{- /* Publishing (spec.publish.railway): write status.endpoint back to
+                 an existing Railway service as a Variable. The value is the
+                 observed composite's status.endpoint, not the one computed
+                 above: on the first pass the status is still empty and nothing
+                 is rendered, so publishing starts on the second pass and later,
+                 once the endpoint the last pass wrote is observed. The XRD's CEL
+                 rule allows publish only with hermes host and tlsSecretName, so
+                 the endpoint is an https URL; the preset and prefix checks here
+                 are a second guarantee that a helm or manifests workload and an
+                 in-cluster or plain-http endpoint are never written back. The
+                 Secret name is fixed (<name>-endpoint), so an unchanged
+                 endpoint is the same server-side apply (a no-op) and a changed
+                 one updates the Secret, the Variable's value and Railway
+                 redeploys the target service. The URL is not a credential; it
+                 lives in a Secret only because the Variable CRD takes its value
+                 as valueSecretRef {name, key} (a sensitive Terraform attribute
+                 the provider reads from the Secret; Upjet handles the base64). */}}
+          {{- $publish := dig "publish" "railway" (dict) $spec }}
+          {{- if $publish }}
+          {{- $publishedVariable = dig "variableName" (printf "%s_ENDPOINT" ($name | replace "-" "_" | upper)) $publish }}
+          {{- $observedEndpoint := dig "status" "endpoint" "" $xr }}
+          {{- if and (eq $spec.preset "hermes") $observedEndpoint (hasPrefix "https://" $observedEndpoint) }}
+          ---
+          # The endpoint, readable in the template: stringData, not data (the
+          # API server writes it to data as base64), and the Variable's
+          # valueSecretRef below reads the key `value` from the Secret, which
+          # Upjet decodes before sending it to Railway.
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: {{ $name }}-endpoint
+            namespace: {{ $xrns | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "endpoint-secret" }}
+          type: Opaque
+          stringData:
+            value: {{ $observedEndpoint | quote }}
+          ---
+          # The write-back. providerConfigRef is deliberately unset: the CRD
+          # defaults it to ClusterProviderConfig/default, which the supervisor
+          # writes from RAILWAY_TOKEN (a workspace/account token covering the
+          # target service's project). No readiness block: the provider's own
+          # Ready condition is the readiness.
+          apiVersion: railway.m.crossplane.io/v1alpha1
+          kind: Variable
+          metadata:
+            name: {{ $name }}-endpoint-var
+            annotations:
+              {{ setResourceNameAnnotation "endpoint-variable" }}
+          spec:
+            forProvider:
+              name: {{ $publishedVariable | quote }}
+              serviceId: {{ dig "serviceId" "" $publish | quote }}
+              environmentId: {{ dig "environmentId" "" $publish | quote }}
+              valueSecretRef:
+                name: {{ $name }}-endpoint
+                key: value
+          {{- end }}
+          {{- end }}
           ---
           # Composite status: a document of the composite's own type without a
           # composition-resource-name annotation updates the XR's status and
           # composes nothing (function-go-templating v0.13.3 README, "Updating
-          # status"). Emitted on every pass, all four fields come from the spec and
-          # from what was rendered, so they are set from the first reconcile.
+          # status"). Emitted on every pass, all five fields come from the spec
+          # and from what was rendered, so they are set from the first reconcile;
+          # publishedVariable names what will be published before the endpoint
+          # (and therefore the Variable) exists.
           apiVersion: platform.railway.crossplane.io/v1alpha1
           kind: Workload
           status:
             targetNamespace: {{ $ns | quote }}
             providerConfig: {{ $pc | quote }}
             endpoint: {{ $endpoint | quote }}
+            publishedVariable: {{ $publishedVariable | quote }}
             objects: {{ $objects }}
   - step: ready
     functionRef:

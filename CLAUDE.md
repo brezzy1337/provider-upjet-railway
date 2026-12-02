@@ -36,8 +36,14 @@ Stages and ownership:
   review with a single verdict and posts it to the PR. Docs-only changes get `factual-reviewer`
   alone; pipeline configuration (`.claude/`, `.github/`, `CLAUDE.md`) always gets
   `security-reviewer`, `factual-reviewer` and `consistency-reviewer`, however small.
+- **Fix round**: the central thread applies the review's should-fixes on the branch (routed by
+  the Domain boundaries, pipeline configuration edited by the central thread only), re-runs the
+  preflight and, when `cluster/` or `hack/` changed, the native harness; a red re-verification
+  stops the pipeline. It commits `fix: apply the PR #<n> review notes (...)`, pushes, and posts a
+  summary to the PR.
 - **Merge**: **merging requires human approval** (`gh pr merge` is not pre-authorized). Squash
-  merge, delete the branch, never merge on red or unfinished CI.
+  merge with an imperative title under 72 characters (it becomes the commit subject), delete the
+  branch, never merge on red or unfinished CI.
 - **Notify**: `slack-notifier` posts each transition to one thread in Slack channel
   **`#railway-upjet-provider`** via the Slack MCP. Change the channel here and nowhere else.
 
@@ -47,7 +53,9 @@ Reviewers never comment on generated `zz_*` files except to flag a hand edit; th
 `config/` cause instead.
 
 State lives outside the session: the PR body holds the change summary, the consolidated review and
-a trailing `<!-- slack-thread: <ts> -->` marker; the Slack thread holds running status. If the
+a trailing `<!-- slack-thread: <ts> -->` marker; the Slack thread holds running status. When the
+Slack MCP is unavailable in a session, the same updates go in as PR comments and the pipeline does
+not block on Slack. If the
 pipeline is interrupted, re-run `/ship`: it reads the PR and the marker and resumes rather than
 starting over.
 

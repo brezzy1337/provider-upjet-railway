@@ -18,8 +18,17 @@
 # labels the namespace for Pod Security Admission at the baseline level, which
 # is the enforceable control on what runs there (its template-level refusal of
 # hostPath, privileged and host namespaces is a convenience check with an
-# early, readable error); the helm preset requires a pinned chart version. The
-# supervisor applies this file at boot with server-side apply; the harness
+# early, readable error); the helm preset requires a pinned chart version.
+#
+# spec.publish.railway is optional: when set, the Composition writes
+# status.endpoint back to an existing Railway service as a Variable through this
+# provider. Railway stays the source of truth: no service, environment or
+# project is created, the IDs name resources the user already has and the plane
+# only sets one variable on them. A CEL rule allows publish only with the hermes
+# preset and its host and tlsSecretName, so the published value is always a
+# TLS-protected https endpoint; the URL carries no credential.
+#
+# The supervisor applies this file at boot with server-side apply; the harness
 # applies the same directory.
 apiVersion: apiextensions.crossplane.io/v2
 kind: CompositeResourceDefinition
@@ -67,6 +76,8 @@ spec:
               message: spec.helm.chart needs url, or repository and name
             - rule: "!has(self.helm) || has(self.helm.chart.version)"
               message: helm.chart.version is required (an unpinned chart floats)
+            - rule: "!has(self.publish) || ( has(self.hermes) && has(self.hermes.host) && has(self.hermes.tlsSecretName) )"
+              message: spec.publish requires the hermes preset with spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public endpoint is published; helm and manifests workloads have no endpoint of their own)
             properties:
               clusterRef:
                 type: object
@@ -277,6 +288,49 @@ spec:
                     default: false
                 required:
                 - items
+              publish:
+                type: object
+                description: >-
+                  Optional: write status.endpoint back to a pre-existing Railway service as a
+                  Variable. Railway stays the source of truth: no service is created, and the IDs
+                  name a service and environment that already exist in a project the plane's
+                  RAILWAY_TOKEN covers. Allowed only with the hermes preset and its host and
+                  tlsSecretName (a CEL rule), so the published value is always a TLS-protected
+                  https URL; it contains no credential.
+                properties:
+                  railway:
+                    type: object
+                    description: The Railway service and environment that receive the endpoint variable.
+                    properties:
+                      serviceId:
+                        type: string
+                        description: >-
+                          ID of the Railway service that receives the variable, in the project the
+                          plane's RAILWAY_TOKEN covers. The service must already exist; the plane
+                          does not create it. A UUID, as the Terraform provider validates it.
+                        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                      environmentId:
+                        type: string
+                        description: >-
+                          ID of the Railway environment the service runs in. Must already exist. A
+                          UUID, as the Terraform provider validates it.
+                        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                      variableName:
+                        type: string
+                        description: >-
+                          Name of the variable. Defaults, in the Composition, to
+                          <metadata.name>-endpoint. Railway's Terraform provider accepts any
+                          non-empty name (resource_variable.go validates UTF-8 length >= 1); this
+                          API narrows it to a portable environment-variable name, upper-case by
+                          convention: an upper-case letter, then upper-case letters, digits and
+                          underscores.
+                        pattern: '^[A-Z][A-Z0-9_]*$'
+                        maxLength: 255
+                    required:
+                    - serviceId
+                    - environmentId
+                required:
+                - railway
             required:
             - clusterRef
             - preset
@@ -296,6 +350,17 @@ spec:
                   set, http://<host> with host alone (what the Ingress then serves), else the
                   in-cluster URL http://<name>.<targetNamespace>.svc:8642. Empty for helm and
                   manifests.
+              publishedVariable:
+                type: string
+                description: >-
+                  Name of the Railway Variable spec.publish writes the endpoint to
+                  (spec.publish.railway.variableName, default <METADATA_NAME>_ENDPOINT). Set as
+                  soon as spec.publish is set, even before status.endpoint exists (the Variable
+                  itself is composed only once a non-empty https endpoint is known); empty when
+                  spec.publish is unset.
               objects:
                 type: integer
-                description: Number of composed resources (Objects and Releases) the Composition rendered.
+                description: >-
+                  Number of preset resources (Objects and Releases) the Composition rendered. The
+                  endpoint Secret and Variable of spec.publish are not counted; they add two more
+                  composed resources once the endpoint is known.
