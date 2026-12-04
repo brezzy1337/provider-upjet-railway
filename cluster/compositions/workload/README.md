@@ -16,8 +16,8 @@ verify` applies the same directory.
 
 | File               | What it is                                                                                                                                                                   |
 |--------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, seven CEL rules on `spec`.         |
-| `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset plus the XR status), `ready` (function-auto-ready). |
+| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, eight CEL rules on `spec`, two at the schema root and one on `spec.publish.railway.variableName`. |
+| `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset, the publish block and the XR status), `ready` (function-auto-ready). |
 | `README.md`        | This file.                                                                                                                                                                   |
 
 ## API contract
@@ -32,6 +32,7 @@ verify` applies the same directory.
 | `hermes`          | object | iff `preset: hermes` | | See below.                                                                                                                                                                                                                              |
 | `helm`            | object | iff `preset: helm`   | | See below.                                                                                                                                                                                                                              |
 | `manifests`       | object | iff `preset: manifests` | | See below.                                                                                                                                                                                                                          |
+| `publish`         | object | no       |                 | Optional: write the endpoint to an existing Railway service as a `Variable`, through an operator-owned `RailwayPublishTarget`. See [Publishing the endpoint to Railway](#publishing-the-endpoint-to-railway).                             |
 
 `spec.hermes`:
 
@@ -42,7 +43,7 @@ verify` applies the same directory.
 | `volumeSize`       | string  | no       | `10Gi`                               | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity.                                                                                                                                                    |
 | `storageClassName` | string  | no       | unset                                | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS).                                                                                                                             |
 | `secretRef.name`   | string  | yes      |                                      | A Secret in the XR's namespace whose keys are Hermes environment variables: at least `API_SERVER_KEY` and one model key (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, ...), optionally channel tokens such as `TELEGRAM_BOT_TOKEN`. |
-| `host`             | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear.                                                                  |
+| `host`             | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear. A DNS-1123 subdomain of at most 253 characters (a bare host name: no scheme, user info, port, path or query), because the endpoint URL is built from it. |
 | `ingressClassName` | string  | no       | `nginx`                              | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                                         |
 | `tlsSecretName`    | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
 | `resources.cpu`    | string  | no       | `"2"`                                | CPU, as both request and limit.                                                                                                                                                                                           |
@@ -67,13 +68,28 @@ verify` applies the same directory.
 | `items`              | array   | yes      |         | 1 to 50 Kubernetes objects, one `Object` each. Every item needs `apiVersion` and `kind`. `metadata.namespace` is overwritten with `targetNamespace` (except for the cluster-scoped kinds listed below).         |
 | `allowClusterScoped` | boolean | no       | `false` | Allow `Namespace`, `ClusterRole`, `ClusterRoleBinding`, `CustomResourceDefinition`, `PersistentVolume`, `StorageClass`, `Node`, `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`, `APIService`, `PriorityClass` and `List` (a wrapper around arbitrary objects) in `items`. |
 
+`spec.publish.railway` (optional; only with `preset: hermes` and its `host` and `tlsSecretName`):
+
+| Field            | Type   | Required | Default                    | Meaning                                                                                                                                                                                                                                                       |
+|------------------|--------|----------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `targetRef.name` | string | yes      |                            | Name of a [`RailwayPublishTarget`](../railwaypublishtarget/README.md), the cluster-scoped, operator-owned object that holds the Railway service and environment IDs and lists the namespaces and variable names allowed to publish to them. A DNS-1123 subdomain. The Workload carries no Railway ID of its own. |
+| `variableName`   | string | no       | `<METADATA_NAME>_ENDPOINT` | Name of the variable. The default is `metadata.name` upper-cased with dashes replaced by underscores, plus `_ENDPOINT` (`hermes-dev` gives `HERMES_DEV_ENDPOINT`). Set or defaulted, the name must be listed in the target's `spec.variableNames`. Pattern `^[A-Z][A-Z0-9_]*(_ENDPOINT\|_URL)$`, at most 255 characters; a CEL rule refuses names starting with `RAILWAY_` and the database URLs (`DATABASE_URL`, `DATABASE_PUBLIC_URL`, `DATABASE_PRIVATE_URL`, `REDIS_URL`, `REDIS_PUBLIC_URL`, `REDIS_PRIVATE_URL`, `MONGO_URL`, `MONGO_PUBLIC_URL`, `MYSQL_URL`, `MYSQL_PUBLIC_URL`, `POSTGRES_URL`). |
+
 The CEL rules on `spec` (copied by Crossplane into the generated CRD, evaluated after defaulting),
 in words: `spec.hermes` is present if and only if `preset` is `hermes`; the same for `helm` and
 `manifests`; every `manifests.items` entry has `apiVersion` and `kind`; no item's `kind` is in the
 cluster-scoped list above unless `manifests.allowClusterScoped` is true; `helm.chart` has `url`, or
 both `repository` and `name`; `helm.chart.version` is set (`!has(self.helm) ||
 has(self.helm.chart.version)`, message `helm.chart.version is required (an unpinned chart
-floats)`). The literal rules are in `xrd.yaml`.
+floats)`); and `spec.publish` is set only when `spec.hermes`, `spec.hermes.host` and
+`spec.hermes.tlsSecretName` are (`!has(self.publish) || (has(self.hermes) && has(self.hermes.host)
+&& has(self.hermes.tlsSecretName))`, message `spec.publish requires the hermes preset with
+spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public endpoint is published;
+helm and manifests workloads have no endpoint of their own)`). Two more rules sit at the schema
+root, the only place that can read `metadata.name`, and apply when `spec.publish` is set without
+`variableName`: `metadata.name` must then match `^[a-z]([-a-z0-9]*[a-z0-9])?$` (a name with a dot
+or a leading digit would derive an invalid variable name) and must not start with `railway-` (it
+would derive a reserved one). The literal rules are in `xrd.yaml`.
 
 `status`:
 
@@ -82,10 +98,16 @@ floats)`). The literal rules are in `xrd.yaml`.
 | `targetNamespace` | The namespace inside the target cluster (`spec.targetNamespace` or `metadata.name`).                                                                   |
 | `providerConfig`  | Name of the `ProviderConfig`s the composed resources use (`spec.clusterRef.name`).                                                                      |
 | `endpoint`        | `hermes`: what the rendered Ingress serves: `https://<host>` when `spec.hermes.host` and `spec.hermes.tlsSecretName` are set, `http://<host>` with `host` alone, else `http://<name>.<targetNamespace>.svc:8642`. Empty for `helm` and `manifests`. |
-| `objects`         | Number of composed resources (Objects and Releases) the Composition rendered.                                                                           |
+| `publish`         | The publish verdict in one line (see [the verdicts](#verdicts)); empty when `spec.publish` is unset.                                                     |
+| `publishedVariable` | Name of the Railway variable the endpoint is written to (`spec.publish.railway.variableName`, default `<METADATA_NAME>_ENDPOINT`). Set only while the `Variable` is composed, freshly published or retained; empty otherwise. |
+| `publishedValue`  | The URL last published, set by the Composition on every fresh publish and carried forward while the `Variable` is retained; empty when nothing is published. The frozen Secret is restored from it (see [the freeze](#verdicts)), so operators should not grant tenants write access to the `workloads/status` subresource. |
+| `objects`         | Number of preset resources (Objects and Releases) the Composition rendered. The two publish resources are not counted.                                  |
 
-All four are set from the first reconcile: they derive from the spec and from what was rendered,
-not from observed state. Crossplane adds `spec.crossplane.*` and `status.conditions` itself.
+`targetNamespace`, `providerConfig`, `endpoint` and `objects` are set from the first reconcile:
+they derive from the spec and from what was rendered. `publish`, `publishedVariable` and
+`publishedValue` also depend on the `RailwayPublishTarget` and on observed state (the Ingress
+Object's readiness, an existing `Variable`). Crossplane adds `spec.crossplane.*` and `status.conditions` itself; with `spec.publish`
+the Composition adds a `Published` condition to them.
 
 ## What each preset renders
 
@@ -117,7 +139,9 @@ So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 or
 says which. A last document of the XR's own type with no composition-resource-name annotation
 updates the XR's status (function-go-templating v0.13.3 README, "Updating status").
 
-**The Hermes Secret.** Nothing sensitive passes through the Composition. The `secret` Object's
+**The Hermes Secret.** Nothing sensitive passes through the Composition: the endpoint URL of
+`spec.publish` is the only value the template writes itself, and it is not a credential (it is
+already in `status.endpoint`). The `secret` Object's
 manifest has no `data`; its `spec.references[]` carries `patchesFrom: {apiVersion: v1, kind: Secret,
 name: <spec.hermes.secretRef.name>, namespace: <XR namespace>, fieldPath: data}` with
 `toFieldPath: data`. provider-kubernetes (`internal/controller/namespaced/object/object.go`,
@@ -143,6 +167,185 @@ no documented health URL (hence the TCP probe), recommended 4 GB memory and 2 CP
 authenticates with that bearer token, an Ingress without `tlsSecretName` sends it in clear; the
 preset does not assume an ingress controller with a default certificate, so `status.endpoint` says
 `http://` in that case.
+
+## Publishing the endpoint to Railway
+
+With `spec.publish.railway`, the Composition writes the endpoint to an existing Railway service as
+a [Railway `Variable`](../../../package/crds/railway.m.crossplane.io_variables.yaml)
+(`railway.m.crossplane.io/v1alpha1`), so the application that calls the agent learns the endpoint
+from its own Railway variables instead of from a human copying it. It is optional.
+
+**The contract.** The Workload names a target and, optionally, a variable; it carries no Railway
+ID. `targetRef.name` names a [`RailwayPublishTarget`](../railwaypublishtarget/README.md), a
+cluster-scoped object the operator of the plane owns. The target holds the service and environment
+IDs and two lists: the variable names that may be written there and the namespaces whose Workloads
+may write them. The template asks Crossplane for the target with an `ExtraResources` document
+(function-go-templating v0.13.3 README, "ExtraResources"); Crossplane fetches it and runs the
+template again with it. The `ExtraResources` document and the `.extraResources` key are the
+Crossplane v1 names of what v2 calls required resources; they work on the pinned v0.13.3, and the
+next bump of the function should move to the newer form. Crossplane core reads the target with the
+plane's admin identity here; an in-cluster install with the RBAC manager would need a ClusterRole
+aggregated to Crossplane for the target kind. The variable is written only when all of this holds:
+
+1. the workload is a `hermes` workload with an `https://` endpoint (already guaranteed by the CEL
+   rule that allows publish only with `hermes.host` and `hermes.tlsSecretName`);
+2. the target exists;
+3. the Workload's namespace is in the target's `spec.allowedNamespaces` (absent or empty means
+   nobody);
+4. the variable name (`variableName`, or the default `<METADATA_NAME>_ENDPOINT`) is in the target's
+   `spec.variableNames`;
+5. the composed Ingress Object (`ingress`) reports `Ready=True`.
+
+The published value is the endpoint computed from the spec in the same pass, `https://<host>`. It
+is not read back from `status.endpoint`, so nobody who can patch the Workload's status can change
+what is published, and `spec.hermes.host` is restricted to a DNS name at admission.
+
+When all checks pass, two composed resources are rendered. Both are named from the target and the
+variable, not from the Workload: `railway-publish-<suffix>`. `<suffix>` is
+`<readable>-<hash>`: `<readable>` is `<targetRef.name>-<variable name, lower-cased, with
+underscores replaced by dashes>`, cut to 228 characters with any trailing `-` or `.` trimmed, so
+the longest name stays within 253 characters; `<hash>` is the first 8 hex characters of the sha256
+of `<targetRef.name>/<VARIABLE_NAME>` (the variable name as written, upper-case). For example
+`website-hermes-dev-endpoint-<hash>`. The hash is what makes the name unambiguous: target `a` with
+`B_C_URL` and target `a-b` with `C_URL` read the same and hash differently.
+
+| Composition resource name   | Kind        | What it is                                                                                                                                                                                                                       |
+|-----------------------------|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `publish-secret-<suffix>`   | `v1 Secret` | `railway-publish-<suffix>` in the XR's namespace, `type: Opaque`, `data.value: <endpoint, base64-encoded by the template>`. `data` on every path, so the Secret has the same shape freshly published and frozen.                 |
+| `publish-variable-<suffix>` | `Variable`  | `railway-publish-<suffix>` (`railway.m.crossplane.io/v1alpha1`) in the XR's namespace, `forProvider` with `name` (the variable name), `serviceId` and `environmentId` from the target, and `valueSecretRef: {name: railway-publish-<suffix>, key: value}`. |
+
+### Verdicts
+
+Every outcome is one line in `status.publish`, and the message of the `Published` condition
+(`True` with reason `Published`, otherwise `False`):
+
+| `status.publish`                                              | Condition reason | Meaning                                                                                                   |
+|---------------------------------------------------------------|------------------|-----------------------------------------------------------------------------------------------------------|
+| `published`                                                   | `Published`      | All checks passed; the Secret and the `Variable` are rendered from the spec and the target.              |
+| `pending: target not fetched yet`                             | `Pending`        | The template ran before Crossplane fetched the target. Transient inside one reconcile.                   |
+| `pending: ingress not ready`                                  | `Pending`        | The grant is fine, the Ingress Object is not `Ready=True` yet.                                            |
+| `refused: no RailwayPublishTarget named <ref>`                | `Refused`        | `targetRef.name` names nothing.                                                                           |
+| `refused: namespace <ns> may not use target <ref>`            | `Refused`        | The Workload's namespace is not in the target's `allowedNamespaces`.                                      |
+| `refused: variable <VAR> is not permitted on target <ref>`    | `Refused`        | The variable name is not in the target's `variableNames`.                                                 |
+| `refused: only the https endpoint of a hermes workload is published` | `Refused`  | The second guarantee behind the CEL rule; not reachable through an admitted Workload.                     |
+| any `refused` line followed by `; existing variable retained, no further updates` | `Retained` | The grant was revoked but the `Variable` was published earlier: it is kept as it is (see the freeze below). |
+| any `pending` line followed by `; existing variable retained, no further updates` | `Pending`  | Nothing was revoked: the target is not fetched yet or the Ingress Object is not Ready, and the `Variable` published earlier is kept as it is meanwhile. |
+| either of the two above followed by `; its Secret could not be restored` | as above | The `Variable` is kept, but no valid URL is left to restore its Secret from (see the freeze below), so the Secret is not rendered. |
+
+`status.publishedVariable` holds the variable name while the `Variable` is rendered (`published` or
+retained) and is empty otherwise; `status.publishedValue` holds the URL last published over the
+same span. A Workload that never set `spec.publish` has an empty
+`status.publish` and no `Published` condition; one that had `spec.publish` and dropped it gets
+`Published=False` with reason `NotRequested` and the message `spec.publish is unset`, which is
+expected on a Workload that once published and no longer does. The composite's `Ready` condition does not reflect a
+refusal: a refused Workload whose preset resources are ready is `Ready=True`, so read `Published`.
+
+The `Variable`'s value never appears in its spec: its `value` is a sensitive Terraform attribute,
+so the CRD requires `valueSecretRef` (a CEL rule on the `Variable` CRD: `spec.forProvider.valueSecretRef
+is a required parameter`, unless the management policies exclude Create and Update) and takes the
+value from that Secret's key. The Secret here holds a URL, not a credential. The two are handled by
+Crossplane's composition engine: the Secret gets `function-auto-ready`'s "always ready if it exists"
+health check, the `Variable` its provider's `Ready` condition. No `providerConfigRef` is set on the
+`Variable`, so the CRD default `{kind: ClusterProviderConfig, name: default}` applies, and
+the supervisor writes that ClusterProviderConfig from `RAILWAY_TOKEN` at boot. The token must be a
+Railway **workspace or account** token covering the target service's project; project tokens are
+refused by the supervisor, and the variable is written with whatever project the token can reach.
+
+- **An unchanged endpoint is a no-op.** The names are fixed by the target and the variable, so a
+  reconcile with the same endpoint is the same server-side apply; nothing changes on Railway.
+- **Every write redeploys the target service.** The Railway Terraform provider redeploys the
+  service after each create, update and delete of a variable. Publishing for the first time, a
+  changed `spec.hermes.host` and removing the variable each restart the application, and whoever
+  may publish to a service may therefore restart it. That is why the operator lists the service.
+- **A listed name is taken over.** The provider's variable create is an unconditional upsert: a
+  variable of that name that already exists on the service is overwritten without an error and is
+  from then on the plane's. Listing the name on the target is the operator's consent to that; a
+  name that is not listed cannot be touched.
+- **Deletion contract.** Removing `spec.publish`, or deleting the `Workload`, deletes the `Variable`
+  (the default management policies are `*`) and the Secret; the variable is removed from the
+  Railway service and the service redeploys without it. Changing `targetRef.name` or the variable
+  name does the same to the old pair and creates a new one, because the composed resources are
+  named from them. This is the Workload author's deletion path and it stays open after a revoke:
+  an author whose grant was revoked can still remove the variable, and so redeploy the service, in
+  any of these ways. The freeze below protects against the operator's edit, not against the
+  Workload's author.
+- **A revoked grant freezes, it does not delete.** When a check fails for a `Variable` that was
+  published earlier (the operator removed the namespace or the variable name from the target, or
+  deleted the target, or the Ingress Object stopped being Ready), the Composition renders the
+  `Variable` again from its observed `forProvider`, unchanged. Nothing is deleted in Railway and
+  nothing is updated, whatever the spec says meanwhile; `status.publish` carries the reason
+  followed by `; existing variable retained, no further updates` and `Published` is `False` with
+  reason `Retained` after a refusal and `Pending` while the verdict is only pending. Updates resume
+  when the checks pass again. The variable is deleted only because the Workload's owner removes
+  `spec.publish` or the Workload, or changes the target or the variable name.
+- **The frozen Secret is restored, not trusted.** While frozen, the Secret's `data.value` is
+  rendered from `status.publishedValue`, not from the Secret in the namespace, so a Secret edited
+  by someone with Secret write access there is put back on the next reconcile instead of being
+  written to Railway. The value must match `^https://<DNS name>$` (the `spec.hermes.host`
+  pattern); when `status.publishedValue` is empty or anything else, the Secret is not rendered,
+  the `Variable` stays, and the verdict ends with `; its Secret could not be restored`. The
+  Secret in the namespace is never read back.
+- **One writer per variable.** Because the Secret and the `Variable` are named from the target and
+  the variable, a second `Workload` in the same namespace that publishes the same variable to the
+  same target renders the same two names; Crossplane does not let a composite take over resources
+  another composite controls, so the second Workload stays `Synced=False` and the first keeps its
+  value. Across namespaces nothing prevents two Workloads from publishing the same variable to the
+  same target and overwriting each other, each write redeploying the service; the documented
+  practice is one namespace per target, which the operator sets in `allowedNamespaces`.
+- **The names are the Composition's.** Do not create a Secret or a `Variable` named
+  `railway-publish-<suffix>` in a namespace that publishes; a `Workload` that then renders that
+  name is refused in the same way as a second writer.
+- **A target change is not instant.** It takes effect on the Workload's next reconcile (about a
+  minute on the harness spike).
+- **The service and environment must already exist.** The plane creates no service, environment
+  or project, and Railway remains the source of truth for them. A target pointing at the wrong
+  environment writes the variable there.
+- **The URL contains no credential.** It is the public Ingress URL, and `status.endpoint` already
+  shows it. Account protection for the agent is the OIDC gateway in front of Hermes (a later
+  item); the URL alone does not authenticate anyone, so publishing it does not grant access, and
+  the agent's bearer token (`API_SERVER_KEY`) is not part of it.
+- **What the allowlist does not cover.** It guards the `Workload` path. Someone with RBAC to create
+  a `railway.m.crossplane.io` `Variable` directly is not stopped by it; nobody but the operator has
+  that RBAC today.
+- **Not built (suggested, deliberately deferred):** an optional encryption or hardening key inside
+  `publish.railway`, for a deployment where the variable's value should be protected beyond the
+  Secret's etcd encryption. Today the value is the plain URL.
+
+The operator creates the target once (the IDs are those of a service and environment that already
+exist):
+
+```yaml
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: RailwayPublishTarget
+metadata:
+  name: website
+spec:
+  serviceId: <uuid of the service>
+  environmentId: <uuid of the environment>
+  variableNames: [HERMES_DEV_ENDPOINT]
+  allowedNamespaces: [platform]
+```
+
+The block on the Workload, on top of the `hermes` example below (`hermes-dev` in namespace
+`platform`):
+
+```yaml
+spec:
+  preset: hermes
+  hermes:
+    secretRef: {name: hermes-dev-env}
+    host: hermes.example.com
+    tlsSecretName: hermes-dev-tls
+  publish:
+    railway:
+      targetRef:
+        name: website
+      # variableName defaults to HERMES_DEV_ENDPOINT (<METADATA_NAME>_ENDPOINT)
+```
+
+This composes the Secret and the `Variable` `railway-publish-website-hermes-dev-endpoint-<hash>`
+(`<hash>`: the first 8 hex characters of the sha256 of `website/HERMES_DEV_ENDPOINT`), and
+`status.publish` reads `published` once the Ingress Object is Ready.
 
 ## How the target cluster is reached
 
@@ -322,7 +525,7 @@ spec:
 ```sh
 kubectl apply -f workload.yaml
 kubectl get workload -n platform                                     # SYNCED, READY
-kubectl get workload hermes-dev -n platform -o jsonpath='{.status}'  # targetNamespace, providerConfig, endpoint, objects
+kubectl get workload hermes-dev -n platform -o jsonpath='{.status}'  # targetNamespace, providerConfig, endpoint, publish, objects
 kubectl get object.kubernetes.m.crossplane.io -n platform -l crossplane.io/composite=hermes-dev
 kubectl get release.helm.m.crossplane.io -n platform -l crossplane.io/composite=ingress-nginx
 kubectl delete workload hermes-dev -n platform                       # the Objects, then the Namespace Object, go with it
@@ -335,25 +538,33 @@ No `spec.crossplane.compositionRef` is needed: the XRD's `defaultCompositionRef`
 
 The files were written on 2026-11-29 against the CRDs of provider-kubernetes v1.4.1 and
 provider-helm v1.5.0, the function-go-templating v0.13.3 and function-auto-ready v0.7.4 sources
-and the Crossplane v2.2.1 source, all checked out under `.work/native/src/`.
+and the Crossplane v2.2.1 source, all checked out under `.work/native/src/`. The `publish` block
+was added on 2026-11-30 against this repository's own `Variable` CRD
+(`package/crds/railway.m.crossplane.io_variables.yaml`) and `terraform-provider-railway`'s
+`internal/provider/resource_variable.go`, and rewritten on 2026-12-04 around
+`RailwayPublishTarget` (PR #26 review).
 
-- **Rendered offline** with the function's own template engine (a throwaway test against
-  `GetNewTemplateWithFunctionMaps`, deleted afterwards): all three presets, `hermes` with and
-  without `host`, `helm` with and without `skipCreateNamespace`, `manifests` with a cluster-scoped
-  item under `allowClusterScoped`, and the five `fail` paths (hostPath, privileged container,
-  privileged init container, `hostNetwork`, a Pod with `hostPID`). Every rendered document parses as
-  YAML and the status fields and counts match the table above. The review changes of the same day
-  (PR #25) were rendered the same way: `hermes` with `host` and `tlsSecretName`, with `host` alone
-  and without `host` (the PSA labels on the Namespace, the pod and container `securityContext`,
-  `automountServiceAccountToken: false`, the Deployment's `celQuery`, no `readiness` block on any
-  other Object, `spec.tls` only with `tlsSecretName`, the three endpoint forms), `helm` with a
-  pinned chart, `manifests` with a `List` item under `allowClusterScoped` (no namespace override)
-  and one `fail` path. The seven CEL rules compile with cel-go and evaluate as intended on sample
-  specs (a `helm` spec without `chart.version` fails exactly the new rule); the Deployment readiness
-  query compiles to a boolean and evaluates false without a status, false with `Available=False`
-  and true with `Available=True` in an environment identical to provider-kubernetes's. Not run
-  offline: the API server's own CRD validation of the XRD (CEL type-checking against the schema and
-  the cost estimate); the harness proves it when the XRD becomes `Established`.
+- **No render test is in this repository.** The template and the CEL rules are proven by the
+  harness only: the API server's CRD validation (CEL type-checking against the schema and the cost
+  estimate) when the XRD becomes `Established`, the template when the fixtures reconcile.
+- **Publish, mechanism run on the harness with stand-ins** (2026-12-03 and 2026-12-04, recorded in
+  `docs/architecture/terraform-concepts.md`): a template that requests a cluster-scoped object by
+  name through `ExtraResources` and renders only when the namespace and the variable name are
+  listed, the four refusals, the one-writer naming and the freeze on revoke. The stand-ins were a
+  spike CRD for the target and a ConfigMap for the `Variable`, so those runs show what Crossplane
+  does, not what Railway does.
+- **Publish, as written here, on the harness** (2026-12-04, `hack/native-cluster.sh verify` with
+  the documented fake tokens): the `RailwayPublishTarget` CRD with its pattern and CEL rule, the
+  XRD rules (the `host` pattern, `targetRef`, the variable-name rules, the root rules on
+  `metadata.name` that the harness has cases for), the three refusals, the publish of a real
+  Secret and `Variable`, tampering with `status.endpoint`, the freeze on revoke and the re-grant,
+  the one-writer refusal, the removal, and the `Published` condition. The Ingress readiness gate
+  is exercised implicitly: the pair appears once the Ingress Object is Ready, and no check samples
+  `pending: ingress not ready`. The Railway API refuses the fake token, so nothing here shows what
+  Railway does with the variable.
+- **Also on the harness** (same day, final tree): the `<hash>` in the names, `status.publishedValue`,
+  and a hand-edited frozen Secret being put back from it. **Not exercised**: the `Pending` reason
+  on a frozen pair with a pending verdict, and the `; its Secret could not be restored` verdict.
 - **On the harness**: `hack/native-cluster.sh verify` applies each preset with
   `clusterRef.name: local` against the harness-only `local` ProviderConfig. `manifests` is proven
   to `Ready=True`. For `hermes` the Objects are applied onto the plane itself: the Deployment,
@@ -368,4 +579,7 @@ and the Crossplane v2.2.1 source, all checked out under `.work/native/src/`.
   the Hermes image, command, port and data directory, whether the image runs under the container
   `securityContext` above (and whether `runAsNonRoot` and `readOnlyRootFilesystem` can be added),
   the Ingress with and without TLS, the endpoint answering with `API_SERVER_KEY`, and the deletion
-  order. Nothing live has run yet.
+  order. Nothing live has run yet. Publishing is not proven live either: it needs a real Railway
+  service and environment (and an account token covering their project), so no `Variable` has been
+  written to Railway from a `Workload` yet; the harness can only show the composition path (the
+  composed Secret and `Variable` objects), not the write to Railway.

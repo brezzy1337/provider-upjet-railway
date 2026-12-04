@@ -43,6 +43,52 @@
 # the Secret in the composite's namespace into the Object's manifest data), so
 # the Object's spec on the plane holds no data. The copy is visible in the
 # Object's status.atProvider.manifest, in the same namespace as the source.
+# The one value the template itself writes is the endpoint URL of
+# spec.publish (see below): a URL, not a credential, and one the XR already
+# publishes in status.endpoint, placed in a composed Secret only because the
+# Variable CRD takes its value through valueSecretRef {name, key}. The
+# template writes it as data.value, base64-encoded with b64enc, on every path.
+#
+# Publishing (spec.publish.railway): the template asks Crossplane, with an
+# ExtraResources document, for the RailwayPublishTarget that targetRef names
+# (the operator-owned allowlist, ../railwaypublishtarget/crd.yaml); Crossplane
+# fetches it and runs the template again with it under .extraResources. A core
+# Secret holding the endpoint and a Railway Variable that reads it are rendered
+# only when the target exists, lists the Workload's namespace and the variable
+# name, and the composed Ingress Object is Ready. The value is the endpoint
+# computed from the spec in the same pass (https://<spec.hermes.host>; the XRD
+# allows publish only with hermes host and tlsSecretName and restricts host to
+# a DNS name), the service and environment IDs are the target's, never the
+# Workload's. Every other outcome is a one-line verdict in status.publish and
+# in the Published condition (pending: ..., refused: ...).
+#
+# Both resources are named from the target and the variable, not from the
+# Workload: railway-publish-<target>-<variable>-<8 hex>, where <variable> is
+# the variable name lower-cased with _ replaced by -, the readable part
+# <target>-<variable> is cut to 228 characters (trailing - and . trimmed) and
+# <8 hex> is the first 8 hex characters of the sha256 of
+# "<targetRef.name>/<VARIABLE_NAME>". The hash is what makes the name
+# unambiguous (target a with B_C_URL and target a-b with C_URL read the same
+# and hash differently); the cut keeps the name within 253 characters. So a
+# second Workload in the namespace that publishes the same variable to the same
+# target collides with the first one's resources and is refused by Crossplane:
+# one writer per variable. Changing the target or the variable name deletes the
+# old pair and creates a new one.
+#
+# Freeze: when a check fails but the Variable was composed earlier (a revoked
+# grant, a deleted target, an Ingress that stopped being Ready), the Railway
+# variable is neither deleted nor updated: the Variable is rendered again from
+# its observed spec.forProvider, and the Secret from the URL last published,
+# not from the observed Secret, which anyone with Secret write access in the
+# namespace can edit. That URL is status.publishedValue of the composite,
+# written on every fresh publish. It must be a bare https://<dns name>;
+# when it is empty or anything else the Secret is not rendered and the verdict
+# says so (the observed Secret is never read back). The Published condition's reason is Retained when the
+# verdict is refused: ... and Pending when it is pending: ... (nothing was
+# revoked then). The pair stops being rendered, and Railway's variable is
+# deleted, only when the owner removes spec.publish or the Workload, or changes
+# the target or the variable name. Create, update and delete of the variable
+# each redeploy the target service.
 apiVersion: apiextensions.crossplane.io/v1
 kind: Composition
 metadata:
@@ -108,6 +154,8 @@ spec:
           {{- $clusterKinds := list "Namespace" "ClusterRole" "ClusterRoleBinding" "CustomResourceDefinition" "PersistentVolume" "StorageClass" "Node" "MutatingWebhookConfiguration" "ValidatingWebhookConfiguration" "APIService" "PriorityClass" "List" }}
           {{- $objects := 0 }}
           {{- $endpoint := "" }}
+          {{- $publishedVariable := "" }}
+          {{- $publishedValue := "" }}
           {{- if eq $spec.preset "manifests" }}
           {{- $m := $spec.manifests }}
           {{- template "workload.namespace" $common }}
@@ -496,18 +544,248 @@ spec:
           {{- $objects = add1 $objects }}
           {{- end }}
           {{- end }}
+          {{- /* Publishing (spec.publish.railway): write the endpoint to an
+                 existing Railway service as a Variable, if the operator's
+                 RailwayPublishTarget allows it. The value published is $endpoint,
+                 computed above from the spec in this same pass, never
+                 status.endpoint read back from the composite (the frozen case
+                 further down restores an earlier value and writes no new one).
+                 The outcome is one verdict line:
+                 "published", "pending: <why>" or "refused: <why>". The URL is
+                 not a credential; it lives in a Secret only because the Variable
+                 CRD takes its value as valueSecretRef {name, key} (a sensitive
+                 Terraform attribute the provider reads from the Secret; Upjet
+                 handles the base64). $urlRE is the only shape a value restored
+                 in the frozen case may have: https:// and a DNS name, the same
+                 pattern the XRD puts on spec.hermes.host. */}}
+          {{- $urlRE := `^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` }}
+          {{- $publish := dig "publish" "railway" (dict) $spec }}
+          {{- $verdict := "" }}
+          {{- $reason := "" }}
+          {{- if $publish }}
+          {{- $ref := dig "targetRef" "name" "" $publish }}
+          {{- $var := dig "variableName" (printf "%s_ENDPOINT" ($name | replace "-" "_" | upper)) $publish }}
+          {{- /* One writer per variable: the Secret and the Variable are named
+                 from the target and the variable, not from the Workload, so a
+                 second Workload in this namespace publishing the same variable
+                 to the same target renders the same two names and Crossplane
+                 refuses to take over resources another composite controls. The
+                 composition-resource-names carry the same suffix, so changing
+                 the target or the variable name on a Workload deletes the old
+                 pair and creates a new one. The suffix is <readable>-<hash>.
+                 The hash, 8 hex characters of the sha256 of <target>/<VARIABLE>
+                 (a / occurs in neither), is what tells pairs apart: the
+                 readable part alone is ambiguous (target a with B_C_URL and
+                 target a-b with C_URL both read a-b-c-url). The readable part
+                 is cut to 228 = 253 (the longest object name) - 16
+                 (railway-publish-) - 9 (-<hash>), then loses any - or . the cut
+                 left at its end, so the name stays a DNS subdomain. */}}
+          {{- $readable := printf "%s-%s" $ref ($var | lower | replace "_" "-") | trunc 228 | trimAll "-." }}
+          {{- $suffix := printf "%s-%s" $readable (printf "%s/%s" $ref $var | sha256sum | trunc 8) }}
+          {{- $pubName := printf "railway-publish-%s" $suffix }}
+          {{- $secretRN := printf "publish-secret-%s" $suffix }}
+          {{- $variableRN := printf "publish-variable-%s" $suffix }}
+          ---
+          # Ask Crossplane for the allowlist entry. Crossplane fetches it and
+          # runs this template again with the result under .extraResources
+          # (function-go-templating v0.13.3 README, "ExtraResources"); the
+          # request has to be repeated on every run.
+          apiVersion: meta.gotemplating.fn.crossplane.io/v1alpha1
+          kind: ExtraResources
+          requirements:
+            target:
+              apiVersion: platform.railway.crossplane.io/v1alpha1
+              kind: RailwayPublishTarget
+              matchName: {{ $ref | quote }}
+          {{- $observed := $.observed.resources | default (dict) }}
+          {{- /* Serving: the composed Ingress Object reports Ready=True. */}}
+          {{- $ingressReady := false }}
+          {{- range $c := dig "ingress" "resource" "status" "conditions" (list) $observed }}
+          {{- if and (eq (dig "type" "" $c) "Ready") (eq (dig "status" "" $c) "True") }}
+          {{- $ingressReady = true }}
+          {{- end }}
+          {{- end }}
+          {{- /* The checks, first failure wins. .extraResources is absent on the
+                 first run of a reconcile (the target has not been fetched yet),
+                 which is not the same as a target that does not exist: then the
+                 key is there and its items are empty. The preset and prefix
+                 check repeats what the XRD's CEL rule already guarantees, so a
+                 helm or manifests workload and an in-cluster or plain-http
+                 endpoint are never published. */}}
+          {{- $target := dict }}
+          {{- if not (and (eq $spec.preset "hermes") (hasPrefix "https://" $endpoint)) }}
+          {{- $verdict = "refused: only the https endpoint of a hermes workload is published" }}
+          {{- else if not $.extraResources }}
+          {{- $verdict = "pending: target not fetched yet" }}
+          {{- else }}
+          {{- $items := dig "target" "items" (list) $.extraResources }}
+          {{- if not $items }}
+          {{- $verdict = printf "refused: no RailwayPublishTarget named %s" $ref }}
+          {{- else }}
+          {{- $target = dig "resource" "spec" (dict) (first $items) }}
+          {{- if not (has $xrns (dig "allowedNamespaces" (list) $target)) }}
+          {{- $verdict = printf "refused: namespace %s may not use target %s" $xrns $ref }}
+          {{- else if not (has $var (dig "variableNames" (list) $target)) }}
+          {{- $verdict = printf "refused: variable %s is not permitted on target %s" $var $ref }}
+          {{- else if not $ingressReady }}
+          {{- $verdict = "pending: ingress not ready" }}
+          {{- else }}
+          {{- $verdict = "published" }}
+          {{- end }}
+          {{- end }}
+          {{- end }}
+          {{- $existing := dig $variableRN "resource" (dict) $observed }}
+          {{- if eq $verdict "published" }}
+          {{- $publishedVariable = $var }}
+          {{- $reason = "Published" }}
+          {{- $publishedValue = $endpoint }}
+          ---
+          # The endpoint, base64-encoded here into data.value so that the
+          # Secret has the same shape whether it is rendered fresh or frozen
+          # (below). The Variable's valueSecretRef reads the key `value` from
+          # the Secret, which Upjet decodes before sending it to Railway. An
+          # unchanged endpoint is the same server-side apply, a no-op; a
+          # changed one updates the Variable's value and Railway redeploys the
+          # target service.
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: {{ $pubName | quote }}
+            namespace: {{ $xrns | quote }}
+            annotations:
+              {{ setResourceNameAnnotation $secretRN }}
+          type: Opaque
+          data:
+            value: {{ $endpoint | b64enc | quote }}
+          ---
+          # The write. serviceId and environmentId are the target's, never the
+          # Workload's. providerConfigRef is deliberately unset: the CRD
+          # defaults it to ClusterProviderConfig/default, which the supervisor
+          # writes from RAILWAY_TOKEN (a workspace/account token covering the
+          # target service's project). No readiness block: the provider's own
+          # Ready condition is the readiness.
+          apiVersion: railway.m.crossplane.io/v1alpha1
+          kind: Variable
+          metadata:
+            name: {{ $pubName | quote }}
+            annotations:
+              {{ setResourceNameAnnotation $variableRN }}
+          spec:
+            forProvider:
+              name: {{ $var | quote }}
+              serviceId: {{ dig "serviceId" "" $target | quote }}
+              environmentId: {{ dig "environmentId" "" $target | quote }}
+              valueSecretRef:
+                name: {{ $pubName | quote }}
+                key: value
+          {{- else if $existing }}
+          {{- /* Freeze: a check failed but the Variable was composed earlier.
+                 Not rendering it would make Crossplane delete it, which deletes
+                 the Railway variable and redeploys the service; rendering it
+                 from the spec would update it without a grant. So the Variable
+                 is rendered from its observed forProvider, unchanged. Retained
+                 is the reason only for a refusal (something was revoked); a
+                 pending verdict keeps the reason Pending.
+                 The Secret is not copied from the observed Secret: a tenant
+                 with Secret write access in the namespace could edit it while
+                 the grant is revoked and the provider would write that value
+                 to Railway. Its value is the URL last published, kept in the
+                 composite's status.publishedValue, and nothing else: the
+                 observed Secret is never read back, so an empty or malformed
+                 status fails closed. A candidate that is a bare https URL is
+                 rendered, so a tampered
+                 Secret is put back on the next reconcile; without one the
+                 Secret is not rendered (Crossplane then removes the composed
+                 one) and the verdict says so, while the Variable stays:
+                 deleting it would delete Railway's variable. */}}
+          {{- $publishedVariable = $var }}
+          {{- $reason = ternary "Pending" "Retained" (hasPrefix "pending" $verdict) }}
+          {{- $verdict = printf "%s; existing variable retained, no further updates" $verdict }}
+          {{- $fp := dig "spec" "forProvider" (dict) $existing }}
+          {{- $publishedValue = dig "status" "publishedValue" "" $xr }}
+          {{- $candidate := $publishedValue }}
+          {{- if regexMatch $urlRE $candidate }}
+          ---
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: {{ $pubName | quote }}
+            namespace: {{ $xrns | quote }}
+            annotations:
+              {{ setResourceNameAnnotation $secretRN }}
+          type: Opaque
+          data:
+            value: {{ $candidate | b64enc | quote }}
+          {{- else }}
+          {{- $verdict = printf "%s; its Secret could not be restored" $verdict }}
+          {{- end }}
+          ---
+          apiVersion: railway.m.crossplane.io/v1alpha1
+          kind: Variable
+          metadata:
+            name: {{ $pubName | quote }}
+            annotations:
+              {{ setResourceNameAnnotation $variableRN }}
+          spec:
+            forProvider:
+              name: {{ dig "name" "" $fp | quote }}
+              serviceId: {{ dig "serviceId" "" $fp | quote }}
+              environmentId: {{ dig "environmentId" "" $fp | quote }}
+              valueSecretRef:
+                name: {{ dig "valueSecretRef" "name" "" $fp | quote }}
+                key: {{ dig "valueSecretRef" "key" "" $fp | quote }}
+          {{- else if hasPrefix "pending" $verdict }}
+          {{- $reason = "Pending" }}
+          {{- else }}
+          {{- $reason = "Refused" }}
+          {{- end }}
+          {{- end }}
+          {{- /* The Published condition (function-go-templating v0.13.3 README,
+                 "Setting Conditions on the Claim and Composite"; target
+                 Composite, there is no claim). Its message is the verdict. A
+                 Workload that never set spec.publish gets no such condition;
+                 one that had it and dropped spec.publish gets it set to False
+                 so that a stale Published=True does not outlive the variable. */}}
+          {{- $conditionMessage := $verdict }}
+          {{- if not $publish }}
+          {{- range $c := dig "status" "conditions" (list) $xr }}
+          {{- if eq (dig "type" "" $c) "Published" }}
+          {{- $reason = "NotRequested" }}
+          {{- $conditionMessage = "spec.publish is unset" }}
+          {{- end }}
+          {{- end }}
+          {{- end }}
+          {{- if $reason }}
+          ---
+          apiVersion: meta.gotemplating.fn.crossplane.io/v1alpha1
+          kind: ClaimConditions
+          conditions:
+          - type: Published
+            status: {{ ternary "True" "False" (eq $reason "Published") | quote }}
+            reason: {{ $reason }}
+            message: {{ $conditionMessage | quote }}
+            target: Composite
+          {{- end }}
           ---
           # Composite status: a document of the composite's own type without a
           # composition-resource-name annotation updates the XR's status and
           # composes nothing (function-go-templating v0.13.3 README, "Updating
-          # status"). Emitted on every pass, all four fields come from the spec and
-          # from what was rendered, so they are set from the first reconcile.
+          # status"). Emitted on every pass. targetNamespace, providerConfig,
+          # endpoint and objects come from the spec and from what was rendered,
+          # so they are set from the first reconcile. publish is the verdict
+          # above (empty without spec.publish); publishedVariable is the
+          # variable name only while the Variable is rendered, fresh or
+          # retained; publishedValue is the endpoint on a fresh publish, the
+          # observed value carried forward while frozen, and empty otherwise.
           apiVersion: platform.railway.crossplane.io/v1alpha1
           kind: Workload
           status:
             targetNamespace: {{ $ns | quote }}
             providerConfig: {{ $pc | quote }}
             endpoint: {{ $endpoint | quote }}
+            publish: {{ $verdict | quote }}
+            publishedVariable: {{ $publishedVariable | quote }}
+            publishedValue: {{ $publishedValue | quote }}
             objects: {{ $objects }}
   - step: ready
     functionRef:

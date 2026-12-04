@@ -1,0 +1,15 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 4). A
+# RailwayPublishTarget that lists the right variable and the wrong namespace:
+# a Workload in workload-probe that names it must be refused with
+# "refused: namespace workload-probe may not use target probe-closed" and
+# compose nothing. Same fake UUIDs as railwaypublishtarget.yaml; the namespace
+# it lists does not exist. verify deletes the object at the end of the probe.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: RailwayPublishTarget
+metadata:
+  name: probe-closed
+spec:
+  serviceId: 00000000-0000-4000-8000-000000000001
+  environmentId: 00000000-0000-4000-8000-000000000002
+  variableNames: [PROBE_PUBLISH_ENDPOINT]
+  allowedNamespaces: [workload-probe-elsewhere]

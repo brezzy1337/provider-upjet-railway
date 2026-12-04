@@ -1,0 +1,20 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 4). The
+# RailwayPublishTarget that workload-publish.yaml names: cluster-scoped, the
+# operator's allowlist. serviceId and environmentId are fake UUIDs
+# (shape-valid, so the CRD's pattern admits them; they name no Railway
+# service). It grants the namespace workload-probe one variable, the default
+# name of the Workload probe-publish. verify revokes and re-grants the
+# namespace with a merge patch on allowedNamespaces, derives the two "reserved
+# variable name" refusals from this file with sed (the variable name below
+# replaced by RAILWAY_X_URL, then by DATABASE_URL), so keep variableNames on
+# one line, and deletes the object itself at the end of the probe: nothing
+# else would.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: RailwayPublishTarget
+metadata:
+  name: probe-website
+spec:
+  serviceId: 00000000-0000-4000-8000-000000000001
+  environmentId: 00000000-0000-4000-8000-000000000002
+  variableNames: [PROBE_PUBLISH_ENDPOINT]
+  allowedNamespaces: [workload-probe]

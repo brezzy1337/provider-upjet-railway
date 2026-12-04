@@ -1,6 +1,6 @@
 # Introduction
 
-_Last updated 2026-11-29. This page is the map; [Railway-hosted control plane](control-plane.md)
+_Last updated 2026-12-04. This page is the map; [Railway-hosted control plane](control-plane.md)
 has the mechanics, [The control-plane image on Railway's builder](control-plane-image.md) the build,
 and the [roadmap](../roadmap.md) the status._
 
@@ -40,6 +40,7 @@ flowchart LR
     pdo -- "2. create cluster" --> doks
     pk8s -- "3. apply workload with the cluster's kubeconfig" --> hermes
     app -. "4. calls the agent on the cluster's ingress" .-> hermes
+    prw -. "4b. sets the endpoint as a Variable on the application's service" .-> app
 ```
 
 1. **Your application** holds the control plane's exported kubeconfig, a 90-day client certificate,
@@ -67,16 +68,30 @@ flowchart LR
    Railway. [The Workload API](control-plane.md#the-workload-api) has the design and the guardrails,
    [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md) the
    contract.
-4. **The agent answers on the cluster's ingress**, and the application calls it there.
+4. **The agent answers on the cluster's ingress**, the application calls it there, and the endpoint
+   is written back. With the optional `spec.publish.railway` on the `Workload` (Phase 3 item 4;
+   PR #26 is open, its fix round was applied on 2026-12-04 and proven on the harness; the live
+   write is pending with the DOKS proof) the Railway provider sets the endpoint,
+   `https://<spec.hermes.host>`, as a `Variable` on the application's pre-existing Railway service,
+   so the application reads the URL from its own environment after its redeploy instead of a human
+   copying it. The Workload names an operator-owned `RailwayPublishTarget` rather than a service:
+   that cluster-scoped object holds the service and environment IDs and lists the variable names
+   and the namespaces allowed to publish there, and the variable is written only when both are
+   listed and the Ingress is ready; a revoked grant freezes the variable instead of deleting it
+   ([the contract](../../cluster/compositions/workload/README.md#publishing-the-endpoint-to-railway)).
+   The URL carries no credential: the agent's bearer token stays server-side, and the OIDC gateway
+   that would make the URL account-protected is a later item, so until it exists the published URL
+   is public.
 
-The Railway provider closes the loop and manages the hosting: it can write the agent's endpoint as a
-Railway `Variable` on the application's service, describe the control plane's own service, volume
-and proxy as objects (the roadmap's "provision the service with this provider"), and put any other
-Railway resource under the same declarative control as the clusters.
+The Railway provider closes the loop and manages the hosting: it writes the agent's endpoint as a
+Railway `Variable` on the application's service through the `Workload`'s `publish.railway`, can
+describe the control plane's own service, volume and proxy as objects (the roadmap's "provision the
+service with this provider"), and put any other Railway resource under the same declarative control
+as the clusters.
 
 ## What exists and what the flow still needs
 
-| Step | State on 2026-11-29 |
+| Step | State on 2026-12-04 |
 |------|---------------------|
 | Control plane on Railway, reachable from a Railway service | done ([2026-11-25 report](../reports/2026-11-25.md)) |
 | Manage Railway objects from `kubectl` | done; `Project` proven live, the other eight kinds generated the same way and unproven |
@@ -84,7 +99,7 @@ Railway resource under the same declarative control as the clusters.
 | DigitalOcean provider as a supervised process | built and proven on the harness 2026-11-28; live proof pending (`provider-upjet-digitalocean` v1.0.2, with provider-kubernetes v1.4.1 and provider-helm v1.5.0 beside it; `verify` 113 PASS, 0 FAIL, 2 SKIP with a fake token; the live proof waits for the user's `DIGITALOCEAN_TOKEN`; [Cloud and target-cluster providers](control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](../reports/2026-11-28.md)) |
 | `KubernetesCluster` XRD and a DOKS Composition | built and proven hermetically on the harness 2026-11-28: the XR renders into a DOKS `Cluster` whose connection Secret is named by `spec.connectionSecretName`, and the provider ran Terraform until the DigitalOcean API refused the fake token; the real cluster proof is pending |
 | `Workload` XRD with presets (`hermes`, `helm` and `manifests`) over provider-kubernetes and provider-helm | harness-proven 2026-11-29: all three presets render; `manifests` and `hermes` applied onto the plane itself through a harness-only `ProviderConfig/local`; the live proof on a DOKS cluster is pending, together with the cluster's ([The Workload API](control-plane.md#the-workload-api), [2026-11-29 report](../reports/2026-11-29.md)) |
-| Endpoint written back to the application as a Railway `Variable` | after that |
+| Endpoint written back to the application as a Railway `Variable` | PR #26 open; built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven: the `Workload`'s optional `spec.publish.railway` names an operator-owned `RailwayPublishTarget` (the allowlist of service, environment, variable names and namespaces), and the Composition composes a Secret and a `Variable` with the URL computed from the spec once the target lists the namespace and the variable name and the Ingress Object is Ready (CEL-gated to the hermes preset with TLS); a revoked grant freezes the variable; nothing has been run against the Railway API, so no variable has reached Railway yet; the live write is pending with items 2 and 3 ([The Workload API](control-plane.md#the-workload-api), [Terraform concepts](terraform-concepts.md), [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md), [2026-12-04 report](../reports/2026-12-04.md)) |
 | EKS and GKE as further `KubernetesCluster` variants | Phase 4 |
 
 Publishing the control plane as a Railway template waits until Phase 3 is built and tested, so that
@@ -164,6 +179,8 @@ underneath.
   credential lifetimes, capacity.
 - [The control-plane image on Railway's builder](control-plane-image.md): what Railway's builder
   accepts and what the first build showed.
+- [Terraform concepts and how they map here](terraform-concepts.md): what Terraform does in this
+  provider, what Upjet keeps of it, and the reasoning behind the publish allowlist.
 - [Deploy the control plane to Railway](../getting-started/deploy-to-railway.md): the runbook.
 - [Phase 1 review](../reports/phase-1-review.md) and [Phase 2 review](../reports/phase-2-review.md):
   what each phase delivered, how it was verified, what the reviews changed.
