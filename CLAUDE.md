@@ -18,9 +18,9 @@ Never commit tokens; `RAILWAY_TOKEN` must be a workspace/account token. Generate
 ## Ship workflow
 
 Changes land through `/ship`, not by pushing to `main`. The command runs a sequential pipeline
-on the current feature branch: preflight -> open PR -> review -> merge -> notify. The central
-thread owns the chain (sub-agents cannot spawn sub-agents); it runs each stage and passes output
-to the next.
+on the current feature branch: preflight -> open PR -> review -> fix round (with a re-review of the
+fix delta) -> merge -> notify and settle. The central thread owns the chain (sub-agents cannot
+spawn sub-agents); it runs each stage and passes output to the next.
 
 Stages and ownership:
 - **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when
@@ -36,16 +36,20 @@ Stages and ownership:
   review with a single verdict and posts it to the PR. Docs-only changes get `factual-reviewer`
   alone; pipeline configuration (`.claude/`, `.github/`, `CLAUDE.md`) always gets
   `security-reviewer`, `factual-reviewer` and `consistency-reviewer`, however small.
-- **Fix round**: the central thread applies the review's should-fixes on the branch (routed by
-  the Domain boundaries, pipeline configuration edited by the central thread only), re-runs the
-  preflight and, when `cluster/` or `hack/` changed, the native harness; a red re-verification
-  stops the pipeline. It commits `fix: apply the PR #<n> review notes (...)`, pushes, and posts a
-  summary to the PR.
+- **Fix round**: the central thread applies the review's must-fixes and should-fixes on the
+  branch (routed by the Domain boundaries, pipeline configuration edited by the central thread
+  only), re-runs the preflight and, when `cluster/` or `hack/` changed, the native harness; a red
+  re-verification stops the pipeline. It commits `fix: apply the PR #<n> review notes (...)`, re-reviews the fix
+  delta by the Review rules (`security-reviewer` always when the delta touches `.claude/`,
+  `.github/`, `CLAUDE.md`, `cluster/` or `hack/`), pushes, and posts a summary to the PR. The fix
+  round never edits `allowed-tools`, agent `tools` or `permissions`.
 - **Merge**: **merging requires human approval** (`gh pr merge` is not pre-authorized). Squash
   merge with an imperative title under 72 characters (it becomes the commit subject), delete the
   branch, never merge on red or unfinished CI.
 - **Notify**: `slack-notifier` posts each transition to one thread in Slack channel
-  **`#railway-upjet-provider`** via the Slack MCP. Change the channel here and nowhere else.
+  **`#railway-upjet-provider`** via the Slack MCP. Change the channel here and nowhere else. After
+  the merge the central thread settles: fast-forwards local `main`, deletes the local branch and
+  reports the merge commit.
 
 Keep the review lenses distinct: one dimension each, no overlapping roles. Each reviewer returns
 findings in the same shape (severity, file, issue, fix, verdict) so consolidation is mechanical.
@@ -55,12 +59,12 @@ Reviewers never comment on generated `zz_*` files except to flag a hand edit; th
 State lives outside the session: the PR body holds the change summary, the consolidated review and
 a trailing `<!-- slack-thread: <ts> -->` marker; the Slack thread holds running status. When the
 Slack MCP is unavailable in a session, the same updates go in as PR comments and the pipeline does
-not block on Slack. If the
-pipeline is interrupted, re-run `/ship`: it reads the PR and the marker and resumes rather than
-starting over.
+not block on Slack. If the pipeline is interrupted, re-run `/ship`: it reads the PR and the marker
+and resumes rather than starting over.
 
-Gates are not optional. Never work around a red preflight, a blocking review, failing CI, or a
-merge gate to ship faster; surface it to a human with the reason.
+Gates are not optional. Never work around a red preflight, a red re-verification, a blocking
+review or re-review, failing CI, or a merge gate to ship faster; surface it to a human with the
+reason.
 
 ## Sub-Agent Orchestration
 

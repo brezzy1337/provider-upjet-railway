@@ -20,13 +20,25 @@
 # hostPath, privileged and host namespaces is a convenience check with an
 # early, readable error); the helm preset requires a pinned chart version.
 #
-# spec.publish.railway is optional: when set, the Composition writes
-# status.endpoint back to an existing Railway service as a Variable through this
-# provider. Railway stays the source of truth: no service, environment or
-# project is created, the IDs name resources the user already has and the plane
-# only sets one variable on them. A CEL rule allows publish only with the hermes
-# preset and its host and tlsSecretName, so the published value is always a
-# TLS-protected https endpoint; the URL carries no credential.
+# spec.publish.railway is optional: when set, the Composition writes the hermes
+# endpoint to an existing Railway service as a Variable through this provider.
+# The contract: the Workload names a RailwayPublishTarget (targetRef.name), the
+# operator-owned allowlist in ../railwaypublishtarget/crd.yaml. The service and
+# environment IDs come from that target, never from the Workload, and the
+# variable is written only when the target lists the Workload's namespace and
+# the variable name. Railway stays the source of truth for the service: nothing
+# but that one variable is created. The composed Secret and Variable are named
+# railway-publish-<target>-<variable>-<8 hex> (the hash is of
+# "<targetRef.name>/<VARIABLE_NAME>"), so one Workload per namespace writes a
+# given variable. Removing spec.publish, deleting the Workload or changing the
+# target or the variable name deletes the Railway variable; a revoked grant
+# deletes nothing: the variable is retained and no longer updated, and
+# status.publishedValue remembers the URL it holds. What listing a name means
+# for the operator (the upsert, the redeploys, the freeze) is in
+# ../railwaypublishtarget/README.md. CEL rules allow publish only with the
+# hermes preset and its host and tlsSecretName, so the published value is
+# always a TLS-protected https endpoint, and keep the variable name to a
+# non-reserved *_ENDPOINT or *_URL name; the URL carries no credential.
 #
 # The supervisor applies this file at boot with server-side apply; the harness
 # applies the same directory.
@@ -52,6 +64,19 @@ spec:
     schema:
       openAPIV3Schema:
         type: object
+        # Crossplane copies root-level x-kubernetes-validations into the
+        # generated CRD as well (internal/xcrd/crd.go, genCrdVersion), and a
+        # rule at the root is the only place that can read metadata.name. Both
+        # rules guard the default variable name of spec.publish, which the
+        # Composition derives from metadata.name (upper-cased, dashes to
+        # underscores, plus _ENDPOINT): a name with a dot or a leading digit
+        # would derive an invalid variable name, and a name starting with
+        # railway- a reserved one.
+        x-kubernetes-validations:
+        - rule: "!has(self.spec) || !has(self.spec.publish) || has(self.spec.publish.railway.variableName) || self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')"
+          message: "spec.publish without spec.publish.railway.variableName derives the variable name from metadata.name (<METADATA_NAME>_ENDPOINT), so metadata.name must start with a lower-case letter and contain only lower-case letters, digits and dashes (no dots); rename the Workload or set spec.publish.railway.variableName"
+        - rule: "!has(self.spec) || !has(self.spec.publish) || has(self.spec.publish.railway.variableName) || !self.metadata.name.startsWith('railway-')"
+          message: "spec.publish without spec.publish.railway.variableName derives the variable name from metadata.name (<METADATA_NAME>_ENDPOINT), and names starting with RAILWAY_ are reserved; rename the Workload or set spec.publish.railway.variableName"
         properties:
           spec:
             type: object
@@ -166,7 +191,9 @@ spec:
                       Host of an Ingress in front of the agent's API. No Ingress is rendered when
                       unset; status.endpoint is then the in-cluster Service URL. With host and
                       without tlsSecretName the Ingress serves plain HTTP and status.endpoint is
-                      http://<host>.
+                      http://<host>. A DNS-1123 subdomain: a bare host name, without scheme,
+                      user info, port, path or query, because the endpoint URL is built from it.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
                     maxLength: 253
                   ingressClassName:
                     type: string
@@ -291,44 +318,67 @@ spec:
               publish:
                 type: object
                 description: >-
-                  Optional: write status.endpoint back to a pre-existing Railway service as a
-                  Variable. Railway stays the source of truth: no service is created, and the IDs
-                  name a service and environment that already exist in a project the plane's
-                  RAILWAY_TOKEN covers. Allowed only with the hermes preset and its host and
+                  Optional: write the endpoint (https://<spec.hermes.host>) to a pre-existing
+                  Railway service as a Variable. The service and environment IDs come from the
+                  RailwayPublishTarget that targetRef names, never from the Workload, and the
+                  variable is written only when that target lists this namespace and the variable
+                  name; status.publish and the Published condition say why not otherwise. The
+                  composed Secret and Variable are named
+                  railway-publish-<target>-<variable>-<8 hex>: the variable name lower-cased with
+                  underscores as dashes, and the first 8 hex characters of the sha256 of
+                  <targetRef.name>/<VARIABLE_NAME>. Removing spec.publish, deleting the Workload
+                  or changing the target or the variable name deletes the Railway variable, and
+                  each create, update and delete of it redeploys the target service. A revoked
+                  grant (the target edited or deleted) deletes nothing: the variable is retained
+                  and no longer updated. Allowed only with the hermes preset and its host and
                   tlsSecretName (a CEL rule), so the published value is always a TLS-protected
                   https URL; it contains no credential.
                 properties:
                   railway:
                     type: object
-                    description: The Railway service and environment that receive the endpoint variable.
+                    description: Where the endpoint variable is published, by reference to an operator-owned target.
                     properties:
-                      serviceId:
-                        type: string
+                      targetRef:
+                        type: object
                         description: >-
-                          ID of the Railway service that receives the variable, in the project the
-                          plane's RAILWAY_TOKEN covers. The service must already exist; the plane
-                          does not create it. A UUID, as the Terraform provider validates it.
-                        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-                      environmentId:
-                        type: string
-                        description: >-
-                          ID of the Railway environment the service runs in. Must already exist. A
-                          UUID, as the Terraform provider validates it.
-                        pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                          The RailwayPublishTarget (cluster-scoped, operator-owned) that holds the
+                          Railway service and environment IDs and lists the namespaces and variable
+                          names allowed to publish to them.
+                        properties:
+                          name:
+                            type: string
+                            description: Name of the RailwayPublishTarget. A DNS-1123 subdomain.
+                            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                            maxLength: 253
+                        required:
+                        - name
                       variableName:
                         type: string
                         description: >-
                           Name of the variable. Defaults, in the Composition, to
-                          <metadata.name>-endpoint. Railway's Terraform provider accepts any
-                          non-empty name (resource_variable.go validates UTF-8 length >= 1); this
-                          API narrows it to a portable environment-variable name, upper-case by
-                          convention: an upper-case letter, then upper-case letters, digits and
-                          underscores.
-                        pattern: '^[A-Z][A-Z0-9_]*$'
+                          <METADATA_NAME>_ENDPOINT: metadata.name upper-cased with dashes replaced
+                          by underscores (hermes-dev gives HERMES_DEV_ENDPOINT). Set or defaulted,
+                          the name must be listed in the target's spec.variableNames or nothing is
+                          published. An upper-case environment-variable name ending in _ENDPOINT or
+                          _URL; names starting with RAILWAY_ and the usual database URLs are
+                          refused.
+                        pattern: '^[A-Z][A-Z0-9_]*(_ENDPOINT|_URL)$'
                         maxLength: 255
+                        # Keep this rule in sync with the one on spec.variableNames
+                        # items in ../railwaypublishtarget/crd.yaml.
+                        x-kubernetes-validations:
+                        - rule: >-
+                            !self.startsWith('RAILWAY_') && !(self in ['DATABASE_URL',
+                            'DATABASE_PUBLIC_URL', 'DATABASE_PRIVATE_URL', 'REDIS_URL',
+                            'REDIS_PUBLIC_URL', 'REDIS_PRIVATE_URL', 'MONGO_URL', 'MONGO_PUBLIC_URL',
+                            'MYSQL_URL', 'MYSQL_PUBLIC_URL', 'POSTGRES_URL'])
+                          message: >-
+                            reserved variable name: names starting with RAILWAY_ and the database
+                            URLs (DATABASE_URL, DATABASE_PUBLIC_URL, DATABASE_PRIVATE_URL, REDIS_URL,
+                            REDIS_PUBLIC_URL, REDIS_PRIVATE_URL, MONGO_URL, MONGO_PUBLIC_URL,
+                            MYSQL_URL, MYSQL_PUBLIC_URL, POSTGRES_URL) cannot be published
                     required:
-                    - serviceId
-                    - environmentId
+                    - targetRef
                 required:
                 - railway
             required:
@@ -353,14 +403,34 @@ spec:
               publishedVariable:
                 type: string
                 description: >-
-                  Name of the Railway Variable spec.publish writes the endpoint to
-                  (spec.publish.railway.variableName, default <METADATA_NAME>_ENDPOINT). Set as
-                  soon as spec.publish is set, even before status.endpoint exists (the Variable
-                  itself is composed only once a non-empty https endpoint is known); empty when
-                  spec.publish is unset.
+                  Name of the Railway variable spec.publish writes the endpoint to
+                  (spec.publish.railway.variableName, default <METADATA_NAME>_ENDPOINT). Set only
+                  while the Variable is composed, freshly published or retained after a revoked
+                  grant; empty otherwise, and when spec.publish is unset.
+              publishedValue:
+                type: string
+                description: >-
+                  The URL last published to the Railway variable, set by the Composition on
+                  every fresh publish and carried forward while the Variable is retained; empty
+                  when nothing is published. While the Variable is retained the Composition
+                  restores the composed Secret from this field, not from the Secret itself, and
+                  only if it is a bare https://<dns name> URL. Operators should not grant
+                  tenants write access to the workloads/status subresource: whoever can write
+                  this field can change what a retained variable is set to.
+              publish:
+                type: string
+                description: >-
+                  The publish verdict in one line: published, or pending: <reason>, or
+                  refused: <reason>, the last two followed by "; existing variable retained, no
+                  further updates" when a Variable published earlier is kept as it is, and then
+                  by "; its Secret could not be restored" when no valid URL is left to restore
+                  its Secret from. While spec.publish is set, the Published condition carries
+                  the same text as its message. Empty when spec.publish is unset; a Workload
+                  that published earlier then has Published=False with reason NotRequested and
+                  the message "spec.publish is unset".
               objects:
                 type: integer
                 description: >-
                   Number of preset resources (Objects and Releases) the Composition rendered. The
-                  endpoint Secret and Variable of spec.publish are not counted; they add two more
-                  composed resources once the endpoint is known.
+                  Secret and Variable of spec.publish are not counted; they add two more composed
+                  resources while the endpoint is published or retained.

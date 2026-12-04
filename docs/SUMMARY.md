@@ -28,12 +28,14 @@
 * [Introduction](architecture/introduction.md)
 * [Railway-hosted control plane](architecture/control-plane.md)
 * [The control-plane image on Railway's builder](architecture/control-plane-image.md)
+* [Terraform concepts and how they map here](architecture/terraform-concepts.md)
 
 ## Development reports
 
 * [Development reports](reports/README.md)
   * [Phase 2 review](reports/phase-2-review.md)
   * [Phase 1 review](reports/phase-1-review.md)
+  * [2026-12-04](reports/2026-12-04.md)
   * [2026-12-02](reports/2026-12-02.md)
   * [2026-11-29](reports/2026-11-29.md)
   * [2026-11-28](reports/2026-11-28.md)

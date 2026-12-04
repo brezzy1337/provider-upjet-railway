@@ -1,17 +1,25 @@
 # Harness fixture for hack/native-cluster.sh verify (Phase 3, item 4). The
 # hermes preset plus spec.publish.railway, applied onto the plane itself
-# through ProviderConfig local. serviceId and environmentId are fake UUIDs
-# (shape-valid, so the XRD's UUID pattern admits them): the Composition renders
-# a Railway Variable that the provider reconciles against the real Railway API,
-# and the API refuses the fake token `up` was given before any write, so
-# nothing is created. tlsSecretName exists only to satisfy the XRD's CEL rule
-# (spec.publish is allowed only with the hermes preset, a host and a
-# tlsSecretName): the Composition never reads that TLS Secret, it only renders
-# its name into the Ingress. The endpoint a real cluster reports for
-# host+tlsSecretName is https, so the probe patches status.endpoint with
-# https://hermes.probe.invalid and checks what the Composition derives from it
-# (the Secret's value and the Variable's forProvider). Nothing publish-related
-# renders while status.endpoint is empty.
+# through ProviderConfig local. The Workload carries no Railway IDs: it names
+# the RailwayPublishTarget probe-website (railwaypublishtarget.yaml), which
+# holds them and grants this namespace the variable PROBE_PUBLISH_ENDPOINT,
+# the default name for a Workload called probe-publish (no variableName here).
+# The Composition then renders a Secret holding https://hermes.probe.invalid
+# (from spec.hermes.host) and a Railway Variable, both named
+# railway-publish-probe-website-probe-publish-endpoint-<8 hex> (the first 8
+# hex characters of the sha256 of probe-website/PROBE_PUBLISH_ENDPOINT, which
+# verify computes with sha256sum); the provider
+# reconciles the Variable against the real Railway API, which refuses the fake
+# token `up` was given before any write, so nothing is created. tlsSecretName
+# exists only to satisfy the XRD's CEL rule (spec.publish is allowed only with
+# the hermes preset, a host and a tlsSecretName): the Composition never reads
+# that TLS Secret, it only renders its name into the Ingress.
+#
+# verify derives its negative and follow-up cases from this file with sed, so
+# keep the layout: the metadata `  name: probe-publish` line, the
+# `  targetNamespace:`, `    host:` and `    tlsSecretName:` lines, the
+# one-line `      targetRef: {name: ...}`, no variableName, and the publish
+# block last in the file.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:
@@ -29,5 +37,4 @@ spec:
     tlsSecretName: probe-tls
   publish:
     railway:
-      serviceId: 00000000-0000-4000-8000-000000000001
-      environmentId: 00000000-0000-4000-8000-000000000002
+      targetRef: {name: probe-website}

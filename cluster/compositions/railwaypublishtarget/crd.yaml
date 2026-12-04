@@ -1,0 +1,137 @@
+# RailwayPublishTarget: the operator-owned allowlist behind a Workload's
+# spec.publish.railway (Phase 3, item 4). A plain cluster-scoped
+# CustomResourceDefinition, not an XRD: nothing is composed from it and no
+# controller reconciles it. It is a record the Workload Composition reads, in
+# the pattern of StorageClass and IngressClass: the operator of the plane
+# creates one per Railway service that Workloads may publish to, and a Workload
+# names it with spec.publish.railway.targetRef.name instead of carrying raw
+# Railway IDs.
+#
+# One object says three things. Where: the service and environment that
+# receive the variable (both must already exist in a project the plane's
+# RAILWAY_TOKEN covers; the plane creates neither). What: the exact variable
+# names that may be written there. Who: the namespaces whose Workloads may use
+# the target. The Workload Composition requests the object by name through
+# function-go-templating's ExtraResources and renders the Railway Variable only
+# when the Workload's namespace and variable name are both listed; otherwise it
+# writes the reason to the Workload's status.publish and its Published
+# condition.
+#
+# Listing a variable name declares that the plane owns that variable on that
+# service: it is overwritten if it exists, and each write redeploys the
+# service. Revoking a grant (a namespace or a name removed, the target deleted)
+# freezes a published variable, it does not delete it. Editing serviceId or
+# environmentId on a target that still grants the Workload is a migration, not
+# a freeze: the Variable follows the new IDs. README.md beside this file has
+# the full semantics (upsert, redeploy, freeze, migration, who can still delete
+# the variable).
+#
+# RBAC is the operator's: create, update and delete on this kind is the right
+# to decide which Railway services Workload authors can write to and restart.
+# Workload authors need no access to it; Crossplane core reads it for them.
+#
+# The supervisor applies this file at boot with server-side apply (it applies
+# every manifest under cluster/compositions/ recursively); the harness applies
+# the same directory.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: railwaypublishtargets.platform.railway.crossplane.io
+spec:
+  group: platform.railway.crossplane.io
+  scope: Cluster
+  names:
+    kind: RailwayPublishTarget
+    listKind: RailwayPublishTargetList
+    plural: railwaypublishtargets
+    singular: railwaypublishtarget
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    additionalPrinterColumns:
+    - name: SERVICE
+      type: string
+      jsonPath: .spec.serviceId
+    - name: ENVIRONMENT
+      type: string
+      jsonPath: .spec.environmentId
+    - name: AGE
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: >-
+          An operator-owned Railway service and environment that Workloads in the listed
+          namespaces may publish the listed variables to. Read by the Workload Composition;
+          nothing reconciles it.
+        properties:
+          spec:
+            type: object
+            properties:
+              serviceId:
+                type: string
+                description: >-
+                  ID of the Railway service that receives the variables, in a project the
+                  plane's RAILWAY_TOKEN covers. The service must already exist; the plane does
+                  not create it. A UUID, as the Terraform provider validates it.
+                pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+              environmentId:
+                type: string
+                description: >-
+                  ID of the Railway environment the service runs in. Must already exist. A UUID,
+                  as the Terraform provider validates it.
+                pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+              variableNames:
+                type: array
+                description: >-
+                  The exact variable names a Workload may publish to this service. Listing a name
+                  is the operator's declaration that the plane owns that variable on that service:
+                  an existing variable of that name is overwritten (Railway's variable create is
+                  an upsert), it is deleted when the publishing Workload or its spec.publish is
+                  removed, and each create, update and delete redeploys the service. Names not
+                  listed here cannot be written through a Workload. Each name is an upper-case
+                  environment-variable name ending in _ENDPOINT or _URL; names starting with
+                  RAILWAY_ and the usual database URLs are refused.
+                minItems: 1
+                maxItems: 16
+                x-kubernetes-list-type: set
+                items:
+                  type: string
+                  maxLength: 255
+                  pattern: '^[A-Z][A-Z0-9_]*(_ENDPOINT|_URL)$'
+                  # Keep this rule in sync with the one on
+                  # spec.publish.railway.variableName in ../workload/xrd.yaml.
+                  x-kubernetes-validations:
+                  - rule: >-
+                      !self.startsWith('RAILWAY_') && !(self in ['DATABASE_URL',
+                      'DATABASE_PUBLIC_URL', 'DATABASE_PRIVATE_URL', 'REDIS_URL',
+                      'REDIS_PUBLIC_URL', 'REDIS_PRIVATE_URL', 'MONGO_URL', 'MONGO_PUBLIC_URL',
+                      'MYSQL_URL', 'MYSQL_PUBLIC_URL', 'POSTGRES_URL'])
+                    message: >-
+                      reserved variable name: names starting with RAILWAY_ and the database URLs
+                      (DATABASE_URL, DATABASE_PUBLIC_URL, DATABASE_PRIVATE_URL, REDIS_URL,
+                      REDIS_PUBLIC_URL, REDIS_PRIVATE_URL, MONGO_URL, MONGO_PUBLIC_URL, MYSQL_URL,
+                      MYSQL_PUBLIC_URL, POSTGRES_URL) cannot be published
+              allowedNamespaces:
+                type: array
+                description: >-
+                  Namespaces whose Workloads may use this target. Empty or absent means no
+                  namespace may use it. Recommended practice is one namespace per target: the
+                  Composition admits one writer per variable inside a namespace, but two
+                  Workloads in different namespaces publishing the same variable to the same
+                  target would overwrite each other, each write redeploying the service.
+                maxItems: 64
+                x-kubernetes-list-type: set
+                items:
+                  type: string
+                  description: A namespace name, a DNS-1123 label.
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+            required:
+            - serviceId
+            - environmentId
+            - variableNames
+        required:
+        - spec

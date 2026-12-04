@@ -634,7 +634,9 @@ deletion.
 ## The Workload API
 
 Phase 3 item 3 (built and proven on the harness 2026-11-29, the [report](../reports/2026-11-29.md)
-has the runs; nothing live yet). `Workload` is what a user applies to run something inside a cluster
+has the runs; nothing live yet) and item 4, publishing its endpoint to Railway (PR #26, fix round
+applied 2026-12-04, harness-proven only; the [2026-12-04 report](../reports/2026-12-04.md) has the
+runs). `Workload` is what a user applies to run something inside a cluster
 the plane provisioned: the XRD `workloads.platform.railway.crossplane.io` (kind `Workload`,
 `apiextensions.crossplane.io/v2`, namespaced, used directly, version `v1alpha1`) and one Composition,
 `workload-presets`, under `cluster/compositions/workload/`, whose
@@ -658,11 +660,14 @@ both with `gotemplating.fn.crossplane.io/ready: "True"` (a ProviderConfig is rea
 argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources, not yet observed on a
 composite that reaches Ready.
 
-**Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template, and
-seven CEL rules on the XRD's `spec` require exactly the block of the same name (`hermes`, `helm` or
-`manifests`), `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a
-cluster-scoped kind, `url` or `repository` plus `name` for a chart, and `version` on a chart; a new preset is a new branch
-and a new schema block, and the XR needs no selector. `manifests` renders a Namespace `Object` plus
+**Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
+XRD carries eleven CEL rules. Eight sit on `spec`: seven require exactly the block of the same name
+(`hermes`, `helm` or `manifests`), `apiVersion` and `kind` on every manifest item,
+`allowClusterScoped` for a cluster-scoped kind, `url` or `repository` plus `name` for a chart, and
+`version` on a chart, and the eighth allows `publish` only with the `hermes` preset and its `host`
+and `tlsSecretName`. Two sit at the schema root and one on `spec.publish.railway.variableName`;
+they belong to publishing, below. A new preset is a new branch and a new schema block, and the XR
+needs no selector. `manifests` renders a Namespace `Object` plus
 one `Object` per item with the item's `metadata.namespace` overwritten by `targetNamespace`; `helm`
 a Namespace `Object` plus one provider-helm `Release`; `hermes` the Objects for a Namespace, a
 Secret, a PersistentVolumeClaim, a Deployment of `nousresearch/hermes-agent:v0.23.4` running
@@ -686,6 +691,48 @@ never passes through the Composition: the `secret` Object has no
 `data`, and provider-kubernetes copies it at reconcile time from the Secret `spec.hermes.secretRef`
 names in the XR's namespace (`spec.references[].patchesFrom`). Status carries `targetNamespace`,
 `providerConfig`, `endpoint` and `objects` from the first reconcile.
+
+**Publishing the endpoint to Railway** (Phase 3 item 4; PR #26, redesigned in its fix round on
+2026-12-04; harness-proven only). The optional `spec.publish.railway` writes the `hermes` endpoint
+to an existing Railway service as a `Variable` of this provider, so the application reads the URL
+from its own environment. This is the design in brief; the operator semantics are in the two
+READMEs linked below.
+
+- **The target object.** The Workload carries no Railway ID. `targetRef.name` names a
+  `RailwayPublishTarget`, a plain cluster-scoped CRD the operator of the plane owns, in the pattern
+  of `StorageClass` and `IngressClass`. It holds the service and environment IDs, the exact
+  variable names that may be written there and the namespaces whose Workloads may use it. The
+  template reads it through an `ExtraResources` document of function-go-templating v0.13.3, so no
+  further function is supervised.
+- **The checks.** The variable is written only when the target exists, lists the Workload's
+  namespace and the variable name, and the composed Ingress Object is `Ready=True`. The value is
+  `https://<spec.hermes.host>`, computed from the spec in the same pass and never read back from
+  `status.endpoint`. Name rules on the XRD and on the target are defence in depth beside the
+  allowlist.
+- **Naming and one writer.** Two resources are composed, a Secret holding the URL and the
+  `Variable`, both named `railway-publish-<target>-<variable>-<hash>`, the hash being the first 8
+  hex characters of the sha256 of `<target>/<VARIABLE>`. Named from the target and the variable,
+  not from the Workload, they admit one writer per variable inside a namespace: a second Workload
+  renders the same names and stays `Synced=False`. Across namespaces only the operator's list
+  prevents two writers.
+- **Verdicts.** Every outcome is one line in `status.publish` and the message of a `Published`
+  condition. The composite's `Ready` does not reflect a refusal, so `Published` is the condition
+  to read.
+- **Freeze.** A revoked grant does not delete a `Variable` that was published earlier: it is kept
+  unchanged and `Published` is `False` with reason `Retained` (reason `Pending` when the pair is
+  kept only because the verdict is pending). The frozen Secret is restored from
+  `status.publishedValue`, the URL last published, and not from the Secret in the namespace, so a
+  hand edit of that Secret does not reach Railway.
+- **Deletion.** Removing `spec.publish` or deleting the Workload, which is the Workload's author's
+  path and stays open after a revoke, deletes the pair; the variable is removed from the Railway
+  service and the service redeploys.
+
+The [workload README](../../cluster/compositions/workload/README.md#publishing-the-endpoint-to-railway)
+has the contract and [every verdict](../../cluster/compositions/workload/README.md#verdicts); the
+[target's README](../../cluster/compositions/railwaypublishtarget/README.md#what-listing-a-name-means)
+says what listing a name means for the operator (takeover by upsert, a redeploy on every write,
+what the allowlist does not cover); [Terraform concepts and how they map
+here](terraform-concepts.md) has the reasoning, the harness spikes and the decisions.
 
 **Guardrails.** The custom presets apply arbitrary manifests with the cluster-admin kubeconfig, so
 the namespace is the Composition's (a manifest's own is overwritten), the CEL deny list refuses the
@@ -736,7 +783,10 @@ the live cluster.
 Still to prove, on a DOKS cluster from a real token: the ProviderConfig key name, the Hermes image,
 command, port and data directory, the Ingress (the cluster needs an ingress controller, which a
 `helm` Workload installing ingress-nginx provides), the endpoint answering with `API_SERVER_KEY`,
-and the deletion order.
+and the deletion order. Publishing additionally needs a real Railway service and environment named
+on a `RailwayPublishTarget`: no `Variable` has been written to Railway from a `Workload` yet, and
+the takeover by upsert and the redeploy on every variable write have only been read in the
+upstream provider's source.
 
 ## Capacity: etcd quota, snapshots and memory
 
