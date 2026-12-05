@@ -3,16 +3,17 @@
 # no Ingress is rendered and six Objects are composed (Namespace, env Secret,
 # ConfigMap, PVC, Deployment, Service); status.endpoint is the in-cluster
 # Service URL http://probe-openclaw-min.workload-openclaw-min.svc:18789, and
-# openclaw.json carries no gateway.controlUi.allowedOrigins. resources.memory
+# openclaw.json carries no gateway.controlUi.allowedOrigins and no
+# gateway.trustedProxies (no Ingress, so no proxy to trust). resources.memory
 # is set and resources.cpu is not: the value set becomes both request and
 # limit, the unset one keeps the preset's request 250m under a limit of 1.
 # The env Secret is the one probe-openclaw copies (secret-openclaw-env.yaml,
 # fake values). Like every preset here, the Deployment never gets an available
 # replica on the nodeless plane.
 #
-# verify derives one update case from this file with sed (host and
-# tlsSecretName added after creation, which the XRD must refuse), so keep the
-# `  openclaw:` line.
+# verify derives one update case from this file with sed (host, tlsSecretName
+# and trustedProxies added after creation, which the XRD must refuse), so keep
+# the `  openclaw:` line.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:

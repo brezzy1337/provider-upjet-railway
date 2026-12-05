@@ -124,17 +124,11 @@
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
 # Ready=False on the Deployment, since nothing schedules Pods here; the
-# openclaw preset must be refused without its own block, with a hermes block
-# in its place, with spec.publish, with a host that is not a bare DNS name and
-# with a host but no tlsSecretName, and once a Workload exists an update that
-# changes, removes or adds its host must be refused too; with host and
-# tlsSecretName it must apply its seven objects: the copied env Secret, the
-# ConfigMap whose openclaw.json binds the Gateway to the Service and allows
-# the Control UI from the https endpoint only, the PVC, a single-replica
-# Recreate Deployment at the image the XRD defaults to (uid 1000, read-only
-# root, every capability dropped, in the init container as well), the Service
-# and an Ingress with TLS on port 18789; without a host it must apply six, no
-# Ingress, publish the in-cluster Service URL and allow no origin; the helm
+# openclaw preset must pass its admission cases, refuse a host or a
+# trustedProxies list changed after creation, and apply its seven objects
+# with a host (section 3b of workload_probe, whose comments own the list of
+# cases); without a host it must apply six, with no Ingress, no allowed origin
+# and no trusted proxy (section 3c); the helm
 # preset must render its Release, which is installed only with
 # VERIFY_LIVE_HELM=1 (provider-helm pulls the chart from the internet); and
 # deleting the XRs must remove Objects, Releases and target namespaces by
@@ -1020,23 +1014,25 @@ workload_ns_unstick() {
 }
 
 # workload_openclaw_gateway NS CONFIGMAP: print, as one line
-# "<bind>|<port>|<auth.mode>|<controlUi.allowedOrigins>", the gateway settings
-# of the openclaw.json the openclaw preset seeds through CONFIGMAP. The value
+# "<bind>|<port>|<auth.mode>|<controlUi.allowedOrigins>|<trustedProxies>", the
+# gateway settings of the openclaw.json the openclaw preset seeds through
+# CONFIGMAP (a field that is absent prints as the empty string). The value
 # is JSON inside a ConfigMap string, and the harness has no JSON tool of its
 # own (no jq, no interpreter is required), so kubectl is the parser: the text
 # is placed as the field `parsed` of a throwaway v1 ConfigMap document and
 # read back with jsonpath through a client-side dry run, which sends nothing
-# to the API server and fails on text that is not JSON. allowedOrigins comes
-# out as kubectl prints a list, ["<origin>",...]. Returns 1 when the ConfigMap
-# or the key is missing or the text does not parse. openclaw.json holds no
-# secret (the gateway token is in the env Secret, never here).
+# to the API server and fails on text that is not JSON. allowedOrigins and
+# trustedProxies come out as kubectl prints a list, ["<item>",...]. Returns 1
+# when the ConfigMap or the key is missing or the text does not parse.
+# openclaw.json holds no secret (the gateway token is in the env Secret,
+# never here).
 workload_openclaw_gateway() {
   local j
   j="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get configmap "$2" -o 'jsonpath={.data.openclaw\.json}' 2>/dev/null)" || return 1
   [ -n "$j" ] || return 1
   printf '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"openclaw-json-probe"},"parsed":%s}' "$j" \
     | "$BIN/kubectl" --kubeconfig "$KC" create --dry-run=client --validate=false -f - \
-        -o 'jsonpath={.parsed.gateway.bind}|{.parsed.gateway.port}|{.parsed.gateway.auth.mode}|{.parsed.gateway.controlUi.allowedOrigins}' 2>/dev/null
+        -o 'jsonpath={.parsed.gateway.bind}|{.parsed.gateway.port}|{.parsed.gateway.auth.mode}|{.parsed.gateway.controlUi.allowedOrigins}|{.parsed.gateway.trustedProxies}' 2>/dev/null
 }
 
 # workload_openclaw_gateway_is NS CONFIGMAP WANT: that line equals WANT.
@@ -1095,12 +1091,20 @@ workload_admission_refuses() {
 # workload_admission_case DESC REGEX SRC PROOF SED_ARGS...: one admission
 # check. Derives the case from fixture SRC (workload_derive_case) and requires
 # the API server to refuse it with REGEX (workload_admission_refuses). A case
-# that cannot be derived is a FAIL that says so. Uses `check` and `fails`.
+# that cannot be derived is a FAIL that says so. After a FAIL the dry run is
+# made once more and the API server's answer is printed on one line, so the
+# line says whether the case was admitted or refused for another reason (the
+# answer quotes the rule and the fixture's fake values, never a credential).
+# Uses `check` and `fails`.
 workload_admission_case() {
-  local desc="$1" re="$2" src="$3" proof="$4" tmp; shift 4
+  local desc="$1" re="$2" src="$3" proof="$4" tmp msg; shift 4
   tmp="$(mktemp)"
   if workload_derive_case "$src" "$tmp" "$proof" "$@"; then
     check "$desc" workload_admission_refuses "$tmp" "$re"
+    if [ "${_check_ok}" != 1 ]; then
+      msg="$("$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$tmp" 2>&1 | tr '\n' ' ')" || true
+      printf 'the API server answered: %s (wanted a refusal matching: %s)\n' "${msg:-<nothing>}" "$re" >&2
+    fi
   else
     printf 'FAIL  %s (could not derive the case from %s: its layout changed)\n' "$desc" "${src##*/}"; fails=$((fails+1))
   fi
@@ -1498,8 +1502,9 @@ workload_publish_probe() {
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
 # openclaw preset (sections 3b and 3c) must pass its own admission cases,
-# refuse a host changed after creation, and render and apply its seven
-# objects with a host and its six without one, as the comments there say; the
+# refuse a host or a trustedProxies list changed after creation, and render
+# and apply its seven objects with a host and its six without one, as the
+# comments there say; the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
 # provider-helm pulls the chart from the internet); deleting the XRs must
 # take Objects, Releases and target namespaces with them. Phase 3 item 4 adds
@@ -1522,10 +1527,14 @@ workload_probe() {
   # the XRD alone and a bump needs no edit here.
   local xr_o=probe-openclaw ns_o=workload-openclaw env_secret_o=openclaw-probe-env
   local oc_host=openclaw.probe.invalid oc_image="" oc_want
+  # oc_proxies is the fixture's trustedProxies as kubectl prints a list.
+  local oc_proxies='["10.244.0.0/16"]'
   # Its minimal variant (section 3c): no host, so no Ingress, and memory set.
-  # oc_fixed is the start of the XRD's message for a host changed on update.
+  # oc_fixed and oc_proxies_fixed are the starts of the XRD's messages for a
+  # host and a trustedProxies list changed on update.
   local xr_om=probe-openclaw-min ns_om=workload-openclaw-min
   local oc_fixed='spec\.openclaw\.host cannot be changed after creation'
+  local oc_proxies_fixed='spec\.openclaw\.trustedProxies cannot be changed after creation'
   # The publish probe (section 5; workload_publish_probe and its helpers read
   # these). tgt is the RailwayPublishTarget that grants workload-probe the
   # variable pub_name, tgt_closed one that lists another namespace, tgt_missing
@@ -1683,26 +1692,42 @@ workload_probe() {
   # with a hermes block in its place the two pairing rules answer (each case
   # asks for the message of the rule it is about); spec.publish is for hermes
   # only; the host must be a bare DNS name, since the endpoint and the
-  # Control UI's allowed origin are built from it; and a host needs a
+  # Control UI's allowed origin are built from it; a host needs a
   # tlsSecretName, since the Control UI asks for the gateway token on that
-  # endpoint. Five cases. (The sixth rule, host fixed at creation, compares
-  # with the stored object, so it is tried on the applied XR further down.)
+  # endpoint, and it needs trustedProxies, since the Gateway refuses requests
+  # through an ingress controller it does not trust; and an image, when set,
+  # is not empty (the schema's minLength, not a CEL rule). Seven cases. (The
+  # two transition rules, host and trustedProxies fixed at creation, compare
+  # with the stored object, so they are tried on the applied XR further down.)
   workload_admission_case "Workload with preset openclaw and no openclaw block is refused by the XRD's CEL rule (spec.openclaw is required when preset is openclaw and not allowed otherwise)" \
     'spec\.openclaw is required when preset is openclaw and not allowed otherwise' "$fx/workload-openclaw.yaml" '^  preset: openclaw$' \
     -e '/^  openclaw:$/,$d'
+  # The renamed block loses its trustedProxies line: hermes has no such field,
+  # and with it the API server answers `strict decoding error: unknown field
+  # "spec.hermes.trustedProxies"` before any rule runs (tried on 2026-12-05).
   workload_admission_case "Workload with preset openclaw and a hermes block in place of the openclaw one is refused by the XRD's CEL rule (spec.hermes is required when preset is hermes and not allowed otherwise)" \
     'spec\.hermes is required when preset is hermes and not allowed otherwise' "$fx/workload-openclaw.yaml" '^  hermes:$' \
-    -e 's/^  openclaw:$/  hermes:/'
+    -e 's/^  openclaw:$/  hermes:/' -e '/^    trustedProxies: /d'
   workload_admission_case "Workload with preset openclaw and publish set (targetRef ${tgt}) is refused by the XRD's CEL rule (an openclaw endpoint is not published)" \
     'spec\.publish requires the hermes preset' "$fx/workload-openclaw.yaml" '^      targetRef:' \
     -e "\$s/\$/\\n  publish:\\n    railway:\\n      targetRef: {name: ${tgt}}/"
   workload_admission_case "Workload with spec.openclaw.host u:p@evil.example is refused (host must be a DNS-1123 subdomain: the endpoint and the Control UI's allowed origin are built from it)" \
     'spec\.openclaw\.host' "$fx/workload-openclaw.yaml" '^    host: "u:p@evil\.example"$' -e 's/^    host: .*$/    host: "u:p@evil.example"/'
   # The tlsSecretName line is turned into a comment, not deleted, so the
-  # derivation has a line to prove itself with.
-  workload_admission_case "Workload with spec.openclaw.host ${oc_host} and no tlsSecretName is refused by the XRD's CEL rule (spec.openclaw.host requires spec.openclaw.tlsSecretName: without TLS the gateway token and the Control UI would travel over plain HTTP)" \
+  # derivation has a line to prove itself with. trustedProxies stays, so the
+  # other host rule has nothing to say; the next case is the mirror image.
+  workload_admission_case "Workload with spec.openclaw.host ${oc_host} and no tlsSecretName (trustedProxies kept) is refused by the XRD's CEL rule (spec.openclaw.host requires spec.openclaw.tlsSecretName: without TLS the gateway token and the Control UI would travel over plain HTTP)" \
     'spec\.openclaw\.host requires spec\.openclaw\.tlsSecretName' "$fx/workload-openclaw.yaml" '^    # tlsSecretName removed$' \
     -e 's/^    tlsSecretName: .*$/    # tlsSecretName removed/'
+  workload_admission_case "Workload with spec.openclaw.host ${oc_host} and no trustedProxies (tlsSecretName kept) is refused by the XRD's CEL rule (spec.openclaw.host requires spec.openclaw.trustedProxies: the Gateway refuses requests through an ingress controller it does not trust)" \
+    'spec\.openclaw\.host requires spec\.openclaw\.trustedProxies' "$fx/workload-openclaw.yaml" '^    # trustedProxies removed$' \
+    -e 's/^    trustedProxies: .*$/    # trustedProxies removed/'
+  # An image that is set must not be empty: the default only fills in an
+  # absent field, so "" would reach the template. The schema's minLength
+  # refuses it and the API server names the field and the length.
+  workload_admission_case "Workload with spec.openclaw.image \"\" is refused by the schema (minLength 1: the default fills in an absent image, not an empty one)" \
+    'spec\.openclaw\.image.*at least 1 chars long' "$fx/workload-openclaw.yaml" '^    image: ""$' \
+    -e 's/^  openclaw:$/&\n    image: ""/'
   # The pinned Gateway image is the XRD's default for spec.openclaw.image. It
   # is read here from the CRD Crossplane generated from the applied XRD and
   # compared with the Deployment below, so the tag is written in the XRD only.
@@ -1744,12 +1769,14 @@ workload_probe() {
     _ "$BIN/kubectl" "$KC" "$ns_o" "${xr_o}-config" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
   # openclaw.json is parsed, not grepped (workload_openclaw_gateway). On a
   # FAIL the line that was read is printed: it is configuration, not a secret.
-  oc_want="lan|18789|token|[\"https://${oc_host}\"]"
-  check "openclaw.json in ConfigMap ${xr_o}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token and gateway.controlUi.allowedOrigins [\"https://${oc_host}\"] (the endpoint, the one origin the Control UI is allowed from)" \
+  # trustedProxies is the fixture's list (oc_proxies), written because a host
+  # is set: the ingress controller the Gateway is asked to trust.
+  oc_want="lan|18789|token|[\"https://${oc_host}\"]|${oc_proxies}"
+  check "openclaw.json in ConfigMap ${xr_o}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token, gateway.controlUi.allowedOrigins [\"https://${oc_host}\"] (the endpoint, the one origin the Control UI is allowed from) and gateway.trustedProxies ${oc_proxies} (spec.openclaw.trustedProxies, written because host is set)" \
     wait_until 60 workload_openclaw_gateway_is "$ns_o" "${xr_o}-config" "$oc_want"
   if [ "${_check_ok}" != 1 ]; then
     msg="$(workload_openclaw_gateway "$ns_o" "${xr_o}-config")" || msg=""
-    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
+    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins|trustedProxies: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
   fi
   check "provider-kubernetes applied the OpenClaw Deployment, Service, PVC, ConfigMap and Ingress into namespace ${ns_o} on the plane (replicas 1, strategy Recreate, pod fsGroup 1000, only init container init-config at busybox:1.38, only container gateway at the CRD's default image)" \
     wait_until 120 bash -c '
@@ -1770,6 +1797,26 @@ workload_probe() {
   check "OpenClaw init container init-config has runAsNonRoot=true, runAsUser=1000, runAsGroup=1000, allowPrivilegeEscalation=false, readOnlyRootFilesystem=true, capabilities drop exactly ALL and no add" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{range .spec.template.spec.initContainers[?(@.name==\"init-config\")]}{.securityContext.runAsNonRoot}|{.securityContext.runAsUser}|{.securityContext.runAsGroup}|{.securityContext.allowPrivilegeEscalation}|{.securityContext.readOnlyRootFilesystem}|{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "true|1000|1000|false|true|ALL|" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  # The state volume: the Gateway gets a child directory of it, not its root.
+  # With fsGroup the root of a block volume is group-writable and the Gateway
+  # refuses to start under it (seen on DOKS on 2026-12-05), so init-config
+  # mounts the whole volume, makes home in it with mode 0700 and seeds the two
+  # files there, and gateway mounts that child alone. The earlier checks hold
+  # each to one container, hence index 0; an absent subPath reads as the empty
+  # string. Rendered fields only: neither container has run here.
+  check "OpenClaw volume openclaw-home is mounted whole at /state-volume in init container init-config and with subPath home at /home/node/.openclaw in container gateway, which still mounts tmp-volume at /tmp with subPath gateway-tmp" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{.spec.template.spec.initContainers[0].volumeMounts[?(@.name==\"openclaw-home\")].mountPath}|{.spec.template.spec.initContainers[0].volumeMounts[?(@.name==\"openclaw-home\")].subPath}|{.spec.template.spec.containers[0].volumeMounts[?(@.name==\"openclaw-home\")].mountPath}|{.spec.template.spec.containers[0].volumeMounts[?(@.name==\"openclaw-home\")].subPath}|{.spec.template.spec.containers[0].volumeMounts[?(@.name==\"tmp-volume\")].mountPath}|{.spec.template.spec.containers[0].volumeMounts[?(@.name==\"tmp-volume\")].subPath}" 2>/dev/null)" = "/state-volume||/home/node/.openclaw|home|/tmp|gateway-tmp" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  # Fixed strings of the script, one grep each: the directory and its mode,
+  # and the two seed-if-missing copies into it.
+  check "OpenClaw init container init-config prepares /state-volume/home with mode 0700 and seeds openclaw.json and workspace/AGENTS.md inside it, each only if missing (fixed strings of its script)" \
+    wait_until 60 bash -c '
+      c=$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" -o jsonpath="{.spec.template.spec.initContainers[0].command[*]}" 2>/dev/null) || exit 1
+      printf "%s" "$c" | grep -qF "mkdir -p /state-volume/home && chmod 0700 /state-volume/home" || exit 1
+      printf "%s" "$c" | grep -qF "[ -f /state-volume/home/openclaw.json ] || cp /config/openclaw.json /state-volume/home/openclaw.json" || exit 1
+      printf "%s" "$c" | grep -qF "[ -f /state-volume/home/workspace/AGENTS.md ] || cp /config/AGENTS.md /state-volume/home/workspace/AGENTS.md"' \
     _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
   check "OpenClaw container gateway takes its environment from Secret ${xr_o}-env alone (envFrom) and has the preset's default resources: requests 250m CPU and 512Mi memory, limits 1 CPU and 2Gi memory" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
@@ -1792,15 +1839,20 @@ workload_probe() {
   # allowed origin, reaches the state volume on first boot only. The XRD's
   # rule compares with the stored object, so it can only be shown on an update
   # of an XR that exists: the same server-side dry run as the admission cases,
-  # which is now an update of probe-openclaw and stores nothing. Both cases
-  # keep tlsSecretName, so the host-requires-TLS rule has nothing to say (a
-  # tlsSecretName without host is allowed) and the refusal is this rule's.
+  # which is now an update of probe-openclaw and stores nothing. Both host
+  # cases keep tlsSecretName and trustedProxies, so the two host-requires
+  # rules have nothing to say (either field without host is allowed) and the
+  # refusal is this rule's.
   workload_admission_case "an update of Workload ${xr_o} that changes spec.openclaw.host to openclaw2.probe.invalid is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
     "$oc_fixed" "$fx/workload-openclaw.yaml" '^    host: openclaw2\.probe\.invalid$' -e 's/^    host: .*$/    host: openclaw2.probe.invalid/'
-  workload_admission_case "an update of Workload ${xr_o} that removes spec.openclaw.host (tlsSecretName kept) is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
+  workload_admission_case "an update of Workload ${xr_o} that removes spec.openclaw.host (tlsSecretName and trustedProxies kept) is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
     "$oc_fixed" "$fx/workload-openclaw.yaml" '^    # host removed$' -e 's/^    host: .*$/    # host removed/'
-  check "Workload ${xr_o} still has spec.openclaw.host ${oc_host} after the two refused updates" \
-    workload_jsonpath_is "$ns" "$xr_o" '{.spec.openclaw.host}' "$oc_host"
+  # trustedProxies is fixed for the same reason: the list is seeded with the
+  # same file. Another range in its place, everything else as applied.
+  workload_admission_case "an update of Workload ${xr_o} that changes spec.openclaw.trustedProxies to [10.245.0.0/16] is refused by the XRD's CEL transition rule (spec.openclaw.trustedProxies cannot be changed after creation)" \
+    "$oc_proxies_fixed" "$fx/workload-openclaw.yaml" '^    trustedProxies: \[10\.245\.0\.0/16\]$' -e 's|^    trustedProxies: .*$|    trustedProxies: [10.245.0.0/16]|'
+  check "Workload ${xr_o} still has spec.openclaw.host ${oc_host} and spec.openclaw.trustedProxies ${oc_proxies} after the three refused updates" \
+    workload_jsonpath_is "$ns" "$xr_o" '{.spec.openclaw.host}|{.spec.openclaw.trustedProxies}' "${oc_host}|${oc_proxies}"
 
   # 3c. openclaw preset without a host, the smallest Workload the preset
   # admits: no Ingress, so six Objects, the in-cluster Service URL as the
@@ -1824,24 +1876,28 @@ workload_probe() {
       "$1" --kubeconfig "$2" -n "$3" get "deployment/$4" "service/$4" >/dev/null 2>&1 || exit 1
       i=$("$1" --kubeconfig "$2" -n "$3" get ingress -o name 2>/dev/null) || exit 1
       [ -z "$i" ]' _ "$BIN/kubectl" "$KC" "$ns_om" "$xr_om"
-  # An absent allowedOrigins reads as the empty string after the last
-  # separator (workload_openclaw_gateway).
-  oc_want="lan|18789|token|"
-  check "openclaw.json in ConfigMap ${xr_om}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token and no gateway.controlUi.allowedOrigins (no host, so no origin to allow)" \
+  # An absent allowedOrigins and an absent trustedProxies each read as the
+  # empty string after their separator (workload_openclaw_gateway).
+  oc_want="lan|18789|token||"
+  check "openclaw.json in ConfigMap ${xr_om}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token, no gateway.controlUi.allowedOrigins (no host, so no origin to allow) and no gateway.trustedProxies (no Ingress, so no proxy to trust)" \
     wait_until 60 workload_openclaw_gateway_is "$ns_om" "${xr_om}-config" "$oc_want"
   if [ "${_check_ok}" != 1 ]; then
     msg="$(workload_openclaw_gateway "$ns_om" "${xr_om}-config")" || msg=""
-    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
+    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins|trustedProxies: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
   fi
   check "OpenClaw container gateway of ${xr_om} has memory request and limit 768Mi (spec.openclaw.resources.memory, used as both) and the preset's default CPU, request 250m under limit 1" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.resources.requests.cpu}|{.resources.requests.memory}|{.resources.limits.cpu}|{.resources.limits.memory}{end}" 2>/dev/null)" = "250m|768Mi|1|768Mi" ]' \
     _ "$BIN/kubectl" "$KC" "$ns_om" "$xr_om"
   # The third way to change a host: setting one on a Workload created without.
-  # With tlsSecretName, so again only the transition rule can refuse it.
-  workload_admission_case "an update of Workload ${xr_om} that adds spec.openclaw.host added.probe.invalid with tlsSecretName probe-tls is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
+  # With tlsSecretName and trustedProxies, so neither host-requires rule can
+  # refuse it. The API server answers with both transition messages here (the
+  # list is new too, read on 2026-12-05) and the case asks for the host one;
+  # no added host is refused by that rule alone, since without the list the
+  # host-requires-trustedProxies rule answers as well.
+  workload_admission_case "an update of Workload ${xr_om} that adds spec.openclaw.host added.probe.invalid with tlsSecretName probe-tls and trustedProxies ${oc_proxies} is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
     "$oc_fixed" "$fx/workload-openclaw-min.yaml" '^    host: added\.probe\.invalid$' \
-    -e 's/^  openclaw:$/&\n    host: added.probe.invalid\n    tlsSecretName: probe-tls/'
+    -e 's/^  openclaw:$/&\n    host: added.probe.invalid\n    tlsSecretName: probe-tls\n    trustedProxies: [10.244.0.0\/16]/'
 
   # 4. helm preset: the render is checked on the composed Release's spec; the
   # install is opt-in (provider-helm fetches the chart from the internet and

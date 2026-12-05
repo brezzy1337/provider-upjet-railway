@@ -586,13 +586,22 @@ spec:
           {{- if and $host (not $tls) }}
           {{- fail "spec.openclaw.host is set without spec.openclaw.tlsSecretName; the gateway token and the Control UI would travel over plain HTTP, so set tlsSecretName or leave host unset" }}
           {{- end }}
+          {{- /* With a host the Gateway sits behind an ingress controller, which
+                 adds forwarded-client headers. The Gateway answers 403 to such
+                 requests unless the proxy is in gateway.trustedProxies (seen on
+                 DOKS on 2026-12-05), so the XRD requires the list with host; the
+                 fail repeats that rule. Without a host the list is not written. */}}
+          {{- $proxies := dig "trustedProxies" (list) $oc }}
+          {{- if and $host (not $proxies) }}
+          {{- fail "spec.openclaw.host is set without spec.openclaw.trustedProxies; the Gateway would refuse every request through the Ingress, so list the ingress controller's addresses or leave host unset" }}
+          {{- end }}
           {{- if $host }}
           {{- $endpoint = printf "https://%s" $host }}
           {{- else }}
           {{- $endpoint = printf "http://%s.%s.svc:18789" $name $ns }}
           {{- end }}
-          {{- /* openclaw.json is OpenClaw's own Kubernetes config with two
-                 changes. bind is "lan", not "loopback": the Gateway is reached
+          {{- /* openclaw.json is OpenClaw's own Kubernetes config with three
+                 changes (the third, trustedProxies, is explained above). bind is "lan", not "loopback": the Gateway is reached
                  through the Service, not a port-forward. With a host, the
                  endpoint (https://<host>) is the one origin the Control UI may
                  be opened from. Built as a dict and rendered with toPrettyJson,
@@ -602,6 +611,9 @@ spec:
           {{- $_ := set $controlUi "allowedOrigins" (list $endpoint) }}
           {{- end }}
           {{- $gateway := dict "mode" "local" "bind" "lan" "port" 18789 "auth" (dict "mode" "token") "controlUi" $controlUi }}
+          {{- if $host }}
+          {{- $_ := set $gateway "trustedProxies" $proxies }}
+          {{- end }}
           {{- $workspace := "~/.openclaw/workspace" }}
           {{- $agents := dict "defaults" (dict "workspace" $workspace) "entries" (dict "default" (dict "name" "OpenClaw Assistant" "workspace" $workspace)) }}
           {{- $config := dict "gateway" $gateway "agents" $agents "cron" (dict "enabled" false) }}
@@ -784,12 +796,19 @@ spec:
                         - -c
                         - |
                           set -eu
+                          # Not in OpenClaw's manifest: the Gateway gets a child directory of
+                          # the volume, not its root. With fsGroup a block volume's root is
+                          # root-owned and group-writable, and the Gateway refuses to start
+                          # under such a directory ("group/world writable without sticky
+                          # protection", seen on DOKS on 2026-12-05). The child is owned by
+                          # UID 1000 and closed to group and others.
+                          mkdir -p /state-volume/home && chmod 0700 /state-volume/home || { echo "init-config: cannot prepare the state directory; ensure the state volume is writable by UID 1000" >&2; exit 1; }
                           # Seed-if-missing: the PVC copy owns config after first boot so edits made
                           # through OpenClaw (onboard, channels add, doctor --fix, Control UI) survive
                           # restarts. ConfigMap edits need an explicit reseed (see docs/install/kubernetes.md).
-                          [ -f /home/node/.openclaw/openclaw.json ] || cp /config/openclaw.json /home/node/.openclaw/openclaw.json
-                          mkdir -p /home/node/.openclaw/workspace
-                          [ -f /home/node/.openclaw/workspace/AGENTS.md ] || cp /config/AGENTS.md /home/node/.openclaw/workspace/AGENTS.md
+                          [ -f /state-volume/home/openclaw.json ] || cp /config/openclaw.json /state-volume/home/openclaw.json
+                          mkdir -p /state-volume/home/workspace
+                          [ -f /state-volume/home/workspace/AGENTS.md ] || cp /config/AGENTS.md /state-volume/home/workspace/AGENTS.md
                           # fsGroup leaves the root-owned emptyDir non-sticky. Mount an owned
                           # sticky child at /tmp so the unsafe volume root is not an ancestor.
                           mkdir -p /tmp-volume/gateway-tmp && chmod 1777 /tmp-volume/gateway-tmp || { echo "init-config: cannot prepare sticky-protected /tmp; ensure tmp-volume is writable by UID 1000" >&2; exit 1; }
@@ -817,7 +836,7 @@ spec:
                             cpu: 100m
                         volumeMounts:
                         - name: openclaw-home
-                          mountPath: /home/node/.openclaw
+                          mountPath: /state-volume
                         - name: config
                           mountPath: /config
                         - name: tmp-volume
@@ -891,6 +910,7 @@ spec:
                         volumeMounts:
                         - name: openclaw-home
                           mountPath: /home/node/.openclaw
+                          subPath: home
                         - name: tmp-volume
                           mountPath: /tmp
                           subPath: gateway-tmp

@@ -112,6 +112,12 @@ spec:
             # stays allowed and is ignored.
             - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.tlsSecretName)"
               message: "spec.openclaw.host requires spec.openclaw.tlsSecretName (without TLS the gateway token and the Control UI would travel over plain HTTP); set tlsSecretName, or leave host unset and reach the Gateway inside the cluster"
+            # An openclaw Ingress needs its proxy named: the Gateway refuses
+            # requests that carry forwarded-client headers from a proxy outside
+            # gateway.trustedProxies, so a host without the list would render an
+            # endpoint that answers 403 to everything except /healthz.
+            - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.trustedProxies)"
+              message: "spec.openclaw.host requires spec.openclaw.trustedProxies (the Gateway refuses requests through an ingress controller it does not trust); list the ingress controller's pod addresses or the cluster's pod range, or leave host unset"
             properties:
               clusterRef:
                 type: object
@@ -251,15 +257,21 @@ spec:
                 # move status.endpoint and the Ingress while the Gateway on the
                 # volume still allowed the old origin. An absent host compares as
                 # the empty string, which the host pattern cannot match.
+                # trustedProxies is fixed for the same reason (it is seeded with
+                # the same file); an absent list compares as the empty list, which
+                # minItems forbids.
                 x-kubernetes-validations:
                 - rule: "(has(oldSelf.host) ? oldSelf.host : '') == (has(self.host) ? self.host : '')"
                   message: "spec.openclaw.host cannot be changed after creation: the Control UI's allowed origin is written to the state volume on first boot only; recreate the Workload, or keep the host"
+                - rule: "(has(oldSelf.trustedProxies) ? oldSelf.trustedProxies : []) == (has(self.trustedProxies) ? self.trustedProxies : [])"
+                  message: "spec.openclaw.trustedProxies cannot be changed after creation: the list is written to the state volume on first boot only; recreate the Workload, or keep the list"
                 properties:
                   image:
                     type: string
                     description: >-
                       Container image of the Gateway. The default is the pinned OpenClaw release; a
                       newer tag is a deliberate bump, not a floating default.
+                    minLength: 1
                     default: ghcr.io/openclaw/openclaw:2026.11.10-slim
                   volumeSize:
                     type: string
@@ -323,6 +335,25 @@ spec:
                       certificate is not assumed. Allowed and ignored without host.
                     pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
                     maxLength: 63
+                  trustedProxies:
+                    type: array
+                    description: >-
+                      Addresses or CIDR ranges of the ingress controller's pods, written to
+                      gateway.trustedProxies in openclaw.json. Required when host is set (a CEL
+                      rule): requests through an Ingress carry forwarded-client headers, and the
+                      Gateway answers 403 "Proxy client attribution is required" to such requests
+                      from a proxy it does not trust (seen on DOKS on 2026-12-05). Keep it narrow:
+                      a listed proxy may state who the client is. The cluster's pod range works
+                      (on DigitalOcean, the cluster subnet) and trusts every pod in the cluster; a
+                      range that holds only the ingress controller is better where the cluster
+                      has one. Fixed at creation, like host. Allowed and ignored without host.
+                    minItems: 1
+                    maxItems: 8
+                    x-kubernetes-list-type: set
+                    items:
+                      type: string
+                      maxLength: 49
+                      pattern: '^(([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?|[0-9a-fA-F]*:[0-9a-fA-F:]*(/[0-9]{1,3})?)$'
                   resources:
                     type: object
                     description: >-

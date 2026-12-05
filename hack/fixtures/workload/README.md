@@ -16,8 +16,8 @@ belongs on a plane that users apply Workloads to (see the `local` ProviderConfig
 | `workload-manifests-hostpath.yaml` | Negative: `Workload` `probe-hostpath` with a `v1 Pod` mounting a `hostPath` volume. Applied for real; the template must `fail` and apply nothing. |
 | `workload-hermes.yaml`             | `Workload` `probe-hermes`, `preset: hermes`, `targetNamespace: workload-hermes`, `secretRef hermes-probe-env`, `host hermes.probe.invalid`. |
 | `secret-openclaw-env.yaml`         | Secret `openclaw-probe-env` in `workload-probe` with two **fake** keys (`OPENCLAW_GATEWAY_TOKEN`, `ANTHROPIC_API_KEY`); the openclaw preset copies it. |
-| `workload-openclaw.yaml`           | `Workload` `probe-openclaw`, `preset: openclaw`, `targetNamespace: workload-openclaw`, `secretRef openclaw-probe-env`, `host openclaw.probe.invalid`, `tlsSecretName probe-tls`, no `image` (so the XRD's default). |
-| `workload-openclaw-min.yaml`       | `Workload` `probe-openclaw-min`, `preset: openclaw`, `targetNamespace: workload-openclaw-min`, `secretRef openclaw-probe-env`, no `host` (so no Ingress), `resources.memory 768Mi`, no `image`. |
+| `workload-openclaw.yaml`           | `Workload` `probe-openclaw`, `preset: openclaw`, `targetNamespace: workload-openclaw`, `secretRef openclaw-probe-env`, `host openclaw.probe.invalid`, `tlsSecretName probe-tls`, `trustedProxies [10.244.0.0/16]` (an example range that stands for the target cluster's pod range), no `image` (so the XRD's default). |
+| `workload-openclaw-min.yaml`       | `Workload` `probe-openclaw-min`, `preset: openclaw`, `targetNamespace: workload-openclaw-min`, `secretRef openclaw-probe-env`, no `host` (so no Ingress) and no `trustedProxies`, `resources.memory 768Mi`, no `image`. |
 | `workload-publish.yaml`            | `Workload` `probe-publish`, `preset: hermes`, `targetNamespace: workload-publish`, `host hermes.probe.invalid`, `tlsSecretName probe-tls`, `spec.publish.railway.targetRef.name probe-website`, no `variableName` (so `PROBE_PUBLISH_ENDPOINT`). |
 | `railwaypublishtarget.yaml`        | `RailwayPublishTarget` `probe-website` (cluster-scoped): **fake UUID** `serviceId` and `environmentId`, `variableNames [PROBE_PUBLISH_ENDPOINT]`, `allowedNamespaces [workload-probe]`. |
 | `railwaypublishtarget-closed.yaml` | `RailwayPublishTarget` `probe-closed`: the same IDs and variable, `allowedNamespaces [workload-probe-elsewhere]` (a namespace that does not exist), for the "namespace not listed" refusal. |
@@ -82,10 +82,13 @@ fixture and its variants cannot drift apart. The headers of `workload-publish.ya
 `workload-openclaw-min.yaml` say which lines the expressions rely on (the metadata `name` line,
 `targetNamespace`, `host`, `tlsSecretName`, the one-line `targetRef: {name: ...}`, the publish
 block last in the file, `variableNames` on one line; for openclaw the `preset` line, the
-`openclaw:` line with its block last in the file, `host` and `tlsSecretName`; for the minimal
-openclaw fixture the `openclaw:` line). A case that cannot be derived because a layout changed is
-a FAIL that says so, never a silent pass. The openclaw cases that take a line away replace it with
-a comment line instead of deleting it, so the derivation can be checked on the result.
+`openclaw:` line with its block last in the file, `host`, `tlsSecretName` and `trustedProxies`
+with its list on that one line; for the minimal openclaw fixture the `openclaw:` line). A case
+that cannot be derived because a layout changed is a FAIL that says so, never a silent pass. The
+openclaw cases that take a line away to show a rule replace it with a comment line instead of
+deleting it, so the derivation can be checked on the result. After a FAIL of a derived case
+`verify` repeats the dry run and prints the API server's answer on one line, so the output says
+whether the case was admitted or refused for another reason.
 
 ## What `verify` does with it (`workload_probe`)
 
@@ -139,14 +142,21 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    Deployment's `Available` condition, which cannot be `True` without nodes); and for
    `status.endpoint` to be `http://hermes.probe.invalid` (the fixture sets `host` and no
    `tlsSecretName`, so the Ingress serves plain HTTP and the endpoint says so).
-4. **openclaw preset.** 32 check lines. Admission first, five server-side dry runs of
+4. **openclaw preset.** 37 check lines (29 for `probe-openclaw`, 8 for `probe-openclaw-min`).
+   Admission first, seven server-side dry runs of
    `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
    a create): without its `openclaw` block (refused with `spec.openclaw is required when preset is
-   openclaw and not allowed otherwise`); with the block renamed `hermes` (the refusal must carry
+   openclaw and not allowed otherwise`); with the block renamed `hermes` and its `trustedProxies`
+   line dropped, a field the hermes block does not have and the API server would reject as unknown
+   before any rule ran (the refusal must carry
    `spec.hermes is required when preset is hermes and not allowed otherwise`); with a `publish`
    block (`targetRef: {name: probe-website}`) appended (`spec.publish requires the hermes preset`);
    with `host: "u:p@evil.example"` (the refusal must name `spec.openclaw.host`); without its
-   `tlsSecretName` line (`spec.openclaw.host requires spec.openclaw.tlsSecretName`). Then the
+   `tlsSecretName` line, `trustedProxies` kept (`spec.openclaw.host requires
+   spec.openclaw.tlsSecretName`); without its `trustedProxies` line, `tlsSecretName` kept
+   (`spec.openclaw.host requires spec.openclaw.trustedProxies`); with `image: ""` added (the
+   schema's `minLength`; the refusal must name `spec.openclaw.image` and say `at least 1 chars
+   long`). Then the
    default of `spec.openclaw.image` is read from
    the applied CRD `workloads.platform.railway.crossplane.io` and must be a tagged image other than
    `:latest`; the Deployment is compared with that value, so the pinned tag is written in the XRD
@@ -158,8 +168,9 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `workload-probe/openclaw-probe-env` and to be exactly `ANTHROPIC_API_KEY`,
    `OPENCLAW_GATEWAY_TOKEN`; for ConfigMap `probe-openclaw-config` to hold exactly the keys
    `AGENTS.md` and `openclaw.json`, and for `openclaw.json` to parse as JSON with `gateway.bind
-   lan`, `gateway.port 18789`, `gateway.auth.mode token` and `gateway.controlUi.allowedOrigins
-   ["https://openclaw.probe.invalid"]`. The harness needs no JSON tool for that: the text is placed
+   lan`, `gateway.port 18789`, `gateway.auth.mode token`, `gateway.controlUi.allowedOrigins
+   ["https://openclaw.probe.invalid"]` and `gateway.trustedProxies ["10.244.0.0/16"]` (the
+   fixture's list). The harness needs no JSON tool for that: the text is placed
    as a field of a throwaway document and read back with `kubectl create --dry-run=client -o
    jsonpath`, which sends nothing and fails on text that is not JSON (`workload_openclaw_gateway`).
    Then `deployment/probe-openclaw` with `replicas 1`, strategy `Recreate`, Pod `fsGroup 1000`,
@@ -168,7 +179,12 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    true`, `runAsUser: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
    `capabilities.drop: [ALL]` and no `add`; on `init-config`, `runAsNonRoot: true`, `runAsUser:
    1000`, `runAsGroup: 1000`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
-   `capabilities.drop: [ALL]` and no `add`; on `gateway` again, `envFrom` the Secret
+   `capabilities.drop: [ALL]` and no `add`; the volume `openclaw-home` mounted at `/state-volume`
+   with no `subPath` in `init-config` and at `/home/node/.openclaw` with `subPath: home` in
+   `gateway`, which also mounts `tmp-volume` at `/tmp` with `subPath: gateway-tmp`; three fixed
+   strings of the `init-config` script, `mkdir -p /state-volume/home && chmod 0700
+   /state-volume/home` and the two seed-if-missing copies of `openclaw.json` and
+   `workspace/AGENTS.md` into `/state-volume/home`; on `gateway` again, `envFrom` the Secret
    `probe-openclaw-env` and nothing
    else, requests `250m`/`512Mi` and limits `1`/`2Gi` (the fixture sets no `resources`);
    `service/probe-openclaw` with port and targetPort `18789`; `ingress/probe-openclaw` with the
@@ -177,13 +193,16 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    seven Objects `Synced=True`, `deployment` `Ready=False` (no nodes) and the other six
    `Ready=True`.
 
-   **Host fixed at creation.** The XRD's transition rule compares with the stored object, so it
-   is tried on the applied XR: two more server-side dry runs of `workload-openclaw.yaml`, now
-   updates of `probe-openclaw`, one with `host: openclaw2.probe.invalid` and one without its
-   `host` line. Both keep `tlsSecretName` (allowed without `host`), so only the transition rule
-   can refuse them, and both refusals must carry `spec.openclaw.host cannot be changed after
-   creation`. A dry run stores nothing; one more line reads `spec.openclaw.host` back and requires
-   `openclaw.probe.invalid`.
+   **Host and trustedProxies fixed at creation.** The XRD's two transition rules compare with the
+   stored object, so they are tried on the applied XR: three more server-side dry runs of
+   `workload-openclaw.yaml`, now updates of `probe-openclaw`. One has `host:
+   openclaw2.probe.invalid` and one is without its `host` line; both keep `tlsSecretName` and
+   `trustedProxies` (each allowed without `host`), so only the host transition rule can refuse
+   them, and both refusals must carry `spec.openclaw.host cannot be changed after creation`. The
+   third has `trustedProxies: [10.245.0.0/16]` and must be refused with
+   `spec.openclaw.trustedProxies cannot be changed after creation`. A dry run stores nothing; one
+   more line reads `spec.openclaw.host` and `spec.openclaw.trustedProxies` back and requires
+   `openclaw.probe.invalid` and `["10.244.0.0/16"]`.
 
    **Without a host.** Applies `workload-openclaw-min.yaml` and waits for exactly the six Objects
    `namespace`, `secret`, `config`, `pvc`, `deployment`, `service` (no `ingress`); for the XR to be
@@ -192,11 +211,14 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    workload-openclaw-min`; for `deployment/probe-openclaw-min` and `service/probe-openclaw-min` to
    exist in `workload-openclaw-min` while listing its Ingresses succeeds and returns none; for
    `openclaw.json` to parse with `gateway.bind lan`, `gateway.port 18789`, `gateway.auth.mode
-   token` and no `gateway.controlUi.allowedOrigins`; and for the `gateway` container to have
+   token`, no `gateway.controlUi.allowedOrigins` and no `gateway.trustedProxies`; and for the
+   `gateway` container to have
    memory request and limit `768Mi` (the fixture's `resources.memory`) with the default CPU,
-   request `250m` and limit `1`. Last, a third update dry run: the fixture with `host:
-   added.probe.invalid` and `tlsSecretName: probe-tls` inserted must be refused with the same
-   transition message.
+   request `250m` and limit `1`. Last, one more update dry run: the fixture with `host:
+   added.probe.invalid`, `tlsSecretName: probe-tls` and `trustedProxies: [10.244.0.0/16]` inserted
+   must be refused with the host transition message. The API server answers this one with both
+   transition messages (the list is new as well); a host cannot be added in a way that only its
+   own rule refuses, since without the list the host-requires-trustedProxies rule answers too.
 5. **helm preset.** Applies `workload-helm.yaml` and reads the composed Release's spec:
    `chart.name ingress-nginx`, `chart.version 4.13.0`, `chart.repository
    https://kubernetes.github.io/ingress-nginx`, `namespace workload-helm`, `providerConfigRef
@@ -282,13 +304,14 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       the second XR is `Synced=False`, and the Secret and the Variable still carry
       `crossplane.io/composite=probe-publish`. Deletes the second XR, waits for its Objects and
       namespace to go, and checks the first pair once more.
-   8. **Removal.** Applies the fixture without its `publish` block and waits 120 s for no Secret
-      and no Variable labelled with the XR, empty `status.publish`, `status.publishedVariable` and
-      `status.publishedValue`, and `Published=False` with reason `NotRequested`.
-   9. **Teardown,** on every path out of the round trip (a failed setup step ends it early):
-      deletes both XRs and requires their composed resources and target namespaces to be gone
-      (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
-      cluster-scoped targets by name and requires them gone. Nothing else would remove them.
+   - **Removal** (after sub-step 7). Applies the fixture without its `publish` block and waits
+     120 s for no Secret and no Variable labelled with the XR, empty `status.publish`,
+     `status.publishedVariable` and `status.publishedValue`, and `Published=False` with reason
+     `NotRequested`.
+   - **Teardown of the round trip,** on every path out of it (a failed setup step ends it early):
+     deletes both XRs and requires their composed resources and target namespaces to be gone
+     (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
+     cluster-scoped targets by name and requires them gone. Nothing else would remove them.
 8. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
    `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
    here, it was first asked for in step 5) and waits up to 300 s, for those five and for
@@ -340,7 +363,11 @@ What was run: on 2026-12-04, with the documented fake tokens given to both `up` 
 including the `<readable>-<hash>` names, the `status.publishedValue` checks and the hand edit of
 the frozen Secret. Without the token variables step 6 passes and step 7 prints its SKIP line.
 
-On 2026-12-05 the openclaw step passed on a plane booted with the fake tokens: 223 PASS, 0 FAIL, 2 SKIP (210 plus 13 new check lines; the two skips are the opt-in live round trips).
+On 2026-12-05 the openclaw step, with the checks added after the run on a real cluster, passed on a
+plane booted with the fake tokens: 228 PASS, 0 FAIL, 2 SKIP for the whole of `verify` (the two skips are the opt-in
+live round trips). The preset also ran on a real DOKS cluster on 2026-12-05; what that run showed
+is under
+[What is proven for openclaw](../../../docs/platform/workload.md#what-is-proven-for-openclaw).
 
 Both comparisons are made inside the shell, so the value is never an argument of a process.
 Otherwise the round trip is one SKIP line that says which condition failed; the admission cases of
@@ -359,15 +386,21 @@ provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
 is set without `tlsSecretName`, hermes only); deletion cascades. For the openclaw preset: the API
-server refuses the five malformed creates of step 4 and the three updates that change, remove or
-add `host` on an existing Workload; the seven objects are rendered and applied with the names,
+server refuses the seven malformed creates of step 4 (among them a `host` without
+`trustedProxies` and an empty `image`), the three updates that change, remove or add `host` on an
+existing Workload and the one that changes `trustedProxies`; the seven objects are rendered and
+applied with the names,
 the image the XRD defaults to, the single-replica `Recreate` Deployment, the uid-1000,
 read-only-root, drop-`ALL` security context on both the `gateway` and the `init-config`
-container, the copied env Secret taken with `envFrom`, the default resources, the seeded
-`openclaw.json` (bind, port, auth mode, the one allowed origin) and the Ingress with TLS and the
+container, the state volume mounted whole in `init-config` and by its `home` child in `gateway`,
+an init script that makes that child with mode 0700 and seeds into it,
+the copied env Secret taken with `envFrom`, the default resources, the seeded
+`openclaw.json` (bind, port, auth mode, the one allowed origin, the trusted proxies) and the
+Ingress with TLS and the
 two timeout annotations; `status.endpoint` is `https://<host>` when `host` and `tlsSecretName`
 are set; without `host`, six objects and no Ingress, the in-cluster Service URL as
-`status.endpoint`, no allowed origin in `openclaw.json`, and a `resources.memory` used as both
+`status.endpoint`, no allowed origin and no trusted proxy in `openclaw.json`, and a
+`resources.memory` used as both
 request and limit beside the default CPU. For publishing, behind the gate: the API server
 refuses the ten malformed cases (these on any plane); a Workload publishes only through a target
 that exists and lists its namespace and its variable, and says why not in `status.publish`
@@ -405,15 +438,22 @@ vars is a question for a real cluster (a `KubernetesCluster` on DigitalOcean), n
 The same holds for `probe-openclaw`: its Deployment never becomes available and the Workload never
 reaches `Ready`, so nothing here shows that the Gateway starts (the init container's seeding, uid
 1000 on a read-only root, `busybox:1.38` running its script under the init container's security
-context, the pinned image being pullable), that its probes pass, that the Control UI opens through
-the Ingress from the allowed origin, or that the two nginx annotations are what a WebSocket needs.
-Not exercised for openclaw either: an explicit `image`, `resources.cpu`, `volumeSize`,
-`storageClassName` or `ingressClassName`, the PVC's fields, the container's command, env, probes
-and mounts, the init container's script, a `tlsSecretName` without `host` (admitted and ignored),
-and the two `fail` guards of the template (an empty `image`; a `host` without `tlsSecretName`),
-which the API server's default and CEL rule keep out of reach. The host rule is shown by dry-run
-updates only: no real update was attempted, and whether a delete and re-create with another host
-behaves is a question for a real cluster.
+context, the mode and owner the `home` directory really gets on a volume, the pinned image being
+pullable), that its probes pass, that the Control UI opens through the Ingress from the allowed
+origin, that the Gateway accepts a request from a listed proxy and refuses one from another, or
+that the two nginx annotations are what a WebSocket needs. Those are questions for a real
+cluster; what the run on DOKS of 2026-12-05 answered is under
+[What is proven for openclaw](../../../docs/platform/workload.md#what-is-proven-for-openclaw).
+Not exercised for openclaw either: an explicit non-empty `image`, `resources.cpu`, `volumeSize`,
+`storageClassName` or `ingressClassName`, the PVC's fields, the container's command, env and
+probes, its mounts other than the state volume and `/tmp`, the init container's script beyond
+the three fixed strings of step 4, a `tlsSecretName` or a `trustedProxies` without `host`
+(admitted and ignored), a `trustedProxies` list with more than one item, the list's own bounds
+(an empty list, more than eight items, a duplicate, an item that is not an address or a CIDR),
+and the three `fail` guards of the template (an empty `image`; a `host` without `tlsSecretName`;
+a `host` without `trustedProxies`), which the schema and the CEL rules keep out of reach. The
+host and trustedProxies rules are shown by dry-run updates only: no real update was attempted,
+and whether a delete and re-create with another host behaves is a question for a real cluster.
 A real Railway variable being written with the endpoint, and the target service redeploying on a
 change, is the future live-proof step above.
 
