@@ -21,10 +21,10 @@ session. Not proven live: the refresh of the 7-day credentials, a create from sc
 slug, and what DigitalOcean still holds after a delete. The native harness covers the rendering
 only, with a fake token.
 
-The run found a bug in how `latest` was rendered. The fix is in PR #28 (branch
-`fix/live-proof-findings`) and was applied to the live plane by hand for the proof; it reaches the
-Railway image only when the PR is merged and `main` is deployed. This page describes the fixed
-behaviour.
+The run found a bug in how `latest` was rendered. The fix was applied to the live plane by hand
+for the proof. It was then merged as `9153a8d` (PR #28) and deployed to Railway on 2026-12-05
+(deployment `b90be3d3`); the Composition the plane loaded from the image was read back and carries
+it. This page describes the fixed behaviour.
 
 ## Example
 
@@ -90,9 +90,10 @@ DigitalOcean refused each time (`422 validation error: invalid version slug`). T
 `Cluster` showed `Synced=False` while the cluster ran and the `KubernetesCluster` stayed Ready. The
 fix (PR #28) was applied by hand to that running cluster: the rendered version became
 `1.37.2-do.0`, the `Cluster` went `Synced=True` and stayed so until it was deleted, and no further
-upgrade call was made. A create from scratch with the fixed Composition and an explicit slug have
-not been run live. Until PR #28 is merged and `main` is deployed, a plane booted from the Railway
-image still has the bug. The full account is in the
+upgrade call was made. The fix was merged as `9153a8d` and deployed the same day (deployment
+`b90be3d3`), so a plane booted from the Railway image has it. No cluster has been created since
+that deploy: a create from scratch with the fixed Composition and an explicit slug have not been
+run live. The full account is in the
 [2026-12-05 report](../reports/2026-12-05.md).
 
 ## Status and readiness

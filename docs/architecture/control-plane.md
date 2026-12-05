@@ -644,14 +644,15 @@ both ProviderConfigs within 11 s, and the cluster's API endpoint stopped answeri
 
 **The version field, and the bug the live run found.** Rendering `forProvider.version: latest` for
 good made the provider ask DigitalOcean for an upgrade to `latest` on every reconcile once the
-cluster existed, and DigitalOcean refused each call. The design decision, in PR #28 (branch
-`fix/live-proof-findings`): the field stays under `forProvider`, and when `spec.version` is unset
+cluster existed, and DigitalOcean refused each call. The design decision, from PR #28 (merged as
+`9153a8d`): the field stays under `forProvider`, and when `spec.version` is unset
 or `latest` the template renders the composed Cluster's observed `status.atProvider.version` as
 soon as there is one, and `latest` only until then; any other slug is rendered as given.
 `initProvider` is not used, because it was tried on the live cluster and the provider's refresh
 then failed. The fix was applied to the live plane by hand and seen working on the running
-cluster; it reaches the Railway image only when the PR is merged and `main` is deployed. The
-contract is in
+cluster. It reached the Railway image with the deploy of `main` `9153a8d` on 2026-12-05
+(deployment `b90be3d3`), and the Composition the plane loaded from the image was read back with
+it. The contract is in
 [The version field](../../cluster/compositions/kubernetescluster/README.md#the-version-field) of
 the Composition README, the full account in the [2026-12-05 report](../reports/2026-12-05.md).
 
@@ -696,39 +697,38 @@ XRD carries eleven CEL rules. Eight sit on `spec`: seven require exactly the blo
 (`hermes`, `helm` or `manifests`), `apiVersion` and `kind` on every manifest item,
 `allowClusterScoped` for a cluster-scoped kind, `url` or `repository` plus `name` for a chart, and
 `version` on a chart, and the eighth allows `publish` only with the `hermes` preset and its `host`
-and `tlsSecretName`. Two sit at the schema root and one on `spec.publish.railway.variableName`;
-they belong to publishing, below. A new preset is a new branch and a new schema block, and the XR
-needs no selector. `manifests` renders a Namespace `Object` plus
-one `Object` per item with the item's `metadata.namespace` overwritten by `targetNamespace`; `helm`
-a Namespace `Object` plus one provider-helm `Release`; `hermes` the Objects for a Namespace, a
-Secret, a PersistentVolumeClaim, a Deployment of `nousresearch/hermes-agent:v0.23.4` running
-`gateway run` with `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
+and `tlsSecretName`. Two sit at the schema root and one on `spec.publish.railway.variableName`; they
+belong to publishing, below. A new preset is a new branch and a new schema block, and the XR needs
+no selector. `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
+`metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
+provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
+Deployment of `nousresearch/hermes-agent:v0.23.4` running `gateway run` with
+`API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
 `HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi) and
 readiness `DeriveFromCelQuery` on the Deployment's `Available` condition
-(`object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')`),
-a Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
+(`object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')`), a
+Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
 `spec.hermes.tlsSecretName` is set. `status.endpoint` is `https://<host>` with a TLS Secret,
 `http://<host>` with `host` alone (the earlier `https://` claim for an untls'd Ingress was wrong),
 and `http://<name>.<targetNamespace>.svc:8642` without a host. The Deployment is hardened for PSA
 `baseline` with `automountServiceAccountToken: false`, pod `seccompProfile: RuntimeDefault`, and
 container `allowPrivilegeEscalation: false`, `capabilities` with `drop: [ALL]` and `add: [CHOWN,
 SETUID, SETGID, DAC_OVERRIDE, FOWNER]`, and `seccompProfile: RuntimeDefault`. The five added
-capabilities are a design decision from the live run of 2026-12-05, in PR #28: the image starts as
-root and drops to the user `hermes`, uid 10000, so with `drop: [ALL]` alone, as first built, the
-pod crash-looped, and the hardening was kept with five capabilities added back rather than
-dropped. The five are the smallest set tried that worked, not a proven minimum. `runAsNonRoot`
-cannot be set with this image, and `readOnlyRootFilesystem` is untested and not set
-([The hermes container's capabilities](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities)
-in the Composition README has the contract, the [2026-12-05 report](../reports/2026-12-05.md) the
-account of the run).
-provider-kubernetes runs
-with `--sanitize-secrets` here, so the `data` of the Secret the `hermes` preset copies is redacted
-from the Object's status ([Tenancy and
+capabilities are a design decision from the live run of 2026-12-05, from PR #28 (merged as `9153a8d`
+and deployed that day): the image starts as root and drops to the user `hermes`, uid 10000, so with
+`drop: [ALL]` alone, as first built, the pod crash-looped, and the hardening was kept with five
+capabilities added back rather than dropped. The five are the smallest set tried that worked, not a
+proven minimum. `runAsNonRoot` cannot be set with this image, and `readOnlyRootFilesystem` is
+untested and not set ([The hermes container's
+capabilities](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities) in
+the Composition README has the contract, the [2026-12-05 report](../reports/2026-12-05.md) the
+account of the run). provider-kubernetes runs with `--sanitize-secrets` here, so the `data` of the
+Secret the `hermes` preset copies is redacted from the Object's status ([Tenancy and
 ordering](../../cluster/compositions/workload/README.md#tenancy-and-ordering)). The hermes Secret
-never passes through the Composition: the `secret` Object has no
-`data`, and provider-kubernetes copies it at reconcile time from the Secret `spec.hermes.secretRef`
-names in the XR's namespace (`spec.references[].patchesFrom`). Status carries `targetNamespace`,
-`providerConfig`, `endpoint` and `objects` from the first reconcile.
+never passes through the Composition: the `secret` Object has no `data`, and provider-kubernetes
+copies it at reconcile time from the Secret `spec.hermes.secretRef` names in the XR's namespace
+(`spec.references[].patchesFrom`). Status carries `targetNamespace`, `providerConfig`, `endpoint`
+and `objects` from the first reconcile.
 
 **Publishing the endpoint to Railway** (Phase 3 item 4; PR #26, redesigned in its fix round and
 merged on 2026-12-04; harness-proven only). The optional `spec.publish.railway` writes the `hermes`
@@ -824,17 +824,17 @@ installing ingress-nginx 4.13.0 was Ready 42 s after it was applied, and Digital
 load balancer IP about 20 s later. The `hermes` preset, with a host, a `tlsSecretName` (a
 self-signed certificate), a 1Gi volume and `resources` of 250m CPU and 512Mi: the Namespace, env
 Secret, PVC (Bound on `do-block-storage`), Service and Ingress were applied; after the capabilities
-fix above, applied to the live plane by hand, the pod ran and the Workload was Ready; through the
-Ingress over HTTPS, `/health` answered 200, `/v1/models` 401 without the bearer key and 200 with it, and plain HTTP 308 to the
-`https` URL. The default `resources` (2 CPU, 4Gi) cannot schedule on an `s-1vcpu-2gb` node (920m
-CPU and about 1.5 GB allocatable). A changed env Secret reached the target cluster 2 to 4.5 minutes
-after it changed on the plane, because provider-kubernetes polls with its watches off, and the pod
-did not restart by itself. Deleting a Workload returns at once and the composed objects go in the
-background (about 70 to 90 s for both Workloads, the namespaces, the PersistentVolume and the load
-balancer included), which is why Workloads are deleted, and their composed objects awaited, before
-the `KubernetesCluster`. Hermes logs at start that its API server is network-accessible and its
-terminal backend is `local` (unsandboxed); recorded on the [Workload](../platform/workload.md)
-page, not acted on.
+fix above, applied to the live plane by hand during the run, the pod ran and the Workload was Ready;
+through the Ingress over HTTPS, `/health` answered 200, `/v1/models` 401 without the bearer key and
+200 with it, and plain HTTP 308 to the `https` URL. The default `resources` (2 CPU, 4Gi) cannot
+schedule on an `s-1vcpu-2gb` node (920m CPU and about 1.5 GB allocatable). A changed env Secret
+reached the target cluster 2 to 4.5 minutes after it changed on the plane, because
+provider-kubernetes polls with its watches off, and the pod did not restart by itself. Deleting a
+Workload returns at once and the composed objects go in the background (about 70 to 90 s for both
+Workloads, the namespaces, the PersistentVolume and the load balancer included), which is why
+Workloads are deleted, and their composed objects awaited, before the `KubernetesCluster`. Hermes
+logs at start that its API server is network-accessible and its terminal backend is `local`
+(unsandboxed); recorded on the [Workload](../platform/workload.md) page, not acted on.
 
 Still to prove live: the `manifests` preset on DOKS, a real model call (the model key was a
 placeholder), `readOnlyRootFilesystem`, and publishing. Publishing needs a real Railway service and environment named

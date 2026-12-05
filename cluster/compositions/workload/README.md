@@ -664,7 +664,10 @@ in the report of [2026-12-05](../../../docs/reports/2026-12-05.md). In short:
   applied to the live plane with `kubectl` (the plane's image still carried the old one), the
   `Workload` became Ready with `status.endpoint` `https://<host>`. Through the Ingress over HTTPS:
   `GET /health` 200, `GET /v1/models` 401 without the bearer key and 200 with it, and plain HTTP
-  answered 308 to the `https` URL. No model call was made (the model key was a placeholder).
+  answered 308 to the `https` URL. No model call was made (the model key was a placeholder). The
+  fix has since been merged as `9153a8d` (PR #28) and deployed on 2026-12-05 (deployment
+  `b90be3d3`); the Composition the plane loaded from the image was read back with the five
+  capabilities, and no Workload has been created from it.
 - **Live, deletion, proven as far as the plane can see**: the behaviour and order described under
   [Tenancy and ordering](#tenancy-and-ordering) (the cluster's own deletion is in
   [`../kubernetescluster/README.md`](../kubernetescluster/README.md)). DigitalOcean's side was not

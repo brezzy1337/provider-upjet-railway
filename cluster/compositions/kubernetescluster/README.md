@@ -258,7 +258,9 @@ error strings in the report of [2026-12-05](../../../docs/reports/2026-12-05.md)
   [`../workload/README.md`](../workload/README.md)).
 - **Live, the version fix, proven on the running cluster only**: the final template was applied to
   the plane with `kubectl` (the plane's image still carried the old Composition); the Cluster then
-  stayed `Synced=True` until it was deleted, with no further upgrade call.
+  stayed `Synced=True` until it was deleted, with no further upgrade call. The fix has since been
+  merged as `9153a8d` (PR #28) and deployed on 2026-12-05 (deployment `b90be3d3`); the Composition
+  the plane loaded from the image was read back with it, and no cluster has been created from it.
 - **Live, deletion, proven as far as the plane can see**: deleting the `KubernetesCluster` removed
   the composed Cluster, the kubeconfig Secret and both ProviderConfigs, and the cluster's API
   endpoint stopped answering. DigitalOcean's side was not checked by the session: leftover load

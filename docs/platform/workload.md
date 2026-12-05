@@ -23,8 +23,9 @@ kinds.
   HTTPS through the Ingress: `/health` returned 200, `/v1/models` returned 401 without the bearer
   key and 200 with it, and plain HTTP was redirected (308) to HTTPS. This needed a fix to the
   container's capabilities, found on that run (see [Security notes](#security-notes-for-hermes)).
-  The fix is in PR #28 (branch `fix/live-proof-findings`) and was applied to the live plane by hand
-  for the proof; it reaches the Railway image only when the PR is merged and `main` is deployed.
+  The fix was applied to the live plane by hand for the proof. It was then merged as `9153a8d`
+  (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`); no Workload has been
+  created since that deploy.
 - **Deleting** both Workloads: their composed objects were gone from the plane, the target
   namespaces and the PersistentVolume were gone from the cluster, and the load balancer's IP
   stopped answering. DigitalOcean's side was not checked by the session.
@@ -296,17 +297,17 @@ Delete in this order:
   on s6-overlay, a small init system for containers) starts as root, prepares its directories, and
   then drops to the user `hermes`, uid 10000. So `runAsNonRoot` cannot be set: on 2026-12-05 a pod
   forced to run as uid 10000 failed during start-up.
-- **Capabilities.** A capability is one slice of root's power, such as changing a file's owner.
-  The container drops `ALL` capabilities and adds back five: `CHOWN`, `SETUID`, `SETGID`,
-  `DAC_OVERRIDE` and `FOWNER`. These are the smallest set tried that worked, not a proven minimum.
-  With `ALL` dropped and nothing added, which is what the Composition rendered before the fix in
-  PR #28, the pod crash-looped at start-up. With only `CHOWN`, `SETUID` and `SETGID` the container
-  ran but its API never listened. `DAC_OVERRIDE` and `FOWNER` were then added together and were
-  not tried apart; finding out whether one of them is enough is a follow-up.
-  `allowPrivilegeEscalation: false` and the `RuntimeDefault` seccomp profile stay set. The
-  [2026-12-05 report](../reports/2026-12-05.md) has the errors, and
-  [the Composition README](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities)
-  the contract.
+- **Capabilities.** A capability is one slice of root's power, such as changing a file's owner. The
+  container drops `ALL` capabilities and adds back five: `CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE`
+  and `FOWNER`. These are the smallest set tried that worked, not a proven minimum. With `ALL`
+  dropped and nothing added, which is what the Composition rendered before the fix in PR #28 (merged
+  as `9153a8d` and deployed on 2026-12-05), the pod crash-looped at start-up. With only `CHOWN`,
+  `SETUID` and `SETGID` the container ran but its API never listened. `DAC_OVERRIDE` and `FOWNER`
+  were then added together and were not tried apart; finding out whether one of them is enough is a
+  follow-up. `allowPrivilegeEscalation: false` and the `RuntimeDefault` seccomp profile stay set.
+  The [2026-12-05 report](../reports/2026-12-05.md) has the errors, and [the Composition
+  README](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities) the
+  contract.
 - **`DAC_OVERRIDE` and `FOWNER` are the broad ones.** `DAC_OVERRIDE` bypasses file permission
   checks (read, write and execute). `FOWNER` bypasses the ownership checks on operations such as
   `chmod`.

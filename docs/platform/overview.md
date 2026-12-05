@@ -19,8 +19,9 @@ Railway-hosted plane created a DOKS cluster, a `helm` Workload installed an ingr
 it, a `hermes` Workload answered over HTTPS through the Ingress, and the objects were deleted from
 the plane again ([2026-12-05 report](../reports/2026-12-05.md)). What DigitalOcean still holds
 after the delete was not checked by the session. The run found two bugs in the Compositions. The
-fixes are in PR #28 (branch `fix/live-proof-findings`) and were applied to the live plane by hand
-for the proof; they reach the Railway image only when the PR is merged and `main` is deployed.
+fixes were applied to the live plane by hand for the proof. They were then merged as `9153a8d`
+(PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`), so a plane booted from the
+image has them. No cluster or Workload has been created since that deploy.
 Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
 harness only, with fake tokens: nothing has been written to Railway from a `Workload`. Also not
 proven live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a
