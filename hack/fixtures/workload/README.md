@@ -15,6 +15,8 @@ belongs on a plane that users apply Workloads to (see the `local` ProviderConfig
 | `workload-manifests-denied.yaml`   | Negative: `manifests.items` with a `v1 Namespace` and no `allowClusterScoped: true`. Dry-run only; the XRD's CEL rule must refuse it. |
 | `workload-manifests-hostpath.yaml` | Negative: `Workload` `probe-hostpath` with a `v1 Pod` mounting a `hostPath` volume. Applied for real; the template must `fail` and apply nothing. |
 | `workload-hermes.yaml`             | `Workload` `probe-hermes`, `preset: hermes`, `targetNamespace: workload-hermes`, `secretRef hermes-probe-env`, `host hermes.probe.invalid`. |
+| `secret-openclaw-env.yaml`         | Secret `openclaw-probe-env` in `workload-probe` with two **fake** keys (`OPENCLAW_GATEWAY_TOKEN`, `ANTHROPIC_API_KEY`); the openclaw preset copies it. |
+| `workload-openclaw.yaml`           | `Workload` `probe-openclaw`, `preset: openclaw`, `targetNamespace: workload-openclaw`, `secretRef openclaw-probe-env`, `host openclaw.probe.invalid`, `tlsSecretName probe-tls`, no `image` (so the XRD's default). |
 | `workload-publish.yaml`            | `Workload` `probe-publish`, `preset: hermes`, `targetNamespace: workload-publish`, `host hermes.probe.invalid`, `tlsSecretName probe-tls`, `spec.publish.railway.targetRef.name probe-website`, no `variableName` (so `PROBE_PUBLISH_ENDPOINT`). |
 | `railwaypublishtarget.yaml`        | `RailwayPublishTarget` `probe-website` (cluster-scoped): **fake UUID** `serviceId` and `environmentId`, `variableNames [PROBE_PUBLISH_ENDPOINT]`, `allowedNamespaces [workload-probe]`. |
 | `railwaypublishtarget-closed.yaml` | `RailwayPublishTarget` `probe-closed`: the same IDs and variable, `allowedNamespaces [workload-probe-elsewhere]` (a namespace that does not exist), for the "namespace not listed" refusal. |
@@ -31,7 +33,7 @@ On the nodeless plane both providers can target the plane's **own** API server: 
 resolving to the plane's internal kubeconfig, a `Workload` with `clusterRef.name: local` has its
 Objects applied onto the plane, which proves the whole chain (XRD, Composition, functions,
 provider-kubernetes, provider-helm wiring) without any cloud. Nothing leaves the API server for
-the `manifests` and `hermes` presets.
+the `manifests`, `hermes` and `openclaw` presets.
 
 Why `source: Secret` and not `InjectedIdentity`: in provider-kubernetes v1.4.1
 (`pkg/kube/client/client.go`, `resolve`) `InjectedIdentity` is `rest.InClusterConfig()`, which
@@ -58,6 +60,10 @@ the plane, so nothing reads them, and `verify` compares only the **key lists** o
 copied Secrets (a go-template over `.data` that prints key names), never a value. Do not replace
 them with real keys.
 
+`secret-openclaw-env.yaml` holds `OPENCLAW_GATEWAY_TOKEN: fake-gateway-token-for-harness` and
+`ANTHROPIC_API_KEY: fake-anthropic-key-for-harness`, fake in the same way and compared the same
+way (key names only). No Gateway runs, so the token opens nothing.
+
 `railwaypublishtarget.yaml` and `railwaypublishtarget-closed.yaml` hold
 `serviceId: 00000000-0000-4000-8000-000000000001` and
 `environmentId: 00000000-0000-4000-8000-000000000002`. They are **fake UUIDs**, shape-valid so the
@@ -71,9 +77,10 @@ environment.
 
 `verify` builds its negative and follow-up cases from the admitted fixtures with `sed`, so a
 fixture and its variants cannot drift apart. The headers of `workload-publish.yaml`,
-`railwaypublishtarget.yaml` and `workload-manifests.yaml` say which lines the expressions rely on
-(the metadata `name` line, `targetNamespace`, `host`, `tlsSecretName`, the one-line
-`targetRef: {name: ...}`, the publish block last in the file, `variableNames` on one line). A case
+`railwaypublishtarget.yaml`, `workload-manifests.yaml` and `workload-openclaw.yaml` say which lines
+the expressions rely on (the metadata `name` line, `targetNamespace`, `host`, `tlsSecretName`, the
+one-line `targetRef: {name: ...}`, the publish block last in the file, `variableNames` on one line;
+for openclaw the `preset` line, the `openclaw:` line with its block last in the file, and `host`). A case
 that cannot be derived because a layout changed is a FAIL that says so, never a silent pass.
 
 ## What `verify` does with it (`workload_probe`)
@@ -83,12 +90,13 @@ Setup (a failure at any step ends the probe instead of cascading):
 1. Waits for the XRD `workloads.platform.railway.crossplane.io` to be `Established` and for the
    CompositionRevision of `workload-presets` to report `ValidPipeline=True`.
 2. Creates `workload-probe`, builds `local-kubeconfig` as above, applies `providerconfig-local.yaml`
-   and `secret-hermes-env.yaml`.
-3. Removes leftovers of an interrupted run: the six XRs (`probe-manifests`, `probe-hermes`,
-   `probe-helm`, `probe-hostpath`, `probe-publish`, `probe-publish-second`), their composed Objects,
+   `secret-hermes-env.yaml` and `secret-openclaw-env.yaml`.
+3. Removes leftovers of an interrupted run: the seven XRs (`probe-manifests`, `probe-hermes`,
+   `probe-openclaw`, `probe-helm`, `probe-hostpath`, `probe-publish`, `probe-publish-second`),
+   their composed Objects,
    Releases, publish Secret and Variable (found by the label `crossplane.io/composite`; finalizers
    stripped after 60 s if any remain) and the target namespaces `workload-target`,
-   `workload-hermes`, `workload-helm`, `workload-hostpath`, `workload-publish`,
+   `workload-hermes`, `workload-openclaw`, `workload-helm`, `workload-hostpath`, `workload-publish`,
    `workload-publish-second` (deleted by hand in this setup path only), waiting up to 120 s for all
    of it to be gone; then the cluster-scoped targets `probe-website` and `probe-closed`.
 
@@ -127,13 +135,45 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    Deployment's `Available` condition, which cannot be `True` without nodes); and for
    `status.endpoint` to be `http://hermes.probe.invalid` (the fixture sets `host` and no
    `tlsSecretName`, so the Ingress serves plain HTTP and the endpoint says so).
-4. **helm preset.** Applies `workload-helm.yaml` and reads the composed Release's spec:
+4. **openclaw preset.** Admission first, four server-side dry runs of `workload-openclaw.yaml` with
+   one thing wrong, made while no `probe-openclaw` exists: without its `openclaw` block (refused
+   with `spec.openclaw is required when preset is openclaw and not allowed otherwise`); with the
+   block renamed `hermes` (the refusal must carry `spec.hermes is required when preset is hermes
+   and not allowed otherwise`); with a `publish` block (`targetRef: {name: probe-website}`)
+   appended (`spec.publish requires the hermes preset`); with `host: "u:p@evil.example"` (the
+   refusal must name `spec.openclaw.host`). Then the default of `spec.openclaw.image` is read from
+   the applied CRD `workloads.platform.railway.crossplane.io` and must be a tagged image other than
+   `:latest`; the Deployment is compared with that value, so the pinned tag is written in the XRD
+   only. Then applies the fixture and waits for the seven Objects `namespace`, `secret`, `config`,
+   `pvc`, `deployment`, `service`, `ingress`; for the XR to be `Synced=True` with `status.objects
+   7`, `status.endpoint https://openclaw.probe.invalid` and `status.targetNamespace
+   workload-openclaw`; for the namespace's `pod-security.kubernetes.io/enforce=baseline` label; for
+   the key list of `workload-openclaw/probe-openclaw-env` to equal that of
+   `workload-probe/openclaw-probe-env` and to be exactly `ANTHROPIC_API_KEY`,
+   `OPENCLAW_GATEWAY_TOKEN`; for ConfigMap `probe-openclaw-config` to hold exactly the keys
+   `AGENTS.md` and `openclaw.json`, and for `openclaw.json` to parse as JSON with `gateway.bind
+   lan`, `gateway.port 18789`, `gateway.auth.mode token` and `gateway.controlUi.allowedOrigins
+   ["https://openclaw.probe.invalid"]`. The harness needs no JSON tool for that: the text is placed
+   as a field of a throwaway document and read back with `kubectl create --dry-run=client -o
+   jsonpath`, which sends nothing and fails on text that is not JSON (`workload_openclaw_gateway`).
+   Then `deployment/probe-openclaw` with `replicas 1`, strategy `Recreate`, Pod `fsGroup 1000`,
+   the one init container `init-config` at `busybox:1.38` and the one container `gateway` at the
+   CRD's default image; `automountServiceAccountToken: false` and, on `gateway`, `runAsNonRoot:
+   true`, `runAsUser: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+   `capabilities.drop: [ALL]` and no `add`; `envFrom` the Secret `probe-openclaw-env` and nothing
+   else, requests `250m`/`512Mi` and limits `1`/`2Gi` (the fixture sets no `resources`);
+   `service/probe-openclaw` with port and targetPort `18789`; `ingress/probe-openclaw` with the
+   host, TLS Secret `probe-tls` for that host, backend `probe-openclaw:18789` and the annotations
+   `nginx.ingress.kubernetes.io/proxy-read-timeout` and `proxy-send-timeout` at `"3600"`; and all
+   seven Objects `Synced=True`, `deployment` `Ready=False` (no nodes) and the other six
+   `Ready=True`.
+5. **helm preset.** Applies `workload-helm.yaml` and reads the composed Release's spec:
    `chart.name ingress-nginx`, `chart.version 4.13.0`, `chart.repository
    https://kubernetes.github.io/ingress-nginx`, `namespace workload-helm`, `providerConfigRef
    ProviderConfig/local`. Without `VERIFY_LIVE_HELM=1` the install is one SKIP line and the XR is
    deleted at once; with it, the Release must reach `Ready=True` within 300 s and, after the XR is
    deleted, be gone within 180 s.
-5. **publish.railway, admission** (on any plane; server-side dry runs, an admitted apply is the
+6. **publish.railway, admission** (on any plane; server-side dry runs, an admitted apply is the
    failure and the refusal must carry the rule's message or name the field). First the CRD
    `railwaypublishtargets.platform.railway.crossplane.io` must be `Established`. Then ten cases,
    one check line each, every one an admitted fixture with one thing wrong:
@@ -154,7 +194,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    The reserved-name list exists twice, in the XRD (`variableName`) and in the target's CRD
    (`variableNames`), kept in sync by hand; cases 4, 5, 9 and 10 touch both copies, so a name
    dropped from either is likely, not certain, to fail `verify`: only the names above are tried.
-6. **publish.railway, round trip** (only behind the fake-token gate, one SKIP line otherwise). One
+7. **publish.railway, round trip** (only behind the fake-token gate, one SKIP line otherwise). One
    XR, `probe-publish`, is taken through every state; composed resources are one Secret and one
    Variable with the same name, `railway-publish-<readable>-<hash>`, which `verify` derives the
    way the Composition does (`workload_publish_name`) and prints in its check lines and in the
@@ -219,9 +259,10 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       deletes both XRs and requires their composed resources and target namespaces to be gone
       (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
       cluster-scoped targets by name and requires them gone. Nothing else would remove them.
-7. **Teardown.** Deletes the remaining four XRs and waits up to 300 s for: no Object or Release
-   labelled with any of their four composite names, no XR, and none of their four target namespaces
-   (the plane's namespace controller runs, so they do go). The publish XRs are not in this set: step 6
+8. **Teardown.** Deletes the remaining XRs (`probe-manifests`, `probe-hermes`, `probe-openclaw`,
+   `probe-helm`; `probe-hostpath` went in step 2) and waits up to 300 s for: no Object or Release
+   labelled with any of those five composite names, no XR, and none of their five target namespaces
+   (the plane's namespace controller runs, so they do go). The publish XRs are not in this set: step 7
    deletes them (with the fallback above). No finalizer fallback here: this step is the proof that
    deletion cascades by itself. Only after a FAIL of that check does the probe finish the cleanup
    with the finalizer fallback, and then `workload-probe` is deleted with `--wait=false`. Deleting
@@ -260,13 +301,19 @@ attempt against a real account. `verify` therefore runs the round trip only when
   `{"token":"<that value>"}`.
 
 What was run: on 2026-12-04, with the documented fake tokens given to both `up` and `verify`, steps
-5 and 6 passed in full on the final tree (187 PASS, 0 FAIL, 2 SKIP for the whole of `verify`),
+6 and 7 (numbered 5 and 6 on that day, before the openclaw step) passed in full on the final tree
+(187 PASS, 0 FAIL, 2 SKIP for the whole of `verify`),
 including the `<readable>-<hash>` names, the `status.publishedValue` checks and the hand edit of
-the frozen Secret. Without the token variables step 5 passes and step 6 prints its SKIP line.
+the frozen Secret. Without the token variables step 6 passes and step 7 prints its SKIP line.
+
+On 2026-12-05 the openclaw step (step 4, 19 check lines) passed in full twice in a row on one
+plane with `verify` run without the token variables (159 PASS, 0 FAIL, 5 SKIP each), and then
+once on the same plane with the fake tokens, step 7 included: 210 PASS, 0 FAIL, 2 SKIP (the live
+Railway and live helm SKIPs).
 
 Both comparisons are made inside the shell, so the value is never an argument of a process.
 Otherwise the round trip is one SKIP line that says which condition failed; the admission cases of
-step 5 are dry runs and run regardless. A live proof is a separate future step: a real workspace
+step 6 are dry runs and run regardless. A live proof is a separate future step: a real workspace
 token, a `RailwayPublishTarget` with the `serviceId` and `environmentId` of a throwaway Railway
 service, and a look at Railway to confirm that the variable appears with the `https://` endpoint as
 its value and that removing `spec.publish` deletes it.
@@ -280,7 +327,13 @@ container that cannot escalate privileges and holds only the five capabilities l
 provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
-is set without `tlsSecretName`); deletion cascades. For publishing, behind the gate: the API server
+is set without `tlsSecretName`); deletion cascades. For the openclaw preset: the API server
+refuses the four malformed cases of step 4; the seven objects are rendered and applied with the
+names, the image the XRD defaults to, the single-replica `Recreate` Deployment, the uid-1000,
+read-only-root, drop-`ALL` security context, the copied env Secret taken with `envFrom`, the
+default resources, the seeded `openclaw.json` (bind, port, auth mode, the one allowed origin) and
+the Ingress with TLS and the two timeout annotations; `status.endpoint` is `https://<host>` when
+`host` and `tlsSecretName` are set. For publishing, behind the gate: the API server
 refuses the ten malformed cases (these on any plane); a Workload publishes only through a target
 that exists and lists its namespace and its variable, and says why not in `status.publish`
 otherwise; the pair is named from the target, the variable and the hash of both; the published
@@ -314,11 +367,20 @@ Not proven here: no Pod ever runs on the plane (no kubelet, no scheduler), so th
 never becomes available, its Object stays `Ready=False`, the `probe-hermes` Workload never reaches
 `Ready`, and the PVC stays `Pending` (no provisioner). Whether Hermes itself starts with these env
 vars is a question for a real cluster (a `KubernetesCluster` on DigitalOcean), not for this probe.
+The same holds for `probe-openclaw`: its Deployment never becomes available and the Workload never
+reaches `Ready`, so nothing here shows that the Gateway starts (the init container's seeding, uid
+1000 on a read-only root, the pinned image being pullable), that its probes pass, that the Control
+UI opens through the Ingress from the allowed origin, or that the two nginx annotations are what a
+WebSocket needs. Not exercised for openclaw either: the variants without `host` (six Objects, the
+in-cluster endpoint, no `allowedOrigins`) and with `host` alone (plain HTTP), an explicit `image`,
+`resources`, `volumeSize`, `storageClassName` or `ingressClassName`, the PVC's fields, the
+container's command, env, probes and mounts, the init container's script, and the Composition's own
+fallback copy of the image tag (the API server's default always reaches the XR first).
 A real Railway variable being written with the endpoint, and the target service redeploying on a
 change, is the future live-proof step above.
 
 Validate structurally with:
 
 ```sh
-.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/workload/providerconfig-local.yaml -f hack/fixtures/workload/secret-hermes-env.yaml -f hack/fixtures/workload/workload-manifests.yaml -f hack/fixtures/workload/workload-hermes.yaml -f hack/fixtures/workload/workload-publish.yaml -f hack/fixtures/workload/workload-helm.yaml -f hack/fixtures/workload/railwaypublishtarget.yaml -f hack/fixtures/workload/railwaypublishtarget-closed.yaml   # needs a running plane; the two negative fixtures are meant to be refused
+.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/workload/providerconfig-local.yaml -f hack/fixtures/workload/secret-hermes-env.yaml -f hack/fixtures/workload/workload-manifests.yaml -f hack/fixtures/workload/workload-hermes.yaml -f hack/fixtures/workload/secret-openclaw-env.yaml -f hack/fixtures/workload/workload-openclaw.yaml -f hack/fixtures/workload/workload-publish.yaml -f hack/fixtures/workload/workload-helm.yaml -f hack/fixtures/workload/railwaypublishtarget.yaml -f hack/fixtures/workload/railwaypublishtarget-closed.yaml   # needs a running plane; the two negative fixtures are meant to be refused
 ```

@@ -6,8 +6,9 @@ the endpoint from its own environment, after its redeploy, instead of a person c
 
 Use it when the caller is a Railway service and the agent's host may change with the Workload. It
 is optional, and it only applies to the `hermes` preset with both `spec.hermes.host` and
-`spec.hermes.tlsSecretName` set: only a TLS-protected public endpoint is published, and `helm` and
-`manifests` workloads have no endpoint of their own.
+`spec.hermes.tlsSecretName` set: only a TLS-protected public hermes endpoint is published. A
+Workload of any other preset that sets `spec.publish` is refused at admission: an `openclaw`
+endpoint is not published, and `helm` and `manifests` workloads have no endpoint of their own.
 
 **Proof status.** Proven on the native harness only, with fake tokens (`verify` 187 PASS, 0 FAIL,
 2 SKIP on 2026-12-04). The Railway API refused the fake token, so no variable has been written to

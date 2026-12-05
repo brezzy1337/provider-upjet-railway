@@ -2,8 +2,8 @@
 # cluster the plane provisioned (Phase 3, item 3). One namespaced
 # apiextensions.crossplane.io/v2 composite resource, used directly (no claim):
 # spec.clusterRef names the KubernetesCluster in the same namespace,
-# spec.preset picks what is rendered (hermes, helm or manifests) and exactly one
-# block of the same name carries that preset's settings; CEL rules on spec
+# spec.preset picks what is rendered (hermes, openclaw, helm or manifests) and
+# exactly one block of the same name carries that preset's settings; CEL rules on spec
 # enforce the pairing. Every preset renders to the same two kinds, a
 # provider-kubernetes Object and a provider-helm Release, each pointed at the
 # namespaced ProviderConfig/<clusterRef.name> (kubernetes.m.crossplane.io and
@@ -37,7 +37,8 @@
 # for the operator (the upsert, the redeploys, the freeze) is in
 # ../railwaypublishtarget/README.md. CEL rules allow publish only with the
 # hermes preset and its host and tlsSecretName, so the published value is
-# always a TLS-protected https endpoint, and keep the variable name to a
+# always a TLS-protected https endpoint (an openclaw endpoint is not published),
+# and keep the variable name to a
 # non-reserved *_ENDPOINT or *_URL name; the URL carries no credential.
 #
 # The supervisor applies this file at boot with server-side apply; the harness
@@ -86,6 +87,8 @@ spec:
             x-kubernetes-validations:
             - rule: "(self.preset == 'hermes') == has(self.hermes)"
               message: spec.hermes is required when preset is hermes and not allowed otherwise
+            - rule: "(self.preset == 'openclaw') == has(self.openclaw)"
+              message: spec.openclaw is required when preset is openclaw and not allowed otherwise
             - rule: "(self.preset == 'helm') == has(self.helm)"
               message: spec.helm is required when preset is helm and not allowed otherwise
             - rule: "(self.preset == 'manifests') == has(self.manifests)"
@@ -102,7 +105,7 @@ spec:
             - rule: "!has(self.helm) || has(self.helm.chart.version)"
               message: helm.chart.version is required (an unpinned chart floats)
             - rule: "!has(self.publish) || ( has(self.hermes) && has(self.hermes.host) && has(self.hermes.tlsSecretName) )"
-              message: spec.publish requires the hermes preset with spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public endpoint is published; helm and manifests workloads have no endpoint of their own)
+              message: spec.publish requires the hermes preset with spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public hermes endpoint is published; an openclaw endpoint is not, and helm and manifests workloads have no endpoint of their own)
             properties:
               clusterRef:
                 type: object
@@ -123,12 +126,15 @@ spec:
                 type: string
                 description: >-
                   What to render. hermes runs a Hermes agent (Deployment, PersistentVolumeClaim,
-                  Service, optional Ingress, a Secret copied from spec.hermes.secretRef); helm
+                  Service, optional Ingress, a Secret copied from spec.hermes.secretRef); openclaw
+                  runs an OpenClaw Gateway (the same objects plus a ConfigMap that seeds its
+                  configuration, the Secret copied from spec.openclaw.secretRef); helm
                   installs one chart as a provider-helm Release; manifests applies the given
                   objects, one provider-kubernetes Object each. Exactly the block of the same name
                   must be set.
                 enum:
                 - hermes
+                - openclaw
                 - helm
                 - manifests
               targetNamespace:
@@ -223,6 +229,93 @@ spec:
                         type: string
                         description: Memory quantity.
                         default: 4Gi
+                required:
+                - secretRef
+              openclaw:
+                type: object
+                description: >-
+                  Settings of the openclaw preset. Required when preset is openclaw. There is no
+                  replicas field: the Deployment always has one replica, because two Gateways
+                  must never share the state volume.
+                properties:
+                  image:
+                    type: string
+                    description: >-
+                      Container image of the Gateway. The default is the pinned OpenClaw release; a
+                      newer tag is a deliberate bump, not a floating default.
+                    default: ghcr.io/openclaw/openclaw:2026.11.10-slim
+                  volumeSize:
+                    type: string
+                    description: >-
+                      Size of the state volume mounted at /home/node/.openclaw
+                      (OPENCLAW_CONFIG_DIR), a Kubernetes quantity.
+                    default: 10Gi
+                    pattern: '^[0-9]+(\.[0-9]+)?(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k|m)?$'
+                  storageClassName:
+                    type: string
+                    description: >-
+                      StorageClass of the state volume. Leave unset to take the cluster's default
+                      (do-block-storage on DOKS). OpenClaw needs local or block storage, not NFS.
+                  secretRef:
+                    type: object
+                    description: >-
+                      A Secret in this namespace whose keys are OpenClaw environment variables:
+                      OPENCLAW_GATEWAY_TOKEN (the token the Gateway authenticates with) and at
+                      least one model provider key (ANTHROPIC_API_KEY, OPENAI_API_KEY,
+                      GEMINI_API_KEY or OPENROUTER_API_KEY). provider-kubernetes copies its data
+                      into the target cluster at reconcile time, as the Secret <name>-env; the
+                      Composition never sees it. The Secret carries a finalizer while the Workload
+                      exists.
+                    properties:
+                      name:
+                        type: string
+                        description: Name of the Secret.
+                        pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                        maxLength: 253
+                    required:
+                    - name
+                  host:
+                    type: string
+                    description: >-
+                      Host of an Ingress in front of the Gateway. No Ingress is rendered when
+                      unset; status.endpoint is then the in-cluster Service URL. With host and
+                      without tlsSecretName the Ingress serves plain HTTP and status.endpoint is
+                      http://<host>. The endpoint is also the one origin the Control UI is allowed
+                      from (gateway.controlUi.allowedOrigins), written to the state volume on first
+                      boot only. A DNS-1123 subdomain: a bare host name, without scheme, user info,
+                      port, path or query, because the endpoint URL is built from it.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                    maxLength: 253
+                  ingressClassName:
+                    type: string
+                    description: ingressClassName of the Ingress rendered when host is set.
+                    default: nginx
+                  tlsSecretName:
+                    type: string
+                    description: >-
+                      Name of a TLS Secret (type kubernetes.io/tls) in targetNamespace inside the
+                      target cluster, which must already exist there or be created by cert-manager.
+                      When set with host, the Ingress gets spec.tls for that host and
+                      status.endpoint is https://<host>. The Gateway authenticates with a token
+                      (OPENCLAW_GATEWAY_TOKEN), so without TLS the token travels in clear; an
+                      ingress controller with a default certificate is not assumed. Ignored without
+                      host.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 63
+                  resources:
+                    type: object
+                    description: >-
+                      CPU and memory of the gateway container. A value set here is used as both
+                      request and limit, as in the hermes preset. Neither field has a default in
+                      the schema: for an unset field the Composition takes OpenClaw's own values, a
+                      request of 250m CPU and 512Mi memory under a limit of 1 CPU and 2Gi memory.
+                    properties:
+                      cpu:
+                        type: string
+                        description: CPU quantity, as both request and limit. Unset, request 250m and limit 1.
+                      memory:
+                        type: string
+                        description: Memory quantity, as both request and limit. Unset, request 512Mi and limit 2Gi.
                 required:
                 - secretRef
               helm:
@@ -331,8 +424,8 @@ spec:
                   each create, update and delete of it redeploys the target service. A revoked
                   grant (the target edited or deleted) deletes nothing: the variable is retained
                   and no longer updated. Allowed only with the hermes preset and its host and
-                  tlsSecretName (a CEL rule), so the published value is always a TLS-protected
-                  https URL; it contains no credential.
+                  tlsSecretName (a CEL rule; not with openclaw, helm or manifests), so the
+                  published value is always a TLS-protected https URL; it contains no credential.
                 properties:
                   railway:
                     type: object
@@ -398,8 +491,9 @@ spec:
                 description: >-
                   hermes: https://<host> when spec.hermes.host and spec.hermes.tlsSecretName are
                   set, http://<host> with host alone (what the Ingress then serves), else the
-                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. Empty for helm and
-                  manifests.
+                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. openclaw: the same three
+                  forms from spec.openclaw.host and spec.openclaw.tlsSecretName, with port 18789
+                  in the in-cluster URL. Empty for helm and manifests.
               publishedVariable:
                 type: string
                 description: >-

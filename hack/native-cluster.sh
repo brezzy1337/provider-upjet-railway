@@ -123,7 +123,14 @@
 # Admission baseline, with no ServiceAccount token, no privilege escalation and
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
-# Ready=False on the Deployment, since nothing schedules Pods here; the helm
+# Ready=False on the Deployment, since nothing schedules Pods here; the
+# openclaw preset must be refused without its own block, with spec.publish or
+# with a host that is not a bare DNS name, and must apply its seven objects:
+# the copied env Secret, the ConfigMap whose openclaw.json binds the Gateway
+# to the Service and allows the Control UI from the https endpoint only, the
+# PVC, a single-replica Recreate Deployment at the image the XRD defaults to
+# (uid 1000, read-only root, every capability dropped), the Service and an
+# Ingress with TLS on port 18789; the helm
 # preset must render its Release, which is installed only with
 # VERIFY_LIVE_HELM=1 (provider-helm pulls the chart from the internet); and
 # deleting the XRs must remove Objects, Releases and target namespaces by
@@ -154,8 +161,8 @@
 # re-grant, a second writer and the removal of spec.publish, then deletes the
 # XRs and the cluster-scoped targets on every path out. The ordered list of
 # cases and steps, with what each one asserts, is in
-# hack/fixtures/workload/README.md ("What `verify` does with it", steps 5 and
-# 6); it is not repeated here.
+# hack/fixtures/workload/README.md ("What `verify` does with it", steps 6 and
+# 7); it is not repeated here.
 #
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
@@ -1008,6 +1015,29 @@ workload_ns_unstick() {
   wait_until 120 bash -c '! "$1" --kubeconfig "$2" get ns "$3" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns"
 }
 
+# workload_openclaw_gateway NS CONFIGMAP: print, as one line
+# "<bind>|<port>|<auth.mode>|<controlUi.allowedOrigins>", the gateway settings
+# of the openclaw.json the openclaw preset seeds through CONFIGMAP. The value
+# is JSON inside a ConfigMap string, and the harness has no JSON tool of its
+# own (no jq, no interpreter is required), so kubectl is the parser: the text
+# is placed as the field `parsed` of a throwaway v1 ConfigMap document and
+# read back with jsonpath through a client-side dry run, which sends nothing
+# to the API server and fails on text that is not JSON. allowedOrigins comes
+# out as kubectl prints a list, ["<origin>",...]. Returns 1 when the ConfigMap
+# or the key is missing or the text does not parse. openclaw.json holds no
+# secret (the gateway token is in the env Secret, never here).
+workload_openclaw_gateway() {
+  local j
+  j="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get configmap "$2" -o 'jsonpath={.data.openclaw\.json}' 2>/dev/null)" || return 1
+  [ -n "$j" ] || return 1
+  printf '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"openclaw-json-probe"},"parsed":%s}' "$j" \
+    | "$BIN/kubectl" --kubeconfig "$KC" create --dry-run=client --validate=false -f - \
+        -o 'jsonpath={.parsed.gateway.bind}|{.parsed.gateway.port}|{.parsed.gateway.auth.mode}|{.parsed.gateway.controlUi.allowedOrigins}' 2>/dev/null
+}
+
+# workload_openclaw_gateway_is NS CONFIGMAP WANT: that line equals WANT.
+workload_openclaw_gateway_is() { [ "$(workload_openclaw_gateway "$1" "$2")" = "$3" ]; }
+
 # ------------------------------------------------------------------------------
 # Helpers of the publish probe (workload_probe, section 5), all prefixed
 # workload_ like the other helpers of that probe: workload_publish_* for what
@@ -1463,6 +1493,8 @@ workload_publish_probe() {
 # capabilities drop ALL plus the five the image's start-up needs, copy
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
+# openclaw preset (section 3b) must pass its own admission cases and render
+# and apply its seven objects as the comment there says; the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
 # provider-helm pulls the chart from the internet); deleting the XRs must
 # take Objects, Releases and target namespaces with them. Phase 3 item 4 adds
@@ -1480,6 +1512,11 @@ workload_probe() {
   local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath xr_p=probe-publish
   local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath ns_p=workload-publish
   local kc_secret=local-kubeconfig env_secret=hermes-probe-env
+  # The openclaw preset (section 3b). oc_host is the fixture's host; oc_image
+  # is read from the applied CRD's default in 3b, so the pinned tag lives in
+  # the XRD alone and a bump needs no edit here.
+  local xr_o=probe-openclaw ns_o=workload-openclaw env_secret_o=openclaw-probe-env
+  local oc_host=openclaw.probe.invalid oc_image="" oc_want
   # The publish probe (section 5; workload_publish_probe and its helpers read
   # these). tgt is the RailwayPublishTarget that grants workload-probe the
   # variable pub_name, tgt_closed one that lists another namespace, tgt_missing
@@ -1511,16 +1548,16 @@ workload_probe() {
   # kubeconfig ($KC, certificates inline), handed over by file path like the
   # supervisor's credential Secrets (the value is never on a command line) and
   # server-side applied so no last-applied-configuration copy is kept.
-  check "ProviderConfig local (kubernetes.m and helm.m) applies in ${ns} with the kubeconfig Secret ${kc_secret} built from the plane's internal kubeconfig file, and Secret ${env_secret} applies" bash -c '
+  check "ProviderConfig local (kubernetes.m and helm.m) applies in ${ns} with the kubeconfig Secret ${kc_secret} built from the plane's internal kubeconfig file, and Secrets ${env_secret} and ${env_secret_o} apply" bash -c '
     "$1" --kubeconfig "$2" -n "$3" create secret generic "$4" --from-file=kubeconfig="$2" --dry-run=client -o yaml \
       | "$1" --kubeconfig "$2" apply --server-side --force-conflicts -f - >/dev/null || exit 1
-    "$1" --kubeconfig "$2" apply -f "$5/providerconfig-local.yaml" -f "$5/secret-hermes-env.yaml" >/dev/null' \
+    "$1" --kubeconfig "$2" apply -f "$5/providerconfig-local.yaml" -f "$5/secret-hermes-env.yaml" -f "$5/secret-openclaw-env.yaml" >/dev/null' \
     _ "$BIN/kubectl" "$KC" "$ns" "$kc_secret" "$fx"
   # Not `check ... || return 0`: check always returns 0, so that never fired
   # and a failed setup cascaded into the next check.
   [ "${_check_ok}" = 1 ] || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_o" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
   # The publish probe's targets are cluster-scoped: nothing above removes one
   # an interrupted run left behind (possibly with its grant revoked).
@@ -1631,6 +1668,103 @@ workload_probe() {
     wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.endpoint}" | grep -qxF "http://hermes.probe.invalid"' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$xrk"
 
+  # 3b. openclaw preset. Admission first, by server-side dry run while no
+  # probe-openclaw exists (each case is a create): the admitted fixture with
+  # one thing wrong, so the refusal is about that thing. Without its block and
+  # with a hermes block in its place the two pairing rules answer (each case
+  # asks for the message of the rule it is about); spec.publish is for hermes
+  # only; and the host must be a bare DNS name, since the endpoint and the
+  # Control UI's allowed origin are built from it.
+  workload_admission_case "Workload with preset openclaw and no openclaw block is refused by the XRD's CEL rule (spec.openclaw is required when preset is openclaw and not allowed otherwise)" \
+    'spec\.openclaw is required when preset is openclaw and not allowed otherwise' "$fx/workload-openclaw.yaml" '^  preset: openclaw$' \
+    -e '/^  openclaw:$/,$d'
+  workload_admission_case "Workload with preset openclaw and a hermes block in place of the openclaw one is refused by the XRD's CEL rule (spec.hermes is required when preset is hermes and not allowed otherwise)" \
+    'spec\.hermes is required when preset is hermes and not allowed otherwise' "$fx/workload-openclaw.yaml" '^  hermes:$' \
+    -e 's/^  openclaw:$/  hermes:/'
+  workload_admission_case "Workload with preset openclaw and publish set (targetRef ${tgt}) is refused by the XRD's CEL rule (an openclaw endpoint is not published)" \
+    'spec\.publish requires the hermes preset' "$fx/workload-openclaw.yaml" '^      targetRef:' \
+    -e "\$s/\$/\\n  publish:\\n    railway:\\n      targetRef: {name: ${tgt}}/"
+  workload_admission_case "Workload with spec.openclaw.host u:p@evil.example is refused (host must be a DNS-1123 subdomain: the endpoint and the Control UI's allowed origin are built from it)" \
+    'spec\.openclaw\.host' "$fx/workload-openclaw.yaml" '^    host: "u:p@evil\.example"$' -e 's/^    host: .*$/    host: "u:p@evil.example"/'
+  # The pinned Gateway image is the XRD's default for spec.openclaw.image. It
+  # is read here from the CRD Crossplane generated from the applied XRD and
+  # compared with the Deployment below, so the tag is written in the XRD only.
+  # The fixture sets no image, so the API server's defaulting is what puts it
+  # into the XR; the Composition's own fallback copy of the tag is not reached.
+  oc_image="$("${k[@]}" get "customresourcedefinition.apiextensions.k8s.io/${xrd}" \
+    -o 'jsonpath={.spec.versions[?(@.name=="v1alpha1")].schema.openAPIV3Schema.properties.spec.properties.openclaw.properties.image.default}' 2>/dev/null)" || oc_image=""
+  check "the applied Workload CRD defaults spec.openclaw.image to a pinned tag (${oc_image:-<no default could be read>}; not empty, not untagged, not :latest)" \
+    bash -c 'case "$1" in ""|*:latest) exit 1 ;; *:*) exit 0 ;; *) exit 1 ;; esac' _ "$oc_image"
+  # The round trip, as for hermes: the Objects are applied onto the plane,
+  # nothing schedules the Pod, so the Deployment's Object stays Ready=False and
+  # the XR never reaches Ready here (not expected). What is asserted is the
+  # rendering as the API server stored it in the target namespace.
+  checked "workload XR ${xr_o} (preset openclaw, host ${oc_host}, tlsSecretName probe-tls) applies" "${k[@]}" apply -f "$fx/workload-openclaw.yaml" || return 0
+  check "Workload ${xr_o} rendered Objects namespace, secret, config, pvc, deployment, service and ingress" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "config deployment ingress namespace pvc secret service " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_o" "$obj"
+  check "Workload ${xr_o} is Synced=True" \
+    wait_until 120 workload_jsonpath_is "$ns" "$xr_o" '{.status.conditions[?(@.type=="Synced")].status}' True
+  check "Workload ${xr_o} status reports objects 7, endpoint https://${oc_host} (host and tlsSecretName set) and targetNamespace ${ns_o}" \
+    wait_until 60 workload_jsonpath_is "$ns" "$xr_o" '{.status.objects}|{.status.endpoint}|{.status.targetNamespace}' "7|https://${oc_host}|${ns_o}"
+  check "Namespace ${ns_o} carries pod-security.kubernetes.io/enforce=baseline (written by the Composition)" \
+    wait_until 60 bash -c '"$1" --kubeconfig "$2" get ns "$3" -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/enforce}" 2>/dev/null | grep -qx baseline' \
+    _ "$BIN/kubectl" "$KC" "$ns_o"
+  # Keys only, as for hermes: the two key lists must be equal, and the copy
+  # must hold exactly the fixture's two keys. No value is read.
+  check "Secret ${env_secret_o} was copied into ${ns_o} as ${xr_o}-env by provider-kubernetes references (exactly the keys ANTHROPIC_API_KEY and OPENCLAW_GATEWAY_TOKEN, as in the source; values never printed)" \
+    wait_until 120 bash -c '
+      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
+      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
+      [ "$a" = "$b" ] || exit 1
+      [ "$(printf "%s" "$b" | tr "\n" " ")" = "ANTHROPIC_API_KEY OPENCLAW_GATEWAY_TOKEN" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$env_secret_o" "$ns_o" "${xr_o}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+  check "ConfigMap ${xr_o}-config in ${ns_o} holds exactly the keys AGENTS.md and openclaw.json" \
+    wait_until 120 bash -c '
+      c=$("$1" --kubeconfig "$2" -n "$3" get configmap "$4" -o go-template="$5") || exit 1
+      [ "$(printf "%s" "$c" | tr "\n" " ")" = "AGENTS.md openclaw.json" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "${xr_o}-config" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+  # openclaw.json is parsed, not grepped (workload_openclaw_gateway). On a
+  # FAIL the line that was read is printed: it is configuration, not a secret.
+  oc_want="lan|18789|token|[\"https://${oc_host}\"]"
+  check "openclaw.json in ConfigMap ${xr_o}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token and gateway.controlUi.allowedOrigins [\"https://${oc_host}\"] (the endpoint, the one origin the Control UI is allowed from)" \
+    wait_until 60 workload_openclaw_gateway_is "$ns_o" "${xr_o}-config" "$oc_want"
+  if [ "${_check_ok}" != 1 ]; then
+    msg="$(workload_openclaw_gateway "$ns_o" "${xr_o}-config")" || msg=""
+    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
+  fi
+  check "provider-kubernetes applied the OpenClaw Deployment, Service, PVC, ConfigMap and Ingress into namespace ${ns_o} on the plane (replicas 1, strategy Recreate, pod fsGroup 1000, only init container init-config at busybox:1.38, only container gateway at the CRD's default image)" \
+    wait_until 120 bash -c '
+      "$1" --kubeconfig "$2" -n "$3" get "deployment/$4" "service/$4" "persistentvolumeclaim/$4-data" "configmap/$4-config" "ingress/$4" >/dev/null 2>&1 || exit 1
+      d=$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+        -o jsonpath="{.spec.replicas}|{.spec.strategy.type}|{.spec.template.spec.securityContext.fsGroup}|{.spec.template.spec.initContainers[*].name}|{.spec.template.spec.initContainers[*].image}|{.spec.template.spec.containers[*].name}|{.spec.template.spec.containers[*].image}") || exit 1
+      [ -n "$5" ] && [ "$d" = "1|Recreate|1000|init-config|busybox:1.38|gateway|$5" ]' _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o" "$oc_image"
+  # The Gateway calls no Kubernetes API and its image runs as uid 1000: unlike
+  # hermes, nothing is added back after drop ALL (an absent add list reads as
+  # the empty string after the last separator).
+  check "OpenClaw Deployment runs without a ServiceAccount token; container gateway has runAsNonRoot=true, runAsUser=1000, readOnlyRootFilesystem=true, allowPrivilegeEscalation=false, capabilities drop exactly ALL and no add" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{.spec.template.spec.automountServiceAccountToken}|{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.securityContext.runAsNonRoot}|{.securityContext.runAsUser}|{.securityContext.readOnlyRootFilesystem}|{.securityContext.allowPrivilegeEscalation}|{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "false|true|1000|true|false|ALL|" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  check "OpenClaw container gateway takes its environment from Secret ${xr_o}-env alone (envFrom) and has the preset's default resources: requests 250m CPU and 512Mi memory, limits 1 CPU and 2Gi memory" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.envFrom[*].secretRef.name}|{.envFrom[*].configMapRef.name}|{.resources.requests.cpu}|{.resources.requests.memory}|{.resources.limits.cpu}|{.resources.limits.memory}{end}" 2>/dev/null)" = "$4-env||250m|512Mi|1|2Gi" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  check "OpenClaw Service ${xr_o} in ${ns_o} exposes port 18789 to targetPort 18789" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get service "$4" \
+      -o jsonpath="{.spec.ports[*].port}|{.spec.ports[*].targetPort}" 2>/dev/null)" = "18789|18789" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  check "OpenClaw Ingress ${xr_o} in ${ns_o} routes host ${oc_host} to Service ${xr_o} port 18789 with TLS Secret probe-tls for that host, and carries nginx proxy-read-timeout and proxy-send-timeout \"3600\"" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get ingress "$4" \
+      -o jsonpath="{.spec.rules[*].host}|{.spec.tls[*].hosts[*]}|{.spec.tls[*].secretName}|{.spec.rules[*].http.paths[*].backend.service.name}|{.spec.rules[*].http.paths[*].backend.service.port.number}|{.metadata.annotations.nginx\.ingress\.kubernetes\.io/proxy-read-timeout}|{.metadata.annotations.nginx\.ingress\.kubernetes\.io/proxy-send-timeout}" 2>/dev/null)" = "$5|$5|probe-tls|$4|18789|3600|3600" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o" "$oc_host"
+  check "Objects of ${xr_o} are all Synced=True; deployment stays Ready=False on the nodeless plane, the other six are Ready=True" \
+    wait_until 120 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+      -o jsonpath="{range .items[*]}{.metadata.annotations.crossplane\.io/composition-resource-name}={.status.conditions[?(@.type==\"Synced\")].status}/{.status.conditions[?(@.type==\"Ready\")].status}{\"\n\"}{end}" 2>/dev/null \
+      | sort | tr "\n" " ")" = "config=True/True deployment=True/False ingress=True/True namespace=True/True pvc=True/True secret=True/True service=True/True " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_o" "$obj"
+
   # 4. helm preset: the render is checked on the composed Release's spec; the
   # install is opt-in (provider-helm fetches the chart from the internet and
   # installs it onto the plane). The XR goes right after either way; in the
@@ -1701,7 +1835,7 @@ workload_probe() {
   # workload_teardown's is used for the leftovers of an interrupted run and by
   # the publish probe's own teardown. The probe namespace must still answer, so
   # a dead API server cannot pass this.
-  for x in "$xr_m" "$xr_h" "$xr_helm"; do
+  for x in "$xr_m" "$xr_h" "$xr_o" "$xr_helm"; do
     "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
   # 300 s: when the publish round trip is skipped, nothing stands between the
@@ -1713,14 +1847,14 @@ workload_probe() {
       [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
       for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
       for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_helm},${xr_hp})" \
-    "$xr_m $xr_h $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_helm $ns_hp"
+    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_o},${xr_helm},${xr_hp})" \
+    "$xr_m $xr_h $xr_o $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_o $ns_helm $ns_hp"
   # The check above is the verdict; this is only cleanup. If the cascade was
   # too slow, finish it with the finalizer fallback before the probe namespace
   # goes: deleting the namespace under composed resources that are still there
   # takes ProviderConfig local away from them and leaves the namespace
   # Terminating for good, which fails the next run at its first step.
-  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_helm" "$xr_hp" || true
+  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_o" "$xr_helm" "$xr_hp" || true
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 

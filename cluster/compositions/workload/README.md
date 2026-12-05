@@ -3,8 +3,8 @@
 Phase 3, item 3. `Workload` is what a user of the control plane applies to run something inside a
 cluster the plane provisioned: a namespaced `apiextensions.crossplane.io/v2` composite resource in
 the group `platform.railway.crossplane.io`, used directly (no claim). `spec.clusterRef` names the
-`KubernetesCluster` in the same namespace, `spec.preset` says what to render (`hermes`, `helm` or
-`manifests`) and exactly one block of the same name carries that preset's settings. One Composition,
+`KubernetesCluster` in the same namespace, `spec.preset` says what to render (`hermes`, `openclaw`,
+`helm` or `manifests`) and exactly one block of the same name carries that preset's settings. One Composition,
 `workload-presets`, branches on the preset and renders everything to two kinds:
 [`provider-kubernetes`](https://github.com/crossplane-contrib/provider-kubernetes) v1.4.1
 `Object`s and [`provider-helm`](https://github.com/crossplane-contrib/provider-helm) v1.5.0
@@ -16,7 +16,7 @@ verify` applies the same directory.
 
 | File               | What it is                                                                                                                                                                   |
 |--------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, eight CEL rules on `spec`, two at the schema root and one on `spec.publish.railway.variableName`. |
+| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, nine CEL rules on `spec`, two at the schema root and one on `spec.publish.railway.variableName`. |
 | `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset, the publish block and the XR status), `ready` (function-auto-ready). |
 | `README.md`        | This file.                                                                                                                                                                   |
 
@@ -27,9 +27,10 @@ verify` applies the same directory.
 | Field             | Type   | Required | Default         | Meaning                                                                                                                                                                                                                                 |
 |-------------------|--------|----------|-----------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `clusterRef.name` | string | yes      |                 | The `KubernetesCluster` in this namespace, and the name of the two `ProviderConfig`s the composed resources use (see [How the target cluster is reached](#how-the-target-cluster-is-reached)). DNS-1123 label.                             |
-| `preset`          | string | yes      |                 | `hermes`, `helm` or `manifests`. Exactly the block of the same name must be set.                                                                                                                                                       |
+| `preset`          | string | yes      |                 | `hermes`, `openclaw`, `helm` or `manifests`. Exactly the block of the same name must be set.                                                                                                                                           |
 | `targetNamespace` | string | no       | `metadata.name` | Namespace inside the target cluster that every rendered object gets; the Composition creates it. The default is applied by the Composition, not the CRD, so a `Workload` that relies on it needs a `metadata.name` that is a DNS-1123 label. |
 | `hermes`          | object | iff `preset: hermes` | | See below.                                                                                                                                                                                                                              |
+| `openclaw`        | object | iff `preset: openclaw` | | See below.                                                                                                                                                                                                                            |
 | `helm`            | object | iff `preset: helm`   | | See below.                                                                                                                                                                                                                              |
 | `manifests`       | object | iff `preset: manifests` | | See below.                                                                                                                                                                                                                          |
 | `publish`         | object | no       |                 | Optional: write the endpoint to an existing Railway service as a `Variable`, through an operator-owned `RailwayPublishTarget`. See [Publishing the endpoint to Railway](#publishing-the-endpoint-to-railway).                             |
@@ -48,6 +49,20 @@ verify` applies the same directory.
 | `tlsSecretName`    | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
 | `resources.cpu`    | string  | no       | `"2"`                                | CPU, as both request and limit. The default does not schedule on one `s-1vcpu-2gb` node (see [What the live run showed](#what-the-live-run-showed)).                                                                       |
 | `resources.memory` | string  | no       | `4Gi`                                | Memory, as both request and limit. Same remark.                                                                                                                                                                           |
+
+`spec.openclaw` (there is no `replicas` field: the Deployment always has one replica):
+
+| Field              | Type   | Required | Default                                      | Meaning                                                                                                                                                                                                 |
+|--------------------|--------|----------|----------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `image`            | string | no       | `ghcr.io/openclaw/openclaw:2026.11.10-slim`  | The Gateway image. The default is a pinned release (see [The openclaw preset](#the-openclaw-preset) for why it is not the tag in OpenClaw's own manifest); bumping it is a deliberate change here.       |
+| `volumeSize`       | string | no       | `10Gi`                                       | Size of the state volume mounted at `/home/node/.openclaw`. A Kubernetes quantity.                                                                                                                       |
+| `storageClassName` | string | no       | unset                                        | StorageClass of the state volume; unset takes the cluster default (`do-block-storage` on DOKS). OpenClaw needs local or block storage, not NFS.                                                         |
+| `secretRef.name`   | string | yes      |                                              | A Secret in the XR's namespace whose keys are OpenClaw environment variables: `OPENCLAW_GATEWAY_TOKEN` and at least one model provider key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`). |
+| `host`             | string | no       | unset                                        | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the gateway token travels in clear. The endpoint built from it is also the one origin the Control UI is allowed from, written on first boot only (see [The openclaw preset](#the-openclaw-preset)). Same restriction as `hermes.host`: a DNS-1123 subdomain of at most 253 characters. |
+| `ingressClassName` | string | no       | `nginx`                                      | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                       |
+| `tlsSecretName`    | string | no       | unset                                        | As `hermes.tlsSecretName`: a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand. With `host`, the Ingress gets `spec.tls` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
+| `resources.cpu`    | string | no       | unset: request `250m`, limit `1`             | CPU of the `gateway` container. A value set here is both request and limit, as in `hermes`. Unset, the Composition takes OpenClaw's own request and limit. The schema has no default for it.              |
+| `resources.memory` | string | no       | unset: request `512Mi`, limit `2Gi`          | Memory of the `gateway` container. Same rule.                                                                                                                                                           |
 
 `spec.helm`:
 
@@ -76,16 +91,18 @@ verify` applies the same directory.
 | `variableName`   | string | no       | `<METADATA_NAME>_ENDPOINT` | Name of the variable. The default is `metadata.name` upper-cased with dashes replaced by underscores, plus `_ENDPOINT` (`hermes-dev` gives `HERMES_DEV_ENDPOINT`). Set or defaulted, the name must be listed in the target's `spec.variableNames`. Pattern `^[A-Z][A-Z0-9_]*(_ENDPOINT\|_URL)$`, at most 255 characters; a CEL rule refuses names starting with `RAILWAY_` and the database URLs (`DATABASE_URL`, `DATABASE_PUBLIC_URL`, `DATABASE_PRIVATE_URL`, `REDIS_URL`, `REDIS_PUBLIC_URL`, `REDIS_PRIVATE_URL`, `MONGO_URL`, `MONGO_PUBLIC_URL`, `MYSQL_URL`, `MYSQL_PUBLIC_URL`, `POSTGRES_URL`). |
 
 The CEL rules on `spec` (copied by Crossplane into the generated CRD, evaluated after defaulting),
-in words: `spec.hermes` is present if and only if `preset` is `hermes`; the same for `helm` and
-`manifests`; every `manifests.items` entry has `apiVersion` and `kind`; no item's `kind` is in the
+in words: `spec.hermes` is present if and only if `preset` is `hermes`; the same for `openclaw`
+(`(self.preset == 'openclaw') == has(self.openclaw)`, message `spec.openclaw is required when
+preset is openclaw and not allowed otherwise`), `helm` and `manifests`; every `manifests.items` entry has `apiVersion` and `kind`; no item's `kind` is in the
 cluster-scoped list above unless `manifests.allowClusterScoped` is true; `helm.chart` has `url`, or
 both `repository` and `name`; `helm.chart.version` is set (`!has(self.helm) ||
 has(self.helm.chart.version)`, message `helm.chart.version is required (an unpinned chart
 floats)`); and `spec.publish` is set only when `spec.hermes`, `spec.hermes.host` and
 `spec.hermes.tlsSecretName` are (`!has(self.publish) || (has(self.hermes) && has(self.hermes.host)
 && has(self.hermes.tlsSecretName))`, message `spec.publish requires the hermes preset with
-spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public endpoint is published;
-helm and manifests workloads have no endpoint of their own)`). Two more rules sit at the schema
+spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public hermes endpoint is
+published; an openclaw endpoint is not, and helm and manifests workloads have no endpoint of their
+own)`). Two more rules sit at the schema
 root, the only place that can read `metadata.name`, and apply when `spec.publish` is set without
 `variableName`: `metadata.name` must then match `^[a-z]([-a-z0-9]*[a-z0-9])?$` (a name with a dot
 or a leading digit would derive an invalid variable name) and must not start with `railway-` (it
@@ -97,7 +114,7 @@ would derive a reserved one). The literal rules are in `xrd.yaml`.
 |-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `targetNamespace` | The namespace inside the target cluster (`spec.targetNamespace` or `metadata.name`).                                                                   |
 | `providerConfig`  | Name of the `ProviderConfig`s the composed resources use (`spec.clusterRef.name`).                                                                      |
-| `endpoint`        | `hermes`: what the rendered Ingress serves: `https://<host>` when `spec.hermes.host` and `spec.hermes.tlsSecretName` are set, `http://<host>` with `host` alone, else `http://<name>.<targetNamespace>.svc:8642`. Empty for `helm` and `manifests`. |
+| `endpoint`        | `hermes`: what the rendered Ingress serves: `https://<host>` when `spec.hermes.host` and `spec.hermes.tlsSecretName` are set, `http://<host>` with `host` alone, else `http://<name>.<targetNamespace>.svc:8642`. `openclaw`: the same three forms from `spec.openclaw.host` and `spec.openclaw.tlsSecretName`, with port 18789 in the in-cluster URL. Empty for `helm` and `manifests`. |
 | `publish`         | The publish verdict in one line (see [the verdicts](#verdicts)); empty when `spec.publish` is unset.                                                     |
 | `publishedVariable` | Name of the Railway variable the endpoint is written to (`spec.publish.railway.variableName`, default `<METADATA_NAME>_ENDPOINT`). Set only while the `Variable` is composed, freshly published or retained; empty otherwise. |
 | `publishedValue`  | The URL last published, set by the Composition on every fresh publish and carried forward while the `Variable` is retained; empty when nothing is published. The frozen Secret is restored from it (see [the freeze](#verdicts)), so operators should not grant tenants write access to the `workloads/status` subresource. |
@@ -116,8 +133,8 @@ the Composition adds a `Published` condition to them.
 once every composed resource is. Objects and Releases are managed resources with a `Ready`
 condition, so auto-ready's condition pass covers them; an Object's own `Ready` follows its
 `spec.readiness.policy`, which provider-kubernetes's CRD defaults to `SuccessfulCreate` (Ready once
-the apply succeeded). Only the Deployment Object sets a readiness block; every other Object takes
-the default.
+the apply succeeded). Only the Deployment Object of `hermes` and of `openclaw` sets a readiness
+block; every other Object takes the default.
 
 Every composed resource gets `spec.providerConfigRef: {kind: ProviderConfig, name:
 <clusterRef.name>}`. Objects get explicit names, `<xr name>-<composition resource name>`, so
@@ -134,9 +151,15 @@ does not order). The Release's `metadata.name` is `spec.helm.releaseName` or the
 | `hermes`    | `deployment`              | `Object`  | `apps/v1 Deployment <name>`: 1 replica, strategy `Recreate`, labels `app.kubernetes.io/name: hermes-agent`, `app.kubernetes.io/instance: <name>`; pod spec with `automountServiceAccountToken: false` and `securityContext.seccompProfile.type: RuntimeDefault`; container `hermes` from `image` with `securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL], add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]}, seccompProfile: {type: RuntimeDefault}}` (the image starts as root and drops to uid 10000 through s6-overlay, so `runAsNonRoot` cannot be set; `readOnlyRootFilesystem` is untested and not set; see [The hermes container's capabilities](#the-hermes-containers-capabilities)), `args: [gateway, run]`, env `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642`, `HERMES_HOME=/opt/data`, `envFrom` the Secret, port `api` 8642, `/opt/data` from the PVC, TCP readiness probe on 8642 (20 s initial delay, every 10 s), requests = limits from `resources`. `dependsOn` the Namespace, Secret and PVC Objects. | `DeriveFromCelQuery`: `object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')` |
 | `hermes`    | `service`                 | `Object`  | `v1 Service <name>`, ClusterIP, port 8642 to 8642, selecting the labels.                                                                                                                                                              | default (`SuccessfulCreate`)                                    |
 | `hermes`    | `ingress`                 | `Object`  | Only when `host` is set: `networking.k8s.io/v1 Ingress <name>`, `ingressClassName`, one rule `host` -> service `<name>:8642`, path `/` Prefix; with `tlsSecretName`, `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]`.      | default (`SuccessfulCreate`)                                    |
+| `openclaw`  | `secret`                  | `Object`  | `v1 Secret <name>-env` (`type: Opaque`); its `data` is copied by provider-kubernetes from `spec.openclaw.secretRef`, by the same mechanism as the hermes Secret (below). `dependsOn` the Namespace Object.                               | default (`SuccessfulCreate`)                                    |
+| `openclaw`  | `config`                  | `Object`  | `v1 ConfigMap <name>-config` with two keys: `openclaw.json` (OpenClaw's own Kubernetes config with `gateway.bind: "lan"` and, when `host` is set, `gateway.controlUi.allowedOrigins: [<status.endpoint>]`) and `AGENTS.md` (OpenClaw's own text). The init container copies each to the state volume only when it is missing there. | default (`SuccessfulCreate`)                                    |
+| `openclaw`  | `pvc`                     | `Object`  | `PersistentVolumeClaim <name>-data`, ReadWriteOnce, `volumeSize`, `storageClassName` when set.                                                                                                                                         | default (`SuccessfulCreate`)                                    |
+| `openclaw`  | `deployment`              | `Object`  | `apps/v1 Deployment <name>`: 1 replica, strategy `Recreate`, labels `app.kubernetes.io/name: openclaw`, `app.kubernetes.io/instance: <name>`; pod spec with `automountServiceAccountToken: false` and `securityContext: {fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: {type: RuntimeDefault}}`; init container `init-config` (`busybox:1.38`, uid and gid 1000) that seeds `openclaw.json` and `workspace/AGENTS.md` from the ConfigMap when missing and prepares `/tmp-volume/gateway-tmp` with mode 1777; container `gateway` from `image` with `command: [node, /app/dist/index.js, gateway, run]`, `securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}`, env `HOME=/home/node`, `OPENCLAW_CONFIG_DIR=/home/node/.openclaw`, `XDG_CACHE_HOME=/home/node/.openclaw/.cache`, `NODE_ENV=production`, `envFrom` the Secret, port `gateway` 18789, `/home/node/.openclaw` from the PVC, `/tmp` from an `emptyDir` (`subPath: gateway-tmp`), three exec probes that run `node` against `127.0.0.1:18789` and check the JSON answer (`/readyz` with `ready === true` for startup, up to 30 tries 10 s apart, and for readiness; `/healthz` with `ok === true` for liveness), resources from `resources`. `dependsOn` the Namespace, Secret, ConfigMap and PVC Objects. | `DeriveFromCelQuery`, the same query as `hermes`                |
+| `openclaw`  | `service`                 | `Object`  | `v1 Service <name>`, ClusterIP, port `gateway` 18789 to 18789, selecting the labels.                                                                                                                                                  | default (`SuccessfulCreate`)                                    |
+| `openclaw`  | `ingress`                 | `Object`  | Only when `host` is set: `networking.k8s.io/v1 Ingress <name>`, `ingressClassName`, one rule `host` -> service `<name>:18789`, path `/` Prefix; with `tlsSecretName`, the same `spec.tls` as `hermes`; annotations `nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and `nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"`. | default (`SuccessfulCreate`)                                    |
 
-So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 or 6; `status.objects`
-says which. A last document of the XR's own type with no composition-resource-name annotation
+So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 or 6, `openclaw` 6 or
+7; `status.objects` says which. A last document of the XR's own type with no composition-resource-name annotation
 updates the XR's status (function-go-templating v0.13.3 README, "Updating status").
 
 **The Hermes Secret.** Nothing sensitive passes through the Composition: the endpoint URL of
@@ -221,6 +244,86 @@ the hermes preset, in short. The guidance is on the
   `API_SERVER_HOST=0.0.0.0` (see "Hermes facts" above). The warning is recorded here and not
   acted on.
 
+### The openclaw preset
+
+[OpenClaw](https://github.com/openclaw/openclaw) (MIT) is a self-hosted AI agent gateway. The
+preset was added on 2026-12-05. It follows the Kubernetes manifests OpenClaw publishes and its
+install pages (docs.openclaw.ai, `install/kubernetes` and `install/docker`, read 2026-12-05). It
+is proven on the harness only and has not been run on a cluster; see [What is proven and what is not](#what-is-proven-and-what-is-not).
+
+**What is OpenClaw's and what is ours.** The pod spec is OpenClaw's: one pod, strategy `Recreate`,
+the init container and its script, the security contexts, the four environment variables, the
+three probes, the three volumes and the resources of both containers. The Composition changes
+five things:
+
+- The image comes from `spec.openclaw.image`.
+- The gateway token and the provider keys come from the env Secret with `envFrom`. OpenClaw's
+  manifest names five keys one by one with `secretKeyRef`.
+- The labels are `app.kubernetes.io/name: openclaw` and `app.kubernetes.io/instance: <name>`.
+- `openclaw.json` binds `"lan"`, not `"loopback"`. OpenClaw's manifest binds loopback because it
+  expects a port-forward. A Service or an Ingress cannot reach a loopback bind. `"lan"` is what
+  OpenClaw's Docker flow sets.
+- With `host`, `openclaw.json` gets `gateway.controlUi.allowedOrigins` with one entry, the
+  endpoint: `https://<host>` with `tlsSecretName`, `http://<host>` without. OpenClaw's Docker flow
+  sets this list to the origins the Control UI is opened from. Without `host` the list is not
+  written.
+
+**The Secret keys.** The Secret that `secretRef` names must hold `OPENCLAW_GATEWAY_TOKEN`
+(`openclaw.json` sets `gateway.auth.mode: "token"`) and at least one provider key:
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`. Every key of the
+Secret becomes an environment variable of the `gateway` container. The copy works as for hermes
+(see "The Hermes Secret" above), with the same finalizer on the source Secret and the same late
+arrival of a changed key. The CRD cannot check which keys the Secret holds.
+
+**The config is seeded once.** The init container copies `openclaw.json` and `AGENTS.md` from the
+ConfigMap to the state volume only when the file is missing there. After the first boot the copy
+on the volume is the one OpenClaw reads and edits. So a later change of `host` or `tlsSecretName`
+updates the ConfigMap, the Ingress and `status.endpoint`, but not `allowedOrigins` on a volume
+that already booted. OpenClaw's reseed is to delete `openclaw.json` on the volume and restart the
+pod; that drops what OpenClaw wrote to the file since. A change of the ConfigMap does not restart
+the pod either.
+
+**The image pin.** The default is `ghcr.io/openclaw/openclaw:2026.11.10-slim`, released on
+2026-11-25 and confirmed present on ghcr.io on 2026-12-05. OpenClaw's own manifest pins the older
+`2026.7.1-2-slim`. The preset does not follow it, because advisories were fixed after that tag;
+the last high-severity fix published by 2026-12-05 is in 2026.11.4. The init image is
+`busybox:1.38`, as in OpenClaw's manifest, confirmed on Docker Hub; it is not a field of the API.
+The probes use `/readyz` and `/healthz` as OpenClaw's manifest does. Newer images also have
+`/startupz`; its JSON answer was not checked, so the preset does not use it.
+
+**The Ingress timeouts.** The Gateway speaks WebSocket. The Ingress carries
+`nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and
+`nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"`. The need comes from a third-party guide
+and is unverified. An ingress controller of another class ignores both annotations.
+
+**Resources.** Unset, the `gateway` container requests 250m CPU and 512Mi memory under a limit of
+1 CPU and 2Gi memory, OpenClaw's values. The init container keeps OpenClaw's 50m and 32Mi under
+100m and 64Mi. Whether the pod schedules on one `s-1vcpu-2gb` node, beside an ingress controller,
+has not been run. A value set in `resources` is both request and limit, as in `hermes`.
+
+**Publishing.** `spec.publish` is not allowed with `openclaw`. The CEL rule admits it only with
+`spec.hermes`, and the Composition refuses any other preset as well.
+
+### The openclaw container's security context
+
+Both containers run as uid and gid 1000, not root. The `gateway` container sets `runAsNonRoot:
+true`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` and drops `ALL`
+capabilities. It adds none back, unlike hermes. The pod sets `fsGroup: 1000` with
+`fsGroupChangePolicy: OnRootMismatch`, the `RuntimeDefault` seccomp profile and
+`automountServiceAccountToken: false`. The init container sets only `runAsUser` and `runAsGroup`,
+as in OpenClaw's manifest.
+
+Nothing here needs more than the Pod Security `baseline` profile: no privileged container, no
+host namespace, no `hostPath`, no `hostPort`, no added capability. So the namespace's `enforce:
+baseline` label admits the pod. This follows from the profile's rules and the rendered spec; it
+has not been run against an API server yet.
+
+The root filesystem is read-only, so the Gateway writes in two places only: the state volume at
+`/home/node/.openclaw` (`XDG_CACHE_HOME` points into it) and `/tmp`. `/tmp` is the `gateway-tmp`
+directory of an `emptyDir`, which the init container creates with mode 1777. An image set through
+`spec.openclaw.image` gets the same security context, so it has to work as uid 1000 on a
+read-only root filesystem.
+
 ## Publishing the endpoint to Railway
 
 With `spec.publish.railway`, the Composition writes the endpoint to an existing Railway service as
@@ -241,7 +344,8 @@ plane's admin identity here; an in-cluster install with the RBAC manager would n
 aggregated to Crossplane for the target kind. The variable is written only when all of this holds:
 
 1. the workload is a `hermes` workload with an `https://` endpoint (already guaranteed by the CEL
-   rule that allows publish only with `hermes.host` and `hermes.tlsSecretName`);
+   rule that allows publish only with `hermes.host` and `hermes.tlsSecretName`; an `openclaw`
+   workload is not published, whatever its endpoint);
 2. the target exists;
 3. the Workload's namespace is in the target's `spec.allowedNamespaces` (absent or empty means
    nobody);
@@ -433,8 +537,8 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   privileged containers, `hostPath` volumes, host namespaces, `hostPort` and dangerous capabilities
   for every Pod created in it, whoever creates the Pod: a Deployment or Job from the `manifests`
   preset, a Helm chart's workloads (the `helm` preset installs into the same labelled namespace, so
-  baseline applies to its pods too), a controller acting on a custom resource. The hermes Deployment
-  is written to pass it (see the table above). A `manifests` or `helm` workload that needs more than
+  baseline applies to its pods too), a controller acting on a custom resource. The hermes and
+  openclaw Deployments are written to pass it (see the table above). A `manifests` or `helm` workload that needs more than
   baseline has to bring its own namespace (`allowClusterScoped` with a Namespace item, or
   `skipCreateNamespace` with a chart that creates the namespace) and answers for that namespace.
 - **CEL kind deny list** (`xrd.yaml`): the cluster-scoped kinds and `List` are refused at admission
@@ -468,8 +572,8 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   own namespace, and that is where the `KubernetesCluster` Composition writes the per-cluster
   ProviderConfigs. A Workload in another namespace finds no ProviderConfig and stays `Synced=False`.
 - **The namespace is the tenancy boundary.** `create workloads` in a namespace is, in effect, read
-  of every Secret in it (`hermes.secretRef` makes provider-kubernetes copy any Secret the provider
-  can read in that namespace into the target cluster) and admin on every cluster whose
+  of every Secret in it (`hermes.secretRef` and `openclaw.secretRef` make provider-kubernetes copy
+  any Secret the provider can read in that namespace into the target cluster) and admin on every cluster whose
   ProviderConfigs live there (the Objects and Releases run with the cluster-admin kubeconfig). Keep
   Workload RBAC apart from view RBAC: a user who may only read Workloads must not be able to create
   them, and a namespace that holds a `KubernetesCluster` is for the operators of that cluster.
@@ -495,8 +599,8 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   whose namespace does not exist yet fails its first apply and succeeds on a retry; readiness is
   eventual.
 - **Secret data stays out of Object status.** The supervisor runs provider-kubernetes with
-  `--sanitize-secrets` on this plane, so the `data` of a Secret an Object manages (the hermes `-env`
-  Secret) is redacted from `status.atProvider.manifest`. Reading Objects therefore does not reveal
+  `--sanitize-secrets` on this plane, so the `data` of a Secret an Object manages (the `-env`
+  Secret of a hermes or openclaw workload) is redacted from `status.atProvider.manifest`. Reading Objects therefore does not reveal
   the copied Secret; reading the source Secret itself still needs Secret read in the namespace.
 
 ## Trying it
@@ -548,6 +652,44 @@ spec:
     # targetNamespace defaults to hermes-dev. On one s-1vcpu-2gb node the default
     # resources (cpu "2", memory 4Gi) do not schedule; the live run of 2026-12-05 set
     # resources: {cpu: 250m, memory: 512Mi}.
+```
+
+`openclaw`, with a TLS Ingress (the same needs as above: an ingress controller of class `nginx`
+and a `kubernetes.io/tls` Secret `openclaw-dev-tls` in the target namespace `openclaw-dev`) and an
+env Secret the user creates first. The gateway token is any long random string the user chooses;
+the files are written as in the hermes example, without a trailing newline:
+
+```sh
+umask 077                                                # files written below: owner-only
+printf %s "$(cat ./saved-gateway-token)" > ./gateway-token          # no trailing newline
+printf %s "$(cat ./downloaded-anthropic-key)" > ./anthropic-key
+
+kubectl -n platform create secret generic openclaw-dev-env \
+  --from-file=OPENCLAW_GATEWAY_TOKEN=./gateway-token \
+  --from-file=ANTHROPIC_API_KEY=./anthropic-key          # from files, never on a command line
+
+rm ./saved-gateway-token ./downloaded-anthropic-key ./gateway-token ./anthropic-key
+```
+
+```yaml
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: openclaw-dev
+  namespace: platform
+spec:
+  clusterRef:
+    name: hermes-dev
+  preset: openclaw
+  openclaw:
+    secretRef:
+      name: openclaw-dev-env
+    host: openclaw.example.com
+    tlsSecretName: openclaw-dev-tls   # status.endpoint: https://openclaw.example.com; without it, http://
+    # image, volumeSize, ingressClassName and resources take their defaults;
+    # targetNamespace defaults to openclaw-dev. host is written to the state
+    # volume on first boot only (see "The openclaw preset"). Not run on a
+    # cluster yet.
 ```
 
 `helm`, ingress-nginx from its chart repository (`chart.version` is required; `4.13.0` is a
@@ -616,8 +758,22 @@ and the Crossplane v2.2.1 source, all checked out under `.work/native/src/`. The
 was added on 2026-11-30 against this repository's own `Variable` CRD
 (`package/crds/railway.m.crossplane.io_variables.yaml`) and `terraform-provider-railway`'s
 `internal/provider/resource_variable.go`, and rewritten on 2026-12-04 around
-`RailwayPublishTarget` (PR #26 review).
+`RailwayPublishTarget` (PR #26 review). The `openclaw` preset was added on 2026-12-05 from
+OpenClaw's own Kubernetes manifests and install pages.
 
+- **The openclaw preset is proven on the harness only** (2026-12-05). `hack/native-cluster.sh
+  verify` checks its admission cases, the rendering and the applied objects: the seven Objects of
+  a Workload with `host` and `tlsSecretName`, the Secret copied by key names, `openclaw.json`
+  parsed, the Deployment's security context, image, environment and default resources, the Service
+  and the Ingress. The harness has no kubelet, so no pod starts there and the Deployment Object and
+  the XR stay `Ready=False`. Not asserted: the variants without `host` or without TLS, the probes,
+  the init container's script and the explicit-field overrides (listed in the
+  [fixtures README](../../../hack/fixtures/workload/README.md)).
+- **The openclaw preset has not been run on a real cluster.** Unproven live: that the pod starts
+  with this rendering (the init container, uid 1000 on a read-only root, the pinned image), the
+  probes, the `lan` bind behind a Service, the Control UI over the Ingress with `allowedOrigins`,
+  WebSocket through ingress-nginx with the two timeout annotations, the Pod Security `baseline`
+  admission of the pod, and a model call.
 - **No render test is in this repository.** The template and the CEL rules are proven by the
   harness only: the API server's CRD validation (CEL type-checking against the schema and the cost
   estimate) when the XRD becomes `Established`, the template when the fixtures reconcile.
@@ -639,7 +795,8 @@ was added on 2026-11-30 against this repository's own `Variable` CRD
 - **Also on the harness** (same day, final tree): the `<hash>` in the names, `status.publishedValue`,
   and a hand-edited frozen Secret being put back from it. **Not exercised**: the `Pending` reason
   on a frozen pair with a pending verdict, and the `; its Secret could not be restored` verdict.
-- **On the harness**: `hack/native-cluster.sh verify` applies each preset with
+- **On the harness**: `hack/native-cluster.sh verify` applies the `manifests`, `hermes`,
+  `openclaw` and `helm` presets with
   `clusterRef.name: local` against the harness-only `local` ProviderConfig. `manifests` is proven
   to `Ready=True`. For `hermes` the Objects are applied onto the plane itself: the Deployment,
   Service, PVC and Ingress land in the target namespace and the Secret is copied by
