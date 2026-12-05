@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-04._
+_Last updated 2026-12-05._
 
 ## End goal
 
@@ -20,7 +20,7 @@ the control-plane service itself and the user application. See
 | Build and unit tests | Passed 2026-11-20 on Go 1.26.11: `go build`, `go test`, `golangci-lint` with 0 issues. The patched Terraform provider builds from `hack/upstream/` and its tests pass. |
 | Live verification | `Project` create → visible in Railway → delete → gone, via kind + Crossplane 2.2.1 + the provider out-of-cluster (2026-08-25, repeated through the native control plane 2026-08-26, and over the internet from the Railway-hosted control plane 2026-11-25). No other kind has been exercised live. |
 | Upstream dependency | Blocked on [PR #93](https://github.com/terraform-community-providers/terraform-provider-railway/pull/93) (open, no activity since 2026-08-25). Upstream shipped 0.6.3 on 2026-10-19 **without** the fix. We build from a patch; see [The not-found patch](upstream/not-found-patch.md). |
-| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **in progress**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); the live DOKS cluster proof waits for the user's token ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md)). Item 3, the `Workload` XRD with presets, **harness-proven 2026-11-29** (all three presets render; `manifests` and `hermes` applied onto the plane itself); its live proof is pending together with item 2's ([The Workload API](architecture/control-plane.md#the-workload-api), [2026-11-29 report](reports/2026-11-29.md)). Item 4, the endpoint written back to a pre-existing Railway service as a `Variable` (`spec.publish.railway`), **PR #26 open; built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven**: the Workload names an operator-owned `RailwayPublishTarget` (the allowlist), and the Composition composes the endpoint Secret and the `Variable` once the target lists the namespace and the variable name and the Ingress Object is Ready; nothing has been run against the Railway API, and the live write is pending with items 2 and 3's proof ([The Workload API](architecture/control-plane.md#the-workload-api), [Terraform concepts](architecture/terraform-concepts.md), [2026-12-04 report](reports/2026-12-04.md)). |
+| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **in progress**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); the live DOKS cluster proof waits for the user's token ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md)). Item 3, the `Workload` XRD with presets, **harness-proven 2026-11-29** (all three presets render; `manifests` and `hermes` applied onto the plane itself); its live proof is pending together with item 2's ([The Workload API](architecture/control-plane.md#the-workload-api), [2026-11-29 report](reports/2026-11-29.md)). Item 4, the endpoint written back to a pre-existing Railway service as a `Variable` (`spec.publish.railway`), **merged 2026-12-04 (PR #26, `507cf02`); built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven only**: the Workload names an operator-owned `RailwayPublishTarget` (the allowlist), and the Composition composes the endpoint Secret and the `Variable` once the target lists the namespace and the variable name and the Ingress Object is Ready; nothing has been run against the Railway API, and the live write is pending with items 2 and 3's proof ([Publish an endpoint to Railway](platform/publish-to-railway.md), [The Workload API](architecture/control-plane.md#the-workload-api), [Terraform concepts](architecture/terraform-concepts.md), [2026-12-04 report](reports/2026-12-04.md)). The three kinds have user pages under [Platform APIs](platform/overview.md) since 2026-12-05. |
 | Package publishing | No xpkg or image has been pushed to a registry yet. CI workflows exist from the Upjet template but have not been exercised for a release. |
 
 ## Decisions
@@ -94,8 +94,9 @@ Decided 2026-11-26. In order:
    another supervised process (`crossplane-contrib/provider-upjet-digitalocean` v1.0.2, chosen on
    2026-11-28 because the hand-written `provider-digitalocean` is archived), a `KubernetesCluster`
    XRD with a DOKS Composition, a real cluster provisioned, its kubeconfig read back into the Secret
-   named by `spec.connectionSecretName` (composed by the Composition, since a Crossplane 2.x
-   namespaced XR publishes no connection Secret), and from that Secret a per-cluster
+   named by `spec.connectionSecretName` (written by the DigitalOcean provider, which the
+   Composition points there, since a Crossplane 2.x namespaced XR publishes no connection
+   Secret), and from that Secret a per-cluster
    `ProviderConfig` for provider-kubernetes and provider-helm, which also join the plane as
    supervised processes. On the harness, with a fake token, `verify` passes 113 checks: the three
    providers run, the XR renders into a DOKS `Cluster` and the kubeconfig Secret, and the provider
@@ -136,7 +137,9 @@ Decided 2026-11-26. In order:
    The same model applies to `KubernetesCluster`: a namespaced composite resource, no claim.
 4. **The endpoint written back** to the application's Railway service as a `Variable` through this
    provider, closing the loop described in the [Introduction](architecture/introduction.md).
-   **PR #26 is open; built 2026-12-02, fix round applied and harness-proven 2026-12-04.** The
+   **PR #26 was merged on 2026-12-04 as `507cf02`; built 2026-12-02, fix round applied and
+   harness-proven 2026-12-04.** How to use it is in
+   [Publish an endpoint to Railway](platform/publish-to-railway.md). The first
    review returned CHANGES REQUESTED, and the design changed after the
    [Terraform concepts review](architecture/terraform-concepts.md). The `Workload`'s optional
    `spec.publish.railway` names a `RailwayPublishTarget` with `targetRef.name` and carries no
@@ -157,7 +160,8 @@ Decided 2026-11-26. In order:
    the runs are in the [2026-12-04 report](reports/2026-12-04.md), the first build in the
    [2026-12-02 report](reports/2026-12-02.md).
 
-Two follow-ups were decided on 2026-12-04 from the same review, in this order, after PR #26:
+Two follow-ups were decided on 2026-12-04 from the same review, in this order, now that PR #26 is
+merged:
 
 - **Off-volume copies of the etcd snapshots.** The supervisor snapshots etcd every maintenance pass
   and keeps two, on the same volume as etcd, so losing the volume loses the record and its

@@ -1,6 +1,6 @@
 # Terraform concepts and how they map here
 
-_Last updated 2026-12-04. Written on 2026-12-03 against branch `phase-3/endpoint-publish` at
+_Last updated 2026-12-05. Written on 2026-12-03 against branch `phase-3/endpoint-publish` at
 `c3717bc` (PR #26). A review, not a record of shipped work: it explains what Terraform does in this
 project, maps Terraform's core concepts to their equivalents here, and uses that to settle the
 design of the publish allowlist. Every claim is marked as **read** (in source), **run** (on the
@@ -331,5 +331,7 @@ Decided by the user on 2026-12-04, each as recommended above.
 
 ## Status of PR #26
 
-The dated status of the PR and of the fix round that implements the decisions above is in the
-[2026-12-04 report](../reports/2026-12-04.md).
+PR #26 was merged on 2026-12-04 as `507cf02`. The dated record of the fix round that implements
+the decisions above is in the [2026-12-04 report](../reports/2026-12-04.md), the merge in the
+[2026-12-05 report](../reports/2026-12-05.md), and the feature as a user sees it in
+[Publish an endpoint to Railway](../platform/publish-to-railway.md).

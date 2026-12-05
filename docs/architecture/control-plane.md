@@ -530,8 +530,8 @@ is now a `WARNING` in the log that names the fix, and the `control plane UP` ban
 `compositions: WARNING: not applied (see log)` instead of `compositions: applied`; the harness's XRD
 `Established` and `ValidPipeline` checks catch a regression. The functions are registered by then,
 so every pipeline step already resolves to a FunctionRevision with the composition capability.
-Today the directory holds two product APIs, and the boot log reads `compositions applied (4
-object(s), 2 XRD(s))`. The first is `cluster/compositions/kubernetescluster/`, whose
+Today the directory holds two product APIs and one plain CRD, five objects in all: two XRDs, two
+Compositions and the `RailwayPublishTarget` CRD. The first is `cluster/compositions/kubernetescluster/`, whose
 [`README.md`](../../cluster/compositions/kubernetescluster/README.md) is the contract (every field,
 default and status): the XRD `kubernetesclusters.platform.railway.crossplane.io` (kind
 `KubernetesCluster`, `apiextensions.crossplane.io/v2`, namespaced, used directly with no claim,
@@ -543,7 +543,8 @@ true` and `writeConnectionSecretToRef.name` set to the XR's `spec.connectionSecr
 status document (`kubeconfigSecretName`, `providerConfig`, `clusterId`, `endpoint`), and whose
 `ready` step is function-auto-ready. The namespaced group (`kubernetes.digitalocean.m.crossplane.io`)
 is what a Composition composes in Crossplane 2.x, as for the Railway `Project`. The second is
-`cluster/compositions/workload/`, [The Workload API](#the-workload-api).
+`cluster/compositions/workload/`, [The Workload API](#the-workload-api). For usage rather than
+design, read [KubernetesCluster](../platform/kubernetescluster.md).
 
 **Where the kubeconfig lands.** In one Secret, written by the DigitalOcean provider: the Cluster's
 `writeConnectionSecretToRef` names `spec.connectionSecretName` (default `<name>-kubeconfig`) in the
@@ -634,9 +635,11 @@ deletion.
 ## The Workload API
 
 Phase 3 item 3 (built and proven on the harness 2026-11-29, the [report](../reports/2026-11-29.md)
-has the runs; nothing live yet) and item 4, publishing its endpoint to Railway (PR #26, fix round
-applied 2026-12-04, harness-proven only; the [2026-12-04 report](../reports/2026-12-04.md) has the
-runs). `Workload` is what a user applies to run something inside a cluster
+has the runs; nothing live yet) and item 4, publishing its endpoint to Railway (PR #26, merged
+2026-12-04 as `507cf02`, harness-proven only; the [2026-12-04 report](../reports/2026-12-04.md) has
+the runs). For usage rather than design, read [Workload](../platform/workload.md) and
+[Publish an endpoint to Railway](../platform/publish-to-railway.md).
+`Workload` is what a user applies to run something inside a cluster
 the plane provisioned: the XRD `workloads.platform.railway.crossplane.io` (kind `Workload`,
 `apiextensions.crossplane.io/v2`, namespaced, used directly, version `v1alpha1`) and one Composition,
 `workload-presets`, under `cluster/compositions/workload/`, whose
@@ -692,11 +695,11 @@ never passes through the Composition: the `secret` Object has no
 names in the XR's namespace (`spec.references[].patchesFrom`). Status carries `targetNamespace`,
 `providerConfig`, `endpoint` and `objects` from the first reconcile.
 
-**Publishing the endpoint to Railway** (Phase 3 item 4; PR #26, redesigned in its fix round on
-2026-12-04; harness-proven only). The optional `spec.publish.railway` writes the `hermes` endpoint
-to an existing Railway service as a `Variable` of this provider, so the application reads the URL
-from its own environment. This is the design in brief; the operator semantics are in the two
-READMEs linked below.
+**Publishing the endpoint to Railway** (Phase 3 item 4; PR #26, redesigned in its fix round and
+merged on 2026-12-04; harness-proven only). The optional `spec.publish.railway` writes the `hermes`
+endpoint to an existing Railway service as a `Variable` of this provider, so the application reads
+the URL from its own environment. This is the design in brief; the operator semantics are in the
+two READMEs linked below.
 
 - **The target object.** The Workload carries no Railway ID. `targetRef.name` names a
   `RailwayPublishTarget`, a plain cluster-scoped CRD the operator of the plane owns, in the pattern

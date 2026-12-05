@@ -19,6 +19,13 @@
 
 * [Resource overview](resources/overview.md)
 
+## Platform APIs
+
+* [Platform APIs overview](platform/overview.md)
+* [KubernetesCluster](platform/kubernetescluster.md)
+* [Workload](platform/workload.md)
+* [Publish an endpoint to Railway](platform/publish-to-railway.md)
+
 ## Upstream
 
 * [The not-found patch](upstream/not-found-patch.md)
@@ -35,6 +42,7 @@
 * [Development reports](reports/README.md)
   * [Phase 2 review](reports/phase-2-review.md)
   * [Phase 1 review](reports/phase-1-review.md)
+  * [2026-12-05](reports/2026-12-05.md)
   * [2026-12-04](reports/2026-12-04.md)
   * [2026-12-02](reports/2026-12-02.md)
   * [2026-11-29](reports/2026-11-29.md)
