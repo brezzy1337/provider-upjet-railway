@@ -7,8 +7,9 @@ _Last updated 2026-12-05._
 A Crossplane control plane hosted on Railway provisions Kubernetes clusters on DigitalOcean (then
 AWS and GCP). Inside those clusters will run [Hermes](https://hermes-agent.nousresearch.com) AI agent
 instances, to be reached from the user's Railway-hosted application over the cluster's ingress.
-The cluster and workload APIs are built and proven on the harness; no cluster has been provisioned
-live yet. Hermes is a Kubernetes workload, not a Railway service, so this provider's job is the Railway side only:
+The cluster and workload APIs are built, and on 2026-12-05 the plane provisioned its first live
+DOKS cluster and a Hermes agent on it answered over HTTPS through the cluster's ingress
+([2026-12-05 report](reports/2026-12-05.md)). Hermes is a Kubernetes workload, not a Railway service, so this provider's job is the Railway side only:
 the control-plane service itself and the user application. See
 [Architecture](architecture/control-plane.md).
 
@@ -20,7 +21,7 @@ the control-plane service itself and the user application. See
 | Build and unit tests | Passed 2026-11-20 on Go 1.26.11: `go build`, `go test`, `golangci-lint` with 0 issues. The patched Terraform provider builds from `hack/upstream/` and its tests pass. |
 | Live verification | `Project` create → visible in Railway → delete → gone, via kind + Crossplane 2.2.1 + the provider out-of-cluster (2026-08-25, repeated through the native control plane 2026-08-26, and over the internet from the Railway-hosted control plane 2026-11-25). No other kind has been exercised live. |
 | Upstream dependency | Blocked on [PR #93](https://github.com/terraform-community-providers/terraform-provider-railway/pull/93) (open, no activity since 2026-08-25). Upstream shipped 0.6.3 on 2026-10-19 **without** the fix. We build from a patch; see [The not-found patch](upstream/not-found-patch.md). |
-| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **in progress**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); the live DOKS cluster proof waits for the user's token ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md)). Item 3, the `Workload` XRD with presets, **harness-proven 2026-11-29** (all three presets render; `manifests` and `hermes` applied onto the plane itself); its live proof is pending together with item 2's ([The Workload API](architecture/control-plane.md#the-workload-api), [2026-11-29 report](reports/2026-11-29.md)). Item 4, the endpoint written back to a pre-existing Railway service as a `Variable` (`spec.publish.railway`), **merged 2026-12-04 (PR #26, `507cf02`); built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven only**: the Workload names an operator-owned `RailwayPublishTarget` (the allowlist), and the Composition composes the endpoint Secret and the `Variable` once the target lists the namespace and the variable name and the Ingress Object is Ready; nothing has been run against the Railway API, and the live write is pending with items 2 and 3's proof ([Publish an endpoint to Railway](platform/publish-to-railway.md), [The Workload API](architecture/control-plane.md#the-workload-api), [Terraform concepts](architecture/terraform-concepts.md), [2026-12-04 report](reports/2026-12-04.md)). The three kinds have user pages under [Platform APIs](platform/overview.md) since 2026-12-05. |
+| Control plane | Phase 1 done; merged to `main` 2026-11-21 (PR #3): `cluster/images/control-plane/` and `hack/native-cluster.sh`. Results and review findings in the [Phase 1 review](reports/phase-1-review.md). Phase 2 started 2026-11-21: B1 (PR #5), B2 (PR #6), B3 (PR #7), B4 (PR #8), B5 (PR #9) and etcd client authentication (PR #10) done and reviewed in the [Phase 2 review](reports/phase-2-review.md). **Deployed to Railway 2026-11-25** (project `do-k8-crossplane-control-plane`, service `control-plane`, sfo): boots in 16 s, reachable over the internet through the TCP proxy, `Project` smoke test passed; two deploy-day fixes, PR #13 (Dockerfile for Railway's validator) and PR #14 (token character set). Phase 2 done; see the [2026-11-25 report](reports/2026-11-25.md). Phase 3 under way: item 1, composition functions as supervised processes, **done 2026-11-26 on the harness and on Railway** (design in [Composition functions](architecture/control-plane.md#composition-functions), the runs in the [2026-11-26 report](reports/2026-11-26.md)). Item 2, DigitalOcean, **proven live 2026-12-05**: provider-upjet-digitalocean, provider-kubernetes and provider-helm as supervised processes, the `KubernetesCluster` XRD and its DOKS Composition, built and proven on the harness 2026-11-28 with a fake token (`verify` 113 PASS, 0 FAIL, 2 SKIP); on 2026-12-05 the Railway-hosted plane (`main` `5d26702`) created a real cluster (`sfo3`, `s-1vcpu-2gb`, one node), Ready about 7 minutes after the create, and deleted it again; the 7-day credential refresh is not proven ([Cloud and target-cluster providers](architecture/control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](reports/2026-11-28.md), [2026-12-05 report](reports/2026-12-05.md)). Item 3, the `Workload` XRD with presets, **harness-proven 2026-11-29, `helm` and `hermes` proven live 2026-12-05**: ingress-nginx through the `helm` preset, and a Hermes agent answering over HTTPS through the Ingress with its bearer key; the `manifests` preset on DOKS and a real model call are not proven ([The Workload API](architecture/control-plane.md#the-workload-api), [2026-11-29 report](reports/2026-11-29.md), [2026-12-05 report](reports/2026-12-05.md)). The live run found two Composition bugs (`version: latest` sent to the upgrade endpoint on every reconcile; the hermes container crash-looping with all capabilities dropped), fixed on the branch `fix/live-proof-findings` and applied to the live plane by hand; the image on Railway carries the old Compositions until that branch is merged and deployed. Item 4, the endpoint written back to a pre-existing Railway service as a `Variable` (`spec.publish.railway`), **merged 2026-12-04 (PR #26, `507cf02`); built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven only**: the Workload names an operator-owned `RailwayPublishTarget` (the allowlist), and the Composition composes the endpoint Secret and the `Variable` once the target lists the namespace and the variable name and the Ingress Object is Ready; nothing has been run against the Railway API, and the live write was not part of the 2026-12-05 run: it needs a target Railway service from the user ([Publish an endpoint to Railway](platform/publish-to-railway.md), [The Workload API](architecture/control-plane.md#the-workload-api), [Terraform concepts](architecture/terraform-concepts.md), [2026-12-04 report](reports/2026-12-04.md)). The three kinds have user pages under [Platform APIs](platform/overview.md) since 2026-12-05. |
 | Package publishing | No xpkg or image has been pushed to a registry yet. CI workflows exist from the Upjet template but have not been exercised for a release. |
 
 ## Decisions
@@ -89,8 +90,9 @@ Decided 2026-11-26. In order:
    [Composition functions](architecture/control-plane.md#composition-functions); the runs and the
    numbers in the [2026-11-26 report](reports/2026-11-26.md). `function-kcl` was not needed; keep
    the count low, each is a process.
-2. **DigitalOcean.** In progress: providers, XRD and Composition built and proven on the harness
-   2026-11-28; the live DOKS cluster proof waits for the user's token. The DigitalOcean provider as
+2. **DigitalOcean.** Proven live 2026-12-05: providers, XRD and Composition built and proven on the
+   harness 2026-11-28, and a real DOKS cluster created and deleted from the Railway-hosted plane on
+   2026-12-05 (below). The DigitalOcean provider as
    another supervised process (`crossplane-contrib/provider-upjet-digitalocean` v1.0.2, chosen on
    2026-11-28 because the hand-written `provider-digitalocean` is archived), a `KubernetesCluster`
    XRD with a DOKS Composition, a real cluster provisioned, its kubeconfig read back into the Secret
@@ -101,16 +103,43 @@ Decided 2026-11-26. In order:
    supervised processes. On the harness, with a fake token, `verify` passes 113 checks: the three
    providers run, the XR renders into a DOKS `Cluster` whose `writeConnectionSecretToRef` names the
    kubeconfig Secret, and the provider runs Terraform until the DigitalOcean API refuses the token.
-   Next step: set the sealed
-   `DIGITALOCEAN_TOKEN` on the Railway service and raise `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` from
-   70 to 100 (ten components now) before deploying, then the live proof: one `KubernetesCluster` in
-   `sfo3`, `s-1vcpu-2gb`, one node, `kubectl get nodes`, one `Object` and one `Release`, delete,
-   confirm gone, under the $1 ceiling. Design and limits in [Cloud and target-cluster
-   providers](architecture/control-plane.md#cloud-and-target-cluster-providers); the runs in the
-   [2026-11-28 report](reports/2026-11-28.md).
+   The live proof ran on 2026-12-05, after the sealed `DIGITALOCEAN_TOKEN` was set on the Railway
+   service, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` was set to 100 (ten components now) and `main`
+   `5d26702` was deployed with no drain warning. One `KubernetesCluster` in `sfo3`, `s-1vcpu-2gb`,
+   one node, was Ready about 7 minutes after DigitalOcean accepted the create; its node ran
+   Kubernetes v1.37.2; a kubeconfig from the provider-written Secret listed the node; `Object`s and
+   a `Release` went through the two per-cluster `ProviderConfig`s (item 3); the delete removed the
+   composed Cluster, the Secret and both `ProviderConfig`s in 11 seconds. The estimated cost from
+   list prices is under $0.05, under the $1 ceiling; it was not read from the bill. What the run
+   found:
+   - **A bug with `version: latest`.** Kept after the create, it made the provider call
+     DigitalOcean's upgrade endpoint on every reconcile, refused each time, so the composed Cluster
+     showed `Synced=False` while the cluster ran. Fixed on the branch `fix/live-proof-findings`:
+     the Composition now renders the version DigitalOcean reports once there is one. The fix was
+     seen working on the running cluster; a create from scratch with it is not proven.
+   - **The token scopes in the runbook were not enough.** DOKS tags every cluster, so the create
+     needs `tag:create`. The [runbook](getting-started/deploy-to-railway.md#the-digitalocean-tokens-scopes)
+     is corrected.
+   - **Still open:** the refresh of the cluster's 7-day credentials has not been observed, and the
+     user checks the DigitalOcean dashboard for leftover load balancers and volumes (the token
+     cannot list them).
+
+   Design and limits in [Cloud and target-cluster
+   providers](architecture/control-plane.md#cloud-and-target-cluster-providers); how to use it in
+   [KubernetesCluster](platform/kubernetescluster.md); the runs in the
+   [2026-11-28 report](reports/2026-11-28.md) and the [2026-12-05 report](reports/2026-12-05.md).
 3. **The `Workload` XRD with presets.** Built and proven on the harness 2026-11-29 (all three
-   presets render; `manifests` and `hermes` applied onto the plane itself; live proof on a DOKS
-   cluster pending, together with item 2's). Design in [The Workload
+   presets render; `manifests` and `hermes` applied onto the plane itself), and the `helm` and
+   `hermes` presets proven live on 2026-12-05 on the cluster of item 2: ingress-nginx through
+   `helm` was Ready in 42 seconds, and the Hermes agent answered over HTTPS through the Ingress
+   (`/health` 200, `/v1/models` 401 without the bearer key and 200 with it). The run found that the
+   hermes container crash-looped with all capabilities dropped, because the image starts as root
+   and drops to uid 10000; fixed on the branch `fix/live-proof-findings` by adding five
+   capabilities back. Not proven live: the `manifests` preset on DOKS, a real model call,
+   `readOnlyRootFilesystem`. The usage findings (the default `resources` do not fit
+   `s-1vcpu-2gb`, a trailing newline in the Secret, late Secret updates, deletion order) are on
+   the [Workload](platform/workload.md) page; the run is in the
+   [2026-12-05 report](reports/2026-12-05.md). Design in [The Workload
    API](architecture/control-plane.md#the-workload-api), the contract in
    `cluster/compositions/workload/README.md`, the runs in the [2026-11-29 report](reports/2026-11-29.md).
    As built: one Composition, `workload-presets`, branches on `spec.preset` (no selector on the XR),
@@ -175,9 +204,10 @@ merged:
 Done when a `Workload` with `preset: hermes` on a provisioned DOKS cluster answers on the cluster's
 ingress, and a `helm` or `manifests` workload lands beside it. The hermes Ingress needs an ingress
 controller on the cluster, which a `helm` Workload installing ingress-nginx provides, so the live
-proof of items 2 and 3 is one sequence: the `KubernetesCluster`, then a `helm` Workload
-(ingress-nginx), then a `hermes` Workload with a real Secret and host, and `tlsSecretName` if the
-ingress controller is fronted with TLS. Item 4 writes that endpoint back through a
+proof of items 2 and 3 was one sequence, run on 2026-12-05: the `KubernetesCluster`, then a `helm`
+Workload (ingress-nginx), then a `hermes` Workload with a Secret, a host and a `tlsSecretName`
+(a self-signed certificate). The `hermes` half of that criterion is met; a `manifests` workload has
+not been run on DOKS, and the agent made no model call. Item 4 writes that endpoint back through a
 `RailwayPublishTarget` naming the application's service, but the endpoint is only account-protected
 once the OIDC gateway in front of Hermes exists (still unbuilt): until then the published URL is
 public, and the agent's bearer token is what authenticates a caller. The per-platform Railway

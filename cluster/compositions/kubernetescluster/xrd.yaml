@@ -77,8 +77,11 @@ spec:
                 type: string
                 description: >-
                   Kubernetes version slug the cloud accepts. For DigitalOcean a version slug
-                  from `doctl kubernetes options versions`, or latest. A lower version than
-                  the running one recreates the cluster.
+                  from `doctl kubernetes options versions`, or latest. With latest (the
+                  default) the cloud picks the version at create and the Composition then
+                  keeps the version the cloud reports, so it never asks for an upgrade. Any
+                  other slug is managed as given. A lower version than the running one
+                  recreates the cluster.
                 default: latest
               connectionSecretName:
                 type: string

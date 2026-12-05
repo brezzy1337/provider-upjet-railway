@@ -1,6 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-11-28 (the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
+_Last updated 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
+the live service's drain window set to 100 s and `main` `5d26702` deployed; on 2026-11-28 the
+`DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
 functions and the two deploys of that day are noted under Later deploys); otherwise written after
 the first deploy, 2026-11-25. The deploy and the `Project` smoke test over the
@@ -22,8 +24,8 @@ only secrets a person supplies are three, plus three ordinary settings.
 | TCP proxy | application port `6443`, created **before the first deploy** | the API server serves its own TLS; Railway assigns the public `domain:port` |
 | `RAILWAY_TOKEN` | a Railway workspace (team) or account token, **sealed** | see [Authentication](authentication.md); project tokens are rejected |
 | `CP_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes every Secret in etcd unreadable |
-| `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes `kubernetes:create`, `kubernetes:read`, `kubernetes:update`, `kubernetes:delete`, `kubernetes:access_cluster`, `regions:read`, `sizes:read`, `vpc:read`, 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CP_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CP_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and is still at 70, to be raised to 100 before the next deploy (the supervisor warns `100 is recommended` otherwise) |
+| `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes (listed under [The DigitalOcean token's scopes](#the-digitalocean-tokens-scopes)), 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not Full Access and not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CP_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CP_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
 | `CP_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
@@ -44,6 +46,22 @@ crash-looped because `crossplane core start` could not bind its metrics port 808
 :8080: bind: address already in use`; the functions' SDK had taken it), and the supervisor's 180 s
 readiness gate restarted the container each time (the start order was then fixed; see
 [Composition functions](../architecture/control-plane.md#composition-functions)).
+
+### The DigitalOcean token's scopes
+
+A DigitalOcean personal access token carries either Full Access or a list of custom scopes. A scope
+is one permission, written `resource:action`. Use custom scopes, never Full Access. The list below
+comes from the first live cluster, on 2026-12-05 ([report](../reports/2026-12-05.md)).
+
+| Scopes | Status |
+|--------|--------|
+| `kubernetes:create`, `kubernetes:read`, `kubernetes:update`, `kubernetes:delete`, `kubernetes:access_cluster`, `regions:read`, `sizes:read`, `vpc:read` | The eight scopes this page listed until 2026-12-05. A token with only these was refused at cluster create: `401 ... tagging requires tag:create permission`. DOKS tags every cluster |
+| `tag:create`, `tag:read`, `actions:read` | Known necessary beyond the eight: `tag:create` from the error above; `tag:read` per DigitalOcean's API reference for cluster create; `actions:read` because DigitalOcean lists it as required by every `kubernetes` scope |
+| `vpc:create`, `tag:delete`, `project:read`, `registry:read` | Added as a precaution. Not individually proven necessary |
+
+The token the plane held when it created and deleted the cluster on 2026-12-05 had all fifteen.
+That token has no load balancer or volume scopes, so it cannot be used to list what a cluster's
+Services and volume claims created; check those in the DigitalOcean dashboard.
 
 ## The first deploy, with the CLI
 
@@ -147,9 +165,13 @@ functions READY on 127.0.0.1:9450 and 9451 and no drain warning with
 `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` at 70. Those numbers were taken before the review fixes of
 the same PR (root CA key removal, the registration prune, the boot validation); the fixes first
 ran on Railway in deployment `48536ea7` on 2026-11-28, 14 s boot again
-([2026-11-28 report](../reports/2026-11-28.md)). A Railway boot after the Phase 3 item 2 change
-(three more providers, 201 CRDs applied at boot) is unmeasured; on the harness that boot took 59 s
-on the fix-round run of 2026-11-28, so expect a longer boot than 14 s on the next deploy.
+([2026-11-28 report](../reports/2026-11-28.md)). The first Railway deploy after the Phase 3 item 2
+change (three more providers, 201 CRDs applied at boot) was deployment `1fb4c961` of `main`
+`5d26702` on 2026-12-05: uploaded at 17:32:53 UTC, `control plane UP` at 17:38:49, with
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS` at 100 and no drain warning. That is just under six minutes
+from upload to up, build included; the boot alone was not timed separately (on the harness it took
+59 s on the fix-round run of 2026-11-28). A redeploy at 17:54 the same day (`f3c46c39`) made the
+plane read a replaced `DIGITALOCEAN_TOKEN` ([2026-12-05 report](../reports/2026-12-05.md)).
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at

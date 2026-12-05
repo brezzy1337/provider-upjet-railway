@@ -14,17 +14,21 @@ applies it at boot with server-side apply, once every provider is up. A cluster 
 provider installed (kind plus Crossplane, as in [Development](../getting-started/development.md))
 does not serve them.
 
-**Proof status.** All three kinds are proven on the native harness only, with fake tokens. Nothing
-on this page or the three pages after it has been run against a live DOKS cluster or the Railway
-API; the live proof is pending. The last full harness run, on 2026-12-04, reported 187 PASS, 0 FAIL,
-2 SKIP ([2026-12-04 report](../reports/2026-12-04.md)).
+**Proof status.** `KubernetesCluster` and `Workload` were proven live on 2026-12-05, once: the
+Railway-hosted plane created a DOKS cluster, a `helm` Workload installed an ingress controller on
+it, a `hermes` Workload answered over HTTPS through the Ingress, and all of it was deleted again
+([2026-12-05 report](../reports/2026-12-05.md)). The run found two bugs in the Compositions, both
+fixed since. Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
+harness only, with fake tokens: nothing has been written to Railway from a `Workload`. Also not
+proven live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a
+real model call by the agent. Each page says what was and was not proven for its kind.
 
 ## The three kinds
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
-| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Harness, fake token: rendered and refused by the DigitalOcean API; no cluster created |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Harness, applied onto the plane itself: `manifests` to `Ready=True`, `hermes` applied without reaching Ready, `helm` rendered |
+| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, deleted. The credential refresh is not proven |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted. `manifests` on the harness only, applied onto the plane itself |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the
@@ -57,7 +61,9 @@ flow with the components behind it.
    own environment.
 
 Deletion runs the other way: remove the Workloads before their `KubernetesCluster`, because a
-Workload needs the cluster's `ProviderConfig`s to clean up what it applied.
+Workload needs the cluster's `ProviderConfig`s to clean up what it applied. Deleting a Workload
+returns at once and the cleanup runs in the background (about 70 to 90 seconds on 2026-12-05), so
+wait for it to finish before deleting the cluster ([Workload, Deleting](workload.md#deleting)).
 
 ## Checking that the plane serves them
 

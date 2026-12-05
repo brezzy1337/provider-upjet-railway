@@ -26,7 +26,7 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | `region`               | string  | yes      |                              | The cloud's region slug. DigitalOcean: a datacenter slug such as `sfo3`.                                                                                                                                      |
 | `nodeSize`             | string  | yes      |                              | The cloud's node size slug for the default node pool. DigitalOcean: a Droplet size such as `s-1vcpu-2gb`.                                                                                                     |
 | `nodeCount`            | integer | no       | `1`                          | Nodes in the default node pool, minimum 1.                                                                                                                                                                     |
-| `version`              | string  | no       | `latest`                     | Kubernetes version slug the cloud accepts (`doctl kubernetes options versions` on DigitalOcean). A lower version than the running one recreates the cluster.                                                   |
+| `version`              | string  | no       | `latest`                     | Kubernetes version slug the cloud accepts (`doctl kubernetes options versions` on DigitalOcean). With `latest` DigitalOcean picks the version at create and the Composition then keeps the version the cloud reports, so it never asks for an upgrade; any other slug is managed as given (see [The version field](#the-version-field)). A lower version than the running one recreates the cluster. |
 | `connectionSecretName` | string  | no       | `<metadata.name>-kubeconfig` | Name of the Secret, in the XR's namespace, that the DigitalOcean provider writes the kubeconfig and connection details to. DNS-1123 (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, at most 253 characters); a CEL rule refuses `digitalocean-creds` and `railway-creds`, the provider credentials Secrets. |
 
 `status`:
@@ -53,7 +53,10 @@ for a nil map, so no guard is needed) and emits four documents:
 
 1. **`Cluster`** (`kubernetes.digitalocean.m.crossplane.io/v1alpha1`, composition resource name
    `cluster`), inside `{{ if eq $spec.provider "digitalocean" }}`. `spec.forProvider.name` is the
-   XR's `metadata.name`; `region` and `version` come from the XR; `nodePool` is one entry named
+   XR's `metadata.name`; `region` comes from the XR; `version` is always rendered under
+   `spec.forProvider`: the XR's slug as given, or, when it is unset or `latest`, the version the
+   observed Cluster reports in `status.atProvider.version` as soon as there is one and `latest`
+   only until then (see [The version field](#the-version-field)); `nodePool` is one entry named
    `default` with `size: spec.nodeSize` and `nodeCount: spec.nodeCount`;
    `destroyAllAssociatedResources: true` (see below). `spec.writeConnectionSecretToRef.name` is
    `spec.connectionSecretName` or `<metadata.name>-kubeconfig`. `providerConfigRef` is left to the
@@ -77,16 +80,46 @@ for a nil map, so no guard is needed) and emits four documents:
    and `endpoint` is `status.atProvider.endpoint` of the observed Cluster, `""` until the provider
    fills them.
 
+### The version field
+
+The template always renders `spec.forProvider.version` on the Cluster. When `spec.version` is unset
+or `latest`, the value is the composed Cluster's observed `status.atProvider.version` as soon as
+there is one, and `latest` only until then: the create sends `latest`, DigitalOcean picks the
+version, and from the next pass on the Composition asks for exactly the version the cloud reports,
+so there is nothing to upgrade. Any other slug is rendered as given and is managed.
+
+The reason is the live run of 2026-12-05 (all times UTC), which went through three states on one
+cluster:
+
+1. **`forProvider.version: "latest"` kept after create** (what the template rendered until then).
+   DigitalOcean accepted `latest` at create and resolved it to `1.37.2-do.0`. The provider then
+   called `POST /v2/kubernetes/clusters/<id>/upgrade` on every reconcile, which DigitalOcean
+   refused with `422 validation error: invalid version slug`. The composed Cluster sat at
+   `Synced=False` (`ReconcileError`, `update failed: apply failed: Unable to upgrade cluster
+   version`) while the cluster ran and the composite stayed Ready.
+2. **`latest` under `spec.initProvider.version`, with no `spec.forProvider.version`: tried live and
+   rejected.** The provider's refresh then failed: `observe failed: cannot run refresh: refresh
+   failed: Missing required argument: The argument "version" is required, but no definition was
+   found.` Removing that `initProvider` block again through the Composition failed too
+   (`spec.initProvider: Invalid value: "null"`), and it was cleared by hand with a JSON patch. That
+   state only ever existed because of the experiment; the template does not render `initProvider`.
+3. **The observed version in `forProvider.version`** (what the template does now). The branch's
+   Composition was applied to the plane with `kubectl`: `forProvider.version` became `1.37.2-do.0`,
+   the Cluster was `Synced=True` from 18:46:39 until it was deleted at 19:01:43, and no further
+   upgrade call was made.
+
+Not proven: a create from scratch with the final template (the create itself still sends `latest`,
+which is what was proven at 17:55 on the same day), and an explicit version slug.
+
 ### The ProviderConfig key
 
 `attribute.kube_config.0.raw_config` is Upjet's flattening of the sensitive Terraform attribute
 `kube_config[0].raw_config` (the full kubeconfig as one document) into a connection-detail key:
-brackets become dots (`pkg/resource/sensitive.go` in upjet v2.2.0). It is **expected, not yet
-observed** on a live cluster. The first live run reads the keys off the Secret (`kubectl get secret
-... -o jsonpath='{.data}' | jq keys`, never the values) and either confirms the name or corrects
-it in `composition-digitalocean.yaml` and here. Until then a `Workload` against a real cluster
-would fail with provider-kubernetes's "cannot get credentials" if the key is wrong, which is a
-loud, harmless failure.
+brackets become dots (`pkg/resource/sensitive.go` in upjet v2.2.0). It was **confirmed on a live
+cluster** on 2026-12-05: the Secret had the keys
+`attribute.kube_config.0.{client_certificate,client_key,cluster_ca_certificate,expires_at,host,raw_config,token}`,
+and a kubeconfig read from `raw_config` listed the node. To read the keys off a Secret, use
+`kubectl get secret ... -o jsonpath='{.data}' | jq keys`, never the values.
 
 ### ProviderConfig readiness
 
@@ -109,7 +142,10 @@ reconcile, so the two fight over `spec.credentials`), and which credentials a `W
 The two ProviderConfigs also go with the cluster XR, so delete the namespace's `Workload`s first:
 their Objects and Releases need the ProviderConfig to reach the cluster and finalize, and a
 `Workload` deleted after its cluster hangs on those finalizers (see
-[`../workload/README.md`](../workload/README.md), "Tenancy and ordering").
+[`../workload/README.md`](../workload/README.md), "Tenancy and ordering"). `kubectl delete
+workload` returns before the composed Objects and Releases are gone (about 70 to 90 seconds for
+two Workloads on the live run of 2026-12-05), so wait for them to be gone before deleting the
+`KubernetesCluster`.
 
 ## Where the kubeconfig lands
 
@@ -118,9 +154,9 @@ details to `spec.writeConnectionSecretToRef`, which the Composition points at
 `spec.connectionSecretName` (default `<metadata.name>-kubeconfig`) in the XR's namespace. The
 Terraform attribute `kube_config` (`raw_config`, `host`, `token`, `cluster_ca_certificate`,
 `client_certificate`, `client_key`, `expires_at`) is sensitive, so Upjet keeps it out of
-`status.atProvider` and writes it here, with keys in Upjet's `attribute.<path>` form (expected
-`attribute.kube_config.0.raw_config` and siblings); the exact names are to be read off the first
-live run and recorded here. This Secret is the contract: the two composed `ProviderConfig`s read
+`status.atProvider` and writes it here, with keys in Upjet's `attribute.<path>` form:
+`attribute.kube_config.0.raw_config` and its six siblings, as read off the live run of 2026-12-05
+(see [The ProviderConfig key](#the-providerconfig-key)). This Secret is the contract: the two composed `ProviderConfig`s read
 `attribute.kube_config.0.raw_config` from it, and that is how the `Workload` Composition
 ([`../workload/`](../workload/README.md)) reaches the cluster; `status.kubeconfigSecretName` names
 it.
@@ -139,9 +175,11 @@ would fight over the Secret; the default name avoids that.
 
 **Credential expiry.** DOKS credentials expire seven days after they are issued
 (`kubeconfigExpireSeconds` unset or 0 in the Terraform schema). The provider re-reads
-`kube_config` on every poll of the Cluster and rewrites the Secret. Whether that refresh happens
-before the old credentials expire (poll interval against the seven days) is to be observed on the
-live run; if it does not, the Composition can set `spec.forProvider.kubeconfigExpireSeconds` to
+`kube_config` on every poll of the Cluster and rewrites the Secret. The live run of 2026-12-05
+showed the seven days (the Secret's `expires_at` was `2026-12-12T18:02:26Z` for a cluster that
+became Ready at 18:02:27 UTC), but the cluster was deleted the same day, so whether that refresh
+happens before the old credentials expire (poll interval against the seven days) is still not
+proven; if it does not, the Composition can set `spec.forProvider.kubeconfigExpireSeconds` to
 lengthen the validity. Not set today, so the default applies.
 
 **Data loss on delete.** `destroyAllAssociatedResources: true` makes deleting the Cluster delete
@@ -209,7 +247,27 @@ v0.13.3 source and README, and the Crossplane v2.2.1 source, all checked out und
   `Cluster`, `ProviderConfig/hermes-dev` of both groups with the `ready` annotation, and the status
   with `providerConfig`); the probe does not assert them yet, and the `ready` annotation's effect
   on the composite is argued from the function-auto-ready and Crossplane sources, not observed.
-- **Live cluster** (waits for the user to set `DIGITALOCEAN_TOKEN` on Railway): proves the
-  Secret's key names (and so the ProviderConfigs' `secretRef.key`), the status fields, `Ready=True`,
-  `kubectl get nodes` against the kubeconfig, the credential refresh and the deletion. Costs money
-  while the cluster exists.
+- **Live cluster, proven** (2026-12-05, times UTC, plane deployed from main `5d26702`): a
+  `KubernetesCluster` (`sfo3`, `s-1vcpu-2gb`, 1 node, default version) went from accepted create
+  (17:55:35) to Cluster and composite `Ready` (18:02:27) in about 7 minutes; the node was Ready on
+  Kubernetes v1.37.2 (slug `1.37.2-do.0`); `status.clusterId`, `status.endpoint`,
+  `status.kubeconfigSecretName` and `status.providerConfig` were set; the Secret's key names were
+  confirmed (see [The ProviderConfig key](#the-providerconfig-key)) and a kubeconfig read from
+  `raw_config` listed the node; both per-cluster ProviderConfigs worked (a helm-preset `Workload`
+  and a hermes-preset `Workload` ran through them, see
+  [`../workload/README.md`](../workload/README.md)).
+- **Live cluster, the version fix, proven on the running cluster**: the same run showed the
+  `version: latest` upgrade loop and the refresh error of the rejected `initProvider` variant, both
+  described under [The version field](#the-version-field). The final template (the observed
+  version in `forProvider.version`) was applied to the plane with `kubectl`: the Cluster was
+  `Synced=True` from 18:46:39 until its deletion at 19:01:43, with no further upgrade call. The
+  plane's image still carried the old Composition at that point; the fixed one was applied by hand.
+- **Live cluster, deletion, proven as far as the plane can see**: deleting the `KubernetesCluster`
+  (19:01:43) removed the composed Cluster 11 s later, with the kubeconfig Secret and both
+  ProviderConfigs, and the cluster's API endpoint stopped answering. DigitalOcean's side was not
+  checked by the session (its token has no load balancer or volume scopes): leftover load
+  balancers and volumes are to be checked in the DigitalOcean dashboard.
+- **Live cluster, not proven**: a create from scratch with the final template, an explicit version
+  slug, and the 7-day kubeconfig credential refresh (see "Credential expiry" above). A live cluster
+  costs money while it exists: this run kept the cluster up for about 66 minutes, estimated under
+  $0.05 from list prices together with its load balancer and volume, not read from the bill.

@@ -105,10 +105,13 @@ composition functions as supervised processes, is done on the harness and on Rai
 internet); its second item, the DigitalOcean provider with provider-kubernetes and provider-helm as
 supervised processes and the `KubernetesCluster` API, is built and proven on the harness with a fake
 token (2026-11-28, [report](../reports/2026-11-28.md); see [Cloud and target-cluster
-providers](#cloud-and-target-cluster-providers)) and waits for a real token for the live cluster
-proof; its third item, the `Workload` API with the `hermes`, `helm` and `manifests` presets, is
+providers](#cloud-and-target-cluster-providers)) and was proven live on 2026-12-05 with a real DOKS
+cluster ([report](../reports/2026-12-05.md)); its third item, the `Workload` API with the `hermes`,
+`helm` and `manifests` presets, is
 built and proven on the harness against the plane itself (2026-11-29, [report](../reports/2026-11-29.md);
-see [The Workload API](#the-workload-api)) and shares that live proof; EKS and GKE follow in Phase 4.
+see [The Workload API](#the-workload-api)), and its `helm` and `hermes` presets were proven live on
+that cluster the same day; its fourth item, publishing the endpoint to Railway, is proven on the
+harness only; EKS and GKE follow in Phase 4.
 
 ## The state root
 
@@ -402,8 +405,9 @@ Crossplane a few failed dials while it is itself stopping. With eight core proce
 functions the plane has ten components (`COMPONENT_COUNT` = 8 + the functions) and the worst-case
 shutdown is 10 x `CP_SHUTDOWN_TIMEOUT` = 100 s; the supervisor's Railway warning says `100 is
 recommended ... worst case 10 components x CP_SHUTDOWN_TIMEOUT 10 s`. The live service's
-`RAILWAY_DEPLOYMENT_DRAINING_SECONDS` is still 70 (raised from 60 on 2026-11-26) and must be raised
-to 100 before the next deploy ([runbook](../getting-started/deploy-to-railway.md)). A clean stop of
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS` was set to 100 for the deploy of 2026-12-05 (it was 70 since
+2026-11-26, 60 before), and that boot logged no drain warning
+([runbook](../getting-started/deploy-to-railway.md)). A clean stop of
 the original five core processes took 7 s and a function stops at once; the stop time of the three
 new providers is not measured yet.
 
@@ -451,7 +455,7 @@ because it creates and deletes a real Railway project; without it, that path is 
 ## Cloud and target-cluster providers
 
 Phase 3 item 2 (built and proven on the harness 2026-11-28, the [report](../reports/2026-11-28.md)
-has the runs; the live DOKS cluster is not created yet) adds three providers beside this
+has the runs; proven live on 2026-12-05, see **What the live run proved** below) adds three providers beside this
 repository's own: `crossplane-contrib/provider-upjet-digitalocean` v1.0.2, which creates the DOKS
 cluster, and `provider-kubernetes` v1.4.1 and `provider-helm` v1.5.0, which put `Object`s and
 `Release`s into the clusters it creates (the `Workload` API, item 3, [below](#the-workload-api)). They are supervised processes
@@ -550,7 +554,8 @@ design, read [KubernetesCluster](../platform/kubernetescluster.md).
 `writeConnectionSecretToRef` names `spec.connectionSecretName` (default `<name>-kubeconfig`) in the
 XR's namespace, and the provider writes the Cluster's connection details there (Terraform's
 `kube_config` is a sensitive attribute, so Upjet keeps it out of `status.atProvider`; the key names,
-in Upjet's `attribute.<path>` form, are read off the first live run). The Composition reports the
+in Upjet's `attribute.<path>` form, were read off the live run of 2026-12-05:
+`attribute.kube_config.0.{client_certificate,client_key,cluster_ca_certificate,expires_at,host,raw_config,token}`). The Composition reports the
 name in `status.kubeconfigSecretName` from the first reconcile, and that Secret is what the two
 per-cluster `ProviderConfig`s the Composition writes for the `Workload` API read (next section). The
 composite publishes no connection Secret of its own: a
@@ -627,15 +632,39 @@ chain (Composition, functions, provider, Terraform, mirror, API) ran, and teardo
 never expected, and the probe is not meant for a plane that holds a real token, where it would create
 a billable cluster.
 
-Still to prove, with a real token on the live plane: a `KubernetesCluster` reaching `Ready=True`, the
-connection-detail key names, `status.clusterId` and `status.endpoint`, `kubectl get nodes` with the
-provider-written kubeconfig, one `Object` and one `Release` through the two other providers, and
-deletion.
+**What the live run proved** (2026-12-05, the plane on Railway deployed from `main` `5d26702`; the
+[2026-12-05 report](../reports/2026-12-05.md) has the times). One `KubernetesCluster` (`sfo3`,
+`s-1vcpu-2gb`, one node, default version) and its composed Cluster were Ready about 7 minutes after
+DigitalOcean accepted the create, the node on Kubernetes v1.37.2 (slug `1.37.2-do.0`).
+`status.clusterId`, `status.endpoint`, `status.kubeconfigSecretName` and `status.providerConfig`
+were set. The Secret held the seven keys named above, a kubeconfig from `raw_config` listed the
+node, and `expires_at` was 7 days out. `Object`s and a `Release` went through both per-cluster
+`ProviderConfig`s. Deleting the `KubernetesCluster` removed the composed Cluster, the Secret and
+both ProviderConfigs within 11 s, and the cluster's API endpoint stopped answering.
+
+**The version field, and the bug the live run found.** The template first rendered
+`forProvider.version: latest` for good. DigitalOcean resolved it to `1.37.2-do.0` at create, and
+the provider then called `POST /v2/kubernetes/clusters/<id>/upgrade` on every reconcile, refused
+with `422 validation error: invalid version slug`; the composed Cluster sat at `Synced=False`
+(`ReconcileError`, "update failed: apply failed: Unable to upgrade cluster version") while the
+cluster ran and the composite stayed Ready. Moving `latest` to `initProvider.version`, with no
+`forProvider.version`, was tried on the same cluster and rejected: the provider's refresh failed
+with `Missing required argument: The argument "version" is required, but no definition was found.`
+The template now keeps the field under `forProvider`: when `spec.version` is unset or `latest` it
+renders the composed Cluster's observed `status.atProvider.version` as soon as there is one, and
+`latest` only until then; any other slug is rendered as given. Applied to the running cluster,
+that made `forProvider.version` `1.37.2-do.0` and the Cluster `Synced=True` until it was deleted,
+with no further upgrade call.
+
+Still to prove live: a create from scratch with that template and an explicit version slug, the
+refresh of the 7-day credentials, and, from DigitalOcean's side, that a delete leaves no load
+balancer or volume behind (the plane's token has no scope to list them).
 
 ## The Workload API
 
 Phase 3 item 3 (built and proven on the harness 2026-11-29, the [report](../reports/2026-11-29.md)
-has the runs; nothing live yet) and item 4, publishing its endpoint to Railway (PR #26, merged
+has the runs; the `helm` and `hermes` presets proven live on 2026-12-05, see **What the live run
+proved** at the end of this section) and item 4, publishing its endpoint to Railway (PR #26, merged
 2026-12-04 as `507cf02`, harness-proven only; the [2026-12-04 report](../reports/2026-12-04.md) has
 the runs). For usage rather than design, read [Workload](../platform/workload.md) and
 [Publish an endpoint to Railway](../platform/publish-to-railway.md).
@@ -653,15 +682,15 @@ ProviderConfig, name: <spec.clusterRef.name>}`, a namespaced `ProviderConfig` of
 The `KubernetesCluster` Composition composes both, named after the cluster, with `credentials.source:
 Secret` pointing at the provider-written kubeconfig Secret above at key
 `attribute.kube_config.0.raw_config`, Upjet's flattening of the sensitive Terraform attribute
-`kube_config[0].raw_config`; the key is expected and unconfirmed until a live cluster exists, and a
-wrong key fails loudly and harmlessly (provider-kubernetes's "cannot get credentials"). The cluster
+`kube_config[0].raw_config`; the key was confirmed on the live cluster of 2026-12-05, where both
+ProviderConfigs worked. The cluster
 reports the name in `status.providerConfig`, so `clusterRef.name` is the `KubernetesCluster`'s name
 and a `Workload` sits in the cluster's namespace. Neither ProviderConfig kind has a `Ready` condition
 and function-auto-ready v0.7.4 has no health check for them, so a composed ProviderConfig would stay
 `Unspecified` and hold the `KubernetesCluster` at `Ready=False` forever; the template therefore marks
 both with `gotemplating.fn.crossplane.io/ready: "True"` (a ProviderConfig is ready when it exists),
-argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources, not yet observed on a
-composite that reaches Ready.
+argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026-12-05 the live
+composite, with both ProviderConfigs composed, reached Ready.
 
 **Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
 XRD carries eleven CEL rules. Eight sit on `spec`: seven require exactly the block of the same name
@@ -683,10 +712,15 @@ a Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
 `http://<host>` with `host` alone (the earlier `https://` claim for an untls'd Ingress was wrong),
 and `http://<name>.<targetNamespace>.svc:8642` without a host. The Deployment is hardened for PSA
 `baseline` with `automountServiceAccountToken: false`, pod `seccompProfile: RuntimeDefault`, and
-container `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and
-`seccompProfile: RuntimeDefault`; `runAsNonRoot` and `readOnlyRootFilesystem` are deliberately not
-set until a live run shows the image supports them ([the workload
-README](../../cluster/compositions/workload/README.md) has the detail). provider-kubernetes runs
+container `allowPrivilegeEscalation: false`, `capabilities` with `drop: [ALL]` and `add: [CHOWN,
+SETUID, SETGID, DAC_OVERRIDE, FOWNER]`, and `seccompProfile: RuntimeDefault`. The five added
+capabilities come from the live run of 2026-12-05: the image (s6-overlay) starts as root and drops
+to the user `hermes`, uid 10000, and with `drop: [ALL]` alone, as first built, the pod crash-looped
+(exit 111, `s6-applyuidgid: fatal: unable to set supplementary group list: Operation not
+permitted`). `runAsNonRoot` therefore cannot be set with this image (`runAsUser`, `runAsGroup` and
+`fsGroup` 10000 failed in the s6 preinit), and `readOnlyRootFilesystem` is untested and not set
+([the workload README](../../cluster/compositions/workload/README.md) has the detail).
+provider-kubernetes runs
 with `--sanitize-secrets` here, so the `data` of the Secret the `hermes` preset copies is redacted
 from the Object's status ([Tenancy and
 ordering](../../cluster/compositions/workload/README.md#tenancy-and-ordering)). The hermes Secret
@@ -780,13 +814,29 @@ removes Objects, Releases and target namespaces; the [2026-11-29 report](../repo
 has every check by its text. Two limits to be plain about: no Pod ever runs on the plane, so the
 hermes Deployment never becomes
 available, its Object stays `Ready=False` and the `probe-hermes` Workload never reaches Ready (as
-expected, and asserted); and the probe proves the wiring, not Hermes itself, which is a question for
-the live cluster.
+expected, and asserted); and the probe proves the wiring, not Hermes itself, which was a question
+for the live cluster.
 
-Still to prove, on a DOKS cluster from a real token: the ProviderConfig key name, the Hermes image,
-command, port and data directory, the Ingress (the cluster needs an ingress controller, which a
-`helm` Workload installing ingress-nginx provides), the endpoint answering with `API_SERVER_KEY`,
-and the deletion order. Publishing additionally needs a real Railway service and environment named
+**What the live run proved** (2026-12-05, on the DOKS cluster of the previous section; the
+[2026-12-05 report](../reports/2026-12-05.md) has the times). The `helm` preset: a Workload
+installing ingress-nginx 4.13.0 was Ready 42 s after it was applied, and DigitalOcean assigned the
+load balancer IP about 20 s later. The `hermes` preset, with a host, a `tlsSecretName` (a
+self-signed certificate), a 1Gi volume and `resources` of 250m CPU and 512Mi: the Namespace, env
+Secret, PVC (Bound on `do-block-storage`), Service and Ingress were applied; after the capabilities
+fix above the pod ran and the Workload was Ready; through the Ingress over HTTPS, `/health`
+answered 200, `/v1/models` 401 without the bearer key and 200 with it, and plain HTTP 308 to the
+`https` URL. The default `resources` (2 CPU, 4Gi) cannot schedule on an `s-1vcpu-2gb` node (920m
+CPU and about 1.5 GB allocatable). A changed env Secret reached the target cluster 2 to 4.5 minutes
+after it changed on the plane, because provider-kubernetes polls with its watches off, and the pod
+did not restart by itself. Deleting a Workload returns at once and the composed objects go in the
+background (about 70 to 90 s for both Workloads, the namespaces, the PersistentVolume and the load
+balancer included), which is why Workloads are deleted, and their composed objects awaited, before
+the `KubernetesCluster`. Hermes logs at start that its API server is network-accessible and its
+terminal backend is `local` (unsandboxed); recorded on the [Workload](../platform/workload.md)
+page, not acted on.
+
+Still to prove live: the `manifests` preset on DOKS, a real model call (the model key was a
+placeholder), `readOnlyRootFilesystem`, and publishing. Publishing needs a real Railway service and environment named
 on a `RailwayPublishTarget`: no `Variable` has been written to Railway from a `Workload` yet, and
 the takeover by upsert and the redeploy on every variable write have only been read in the
 upstream provider's source.

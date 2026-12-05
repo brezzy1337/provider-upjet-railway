@@ -47,8 +47,8 @@ flowchart LR
    as a sealed variable, and speaks to the API server over HTTPS through the Railway TCP proxy. It
    uses `kubectl`, `client-go` or any Kubernetes client. Railway's own API plays no part in this
    step; Railway hosts both ends.
-2. **A `KubernetesCluster` object** (Phase 3, built 2026-11-28 and proven on the harness without a
-   real cluster; a namespaced Crossplane composite resource, used directly, no claim) names a
+2. **A `KubernetesCluster` object** (Phase 3, built 2026-11-28 and proven live with a real DOKS
+   cluster on 2026-12-05; a namespaced Crossplane composite resource, used directly, no claim) names a
    provider, a region and a node size.
    Crossplane matches it to a Composition, the Composition drives the DigitalOcean provider, and the
    new cluster's kubeconfig comes back inside the control plane as one Secret, written by the
@@ -59,7 +59,8 @@ flowchart LR
    providers](control-plane.md#cloud-and-target-cluster-providers) has the finding and the
    constraints on the name).
 3. **A `Workload` object** (Phase 3, built 2026-11-29 and proven on the harness against the plane
-   itself; the live proof on a DOKS cluster is pending) names that cluster in `spec.clusterRef` and
+   itself; the `helm` and `hermes` presets proven live on a DOKS cluster on 2026-12-05) names that
+   cluster in `spec.clusterRef` and
    a `spec.preset`: `hermes` for an agent with its own tight schema, or `helm` and `manifests` for
    anything else. One Composition branches on the preset and renders provider-kubernetes `Object`s
    and provider-helm `Release`s pointed at the per-cluster `ProviderConfig`s the `KubernetesCluster`
@@ -68,10 +69,11 @@ flowchart LR
    Railway. [The Workload API](control-plane.md#the-workload-api) has the design and the guardrails,
    [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md) the
    contract.
-4. **The agent answers on the cluster's ingress**, the application calls it there, and the endpoint
+4. **The agent answers on the cluster's ingress** (seen live on 2026-12-05, over HTTPS with the
+   bearer key), the application calls it there, and the endpoint
    is written back. With the optional `spec.publish.railway` on the `Workload` (Phase 3 item 4;
    PR #26 was merged on 2026-12-04 as `507cf02`, proven on the harness only; the live
-   write is pending with the DOKS proof) the Railway provider sets the endpoint,
+   write was not part of the 2026-12-05 run) the Railway provider sets the endpoint,
    `https://<spec.hermes.host>`, as a `Variable` on the application's pre-existing Railway service,
    so the application reads the URL from its own environment after its redeploy instead of a human
    copying it. The Workload names an operator-owned `RailwayPublishTarget` rather than a service:
@@ -96,10 +98,10 @@ as the clusters.
 | Control plane on Railway, reachable from a Railway service | done ([2026-11-25 report](../reports/2026-11-25.md)) |
 | Manage Railway objects from `kubectl` | done; `Project` proven live, the other eight kinds generated the same way and unproven |
 | Composition functions as supervised processes | done 2026-11-26 on the harness and on Railway: a Composition composed a `Project` on the live plane over the internet ([Composition functions](control-plane.md#composition-functions), [2026-11-26 report](../reports/2026-11-26.md)) |
-| DigitalOcean provider as a supervised process | built and proven on the harness 2026-11-28; live proof pending (`provider-upjet-digitalocean` v1.0.2, with provider-kubernetes v1.4.1 and provider-helm v1.5.0 beside it; `verify` 113 PASS, 0 FAIL, 2 SKIP with a fake token; the live proof waits for the user's `DIGITALOCEAN_TOKEN`; [Cloud and target-cluster providers](control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](../reports/2026-11-28.md)) |
-| `KubernetesCluster` XRD and a DOKS Composition | built and proven hermetically on the harness 2026-11-28: the XR renders into a DOKS `Cluster` whose connection Secret is named by `spec.connectionSecretName`, and the provider ran Terraform until the DigitalOcean API refused the fake token; the real cluster proof is pending |
-| `Workload` XRD with presets (`hermes`, `helm` and `manifests`) over provider-kubernetes and provider-helm | harness-proven 2026-11-29: all three presets render; `manifests` and `hermes` applied onto the plane itself through a harness-only `ProviderConfig/local`; the live proof on a DOKS cluster is pending, together with the cluster's ([The Workload API](control-plane.md#the-workload-api), [2026-11-29 report](../reports/2026-11-29.md)) |
-| Endpoint written back to the application as a Railway `Variable` | merged 2026-12-04 (PR #26, `507cf02`); built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven only: the `Workload`'s optional `spec.publish.railway` names an operator-owned `RailwayPublishTarget` (the allowlist of service, environment, variable names and namespaces), and the Composition composes a Secret and a `Variable` with the URL computed from the spec once the target lists the namespace and the variable name and the Ingress Object is Ready (CEL-gated to the hermes preset with TLS); a revoked grant freezes the variable; nothing has been run against the Railway API, so no variable has reached Railway yet; the live write is pending with items 2 and 3 ([Publish an endpoint to Railway](../platform/publish-to-railway.md), [The Workload API](control-plane.md#the-workload-api), [Terraform concepts](terraform-concepts.md), [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md), [2026-12-04 report](../reports/2026-12-04.md)) |
+| DigitalOcean provider as a supervised process | built and proven on the harness 2026-11-28; proven live 2026-12-05, when it created and deleted a real DOKS cluster from the plane on Railway (`provider-upjet-digitalocean` v1.0.2, with provider-kubernetes v1.4.1 and provider-helm v1.5.0 beside it; `verify` 113 PASS, 0 FAIL, 2 SKIP with a fake token on 2026-11-28; [Cloud and target-cluster providers](control-plane.md#cloud-and-target-cluster-providers), [2026-11-28 report](../reports/2026-11-28.md), [2026-12-05 report](../reports/2026-12-05.md)) |
+| `KubernetesCluster` XRD and a DOKS Composition | built and proven hermetically on the harness 2026-11-28: the XR renders into a DOKS `Cluster` whose connection Secret is named by `spec.connectionSecretName`, and the provider ran Terraform until the DigitalOcean API refused the fake token. Proven live 2026-12-05: one cluster (`sfo3`, `s-1vcpu-2gb`, one node) Ready about 7 minutes after the create, the kubeconfig Secret's keys confirmed, then deleted. The run found a bug with `version: latest` (fixed on the branch `fix/live-proof-findings`); the 7-day credential refresh is not proven ([KubernetesCluster](../platform/kubernetescluster.md)) |
+| `Workload` XRD with presets (`hermes`, `helm` and `manifests`) over provider-kubernetes and provider-helm | harness-proven 2026-11-29: all three presets render; `manifests` and `hermes` applied onto the plane itself through a harness-only `ProviderConfig/local`. Proven live 2026-12-05 for `helm` (ingress-nginx) and `hermes` (the agent answering over HTTPS through the Ingress), after a fix to the hermes container's capabilities found on that run (on the branch `fix/live-proof-findings`); `manifests` on DOKS and a real model call are not proven ([Workload](../platform/workload.md), [The Workload API](control-plane.md#the-workload-api), [2026-11-29 report](../reports/2026-11-29.md), [2026-12-05 report](../reports/2026-12-05.md)) |
+| Endpoint written back to the application as a Railway `Variable` | merged 2026-12-04 (PR #26, `507cf02`); built 2026-12-02, redesigned in its fix round on 2026-12-04 and harness-proven only: the `Workload`'s optional `spec.publish.railway` names an operator-owned `RailwayPublishTarget` (the allowlist of service, environment, variable names and namespaces), and the Composition composes a Secret and a `Variable` with the URL computed from the spec once the target lists the namespace and the variable name and the Ingress Object is Ready (CEL-gated to the hermes preset with TLS); a revoked grant freezes the variable; nothing has been run against the Railway API, so no variable has reached Railway yet; the live write was not part of the 2026-12-05 run and needs a target Railway service from the user ([Publish an endpoint to Railway](../platform/publish-to-railway.md), [The Workload API](control-plane.md#the-workload-api), [Terraform concepts](terraform-concepts.md), [`cluster/compositions/workload/README.md`](../../cluster/compositions/workload/README.md), [2026-12-04 report](../reports/2026-12-04.md)) |
 | EKS and GKE as further `KubernetesCluster` variants | Phase 4 |
 
 Publishing the control plane as a Railway template waits until Phase 3 is built and tested, so that
