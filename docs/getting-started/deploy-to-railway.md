@@ -2,15 +2,13 @@
 
 _Last updated 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
-deployed; on 2026-11-28 the
-`DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
+deployed; on 2026-11-28 the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
 functions and the two deploys of that day are noted under Later deploys); otherwise written after
-the first deploy, 2026-11-25. The deploy and the `Project` smoke test over the
-internet passed that day (the [2026-11-25 report](../reports/2026-11-25.md) has every number);
-what the page states about Railway's behaviour was observed on it, read from the service's own
-configuration, or carries the date it was checked in Railway's documentation, unless marked
-**to confirm**._
+the first deploy, 2026-11-25. The deploy and the `Project` smoke test over the internet passed that
+day (the [2026-11-25 report](../reports/2026-11-25.md) has every number); what the page states about
+Railway's behaviour was observed on it, read from the service's own configuration, or carries the
+date it was checked in Railway's documentation, unless marked **to confirm**._
 
 The control plane is one Railway service built from this repository's Dockerfile, with one volume
 and one TCP proxy. Everything the service needs to know about its network, Railway tells it; the

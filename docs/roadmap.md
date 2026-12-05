@@ -202,15 +202,6 @@ merged:
   diff on the PR, so a person reads the effect of a Composition change before it merges. Not
   verified yet.
 
-The next feature was decided by the user on 2026-12-05. It is not built:
-
-- **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
-  namespace per user. It has two parts. First, extra printer columns on `kubectl get` for
-  `KubernetesCluster` and `Workload`: region, version, endpoint and status. Second, a script that
-  reads the plane and generates one links page grouped by namespace: each cluster links to its
-  DigitalOcean page (from `status.clusterId`), and each Workload shows its readiness and links to
-  its endpoint. Not decided: per-pod links, a hosted dashboard with login, per-cluster metrics.
-
 Done when a `Workload` with `preset: hermes` on a provisioned DOKS cluster answers on the cluster's
 ingress, and a `helm` or `manifests` workload lands beside it. The hermes Ingress needs an ingress
 controller on the cluster, which a `helm` Workload installing ingress-nginx provides, so the live
@@ -224,6 +215,16 @@ public, and the agent's bearer token is what authenticates a caller. The per-pla
 templates follow this phase (see Phase 2). Item 1 was kicked off from the handoff
 `.claude/handoff/phase-3-functions-spike.md`; item 2 starts from
 `.claude/handoff/phase-3-digitalocean.md`.
+
+Planned, not built (decided by the user on 2026-12-05). It is not one of the four Phase 3 items
+above and does not change the phase's done-when; it is the next feature to build:
+
+- **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
+  namespace per user. It has two parts. First, extra printer columns on `kubectl get` for
+  `KubernetesCluster` and `Workload`: region, version, endpoint and status. Second, a script that
+  reads the plane and generates one links page grouped by namespace: each cluster links to its
+  DigitalOcean page (from `status.clusterId`), and each Workload shows its readiness and links to
+  its endpoint. Not decided: per-pod links, a hosted dashboard with login, per-cluster metrics.
 
 ### Phase 4: more clouds
 
