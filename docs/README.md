@@ -26,6 +26,22 @@ schema, behaviour and bugs.
 All kinds live in `railway.crossplane.io/v1alpha1` (cluster-scoped) and `railway.m.crossplane.io/v1alpha1`
 (namespaced). [API groups and kinds](concepts/api-groups-and-kinds.md) explains why.
 
+## Platform APIs
+
+The [Railway-hosted control plane](architecture/control-plane.md) built around this provider serves
+three more kinds, in the group `platform.railway.crossplane.io`. They are not part of the provider
+package: the control plane applies them at boot from `cluster/compositions/`. All three are proven
+on the native harness only; the live proof is pending.
+
+| Kind                   | What it does                                                             |
+|------------------------|--------------------------------------------------------------------------|
+| `KubernetesCluster`    | Provisions a DigitalOcean Kubernetes cluster                             |
+| `Workload`             | Runs a Hermes agent, a Helm chart or plain manifests on such a cluster   |
+| `RailwayPublishTarget` | Lets a `Workload` write its HTTPS endpoint to a Railway service variable |
+
+[Platform APIs overview](platform/overview.md) has the flow from a cluster to an endpoint published
+on Railway.
+
 ## Why it exists
 
 The provider is the first building block of a
@@ -46,6 +62,8 @@ Railway itself, including, eventually, its own hosting.
 * [Deploy the control plane to Railway](getting-started/deploy-to-railway.md): the service, volume,
   TCP proxy and three secrets; the smoke test; publishing it as a template (deferred to Phase 3).
 * [Resources](resources/overview.md): every kind, its references and what has been tested live.
+* [Platform APIs](platform/overview.md): `KubernetesCluster`, `Workload` and publishing a
+  workload's endpoint to Railway, with examples and field tables.
 * [Roadmap](roadmap.md): current status and the phased plan.
 * [Development reports](reports/README.md): dated records of what each working session shipped,
   verified, decided and left open.
