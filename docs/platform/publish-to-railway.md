@@ -111,8 +111,9 @@ from the spec. It is not read back from `status.endpoint`.
 ## What gets created
 
 The variable is written only when all of this holds: the target exists, it lists the Workload's
-namespace, it lists the variable name, and the Workload's Ingress object reports `Ready=True`. Then
-the Composition composes two resources in the Workload's namespace:
+namespace, it lists the variable name, and the composed Ingress `Object` is Ready, which means the
+Ingress was applied to the cluster, not that the endpoint answers. Then the Composition composes
+two resources in the Workload's namespace:
 
 | Kind | Name | What it is |
 |------|------|------------|
@@ -150,13 +151,13 @@ kubectl get workload hermes-dev -n platform \
 |------------------|-------------|--------|---------|
 | `published` | `True` | `Published` | All checks passed; the Secret and the `Variable` are rendered from the spec and the target. |
 | `pending: target not fetched yet` | `False` | `Pending` | The Composition ran before Crossplane fetched the target. Transient inside one reconcile. |
-| `pending: ingress not ready` | `False` | `Pending` | The grant is fine; the Ingress object is not `Ready=True` yet. |
+| `pending: ingress not ready` | `False` | `Pending` | The grant is fine; the composed Ingress `Object` is not Ready (applied to the cluster) yet. |
 | `refused: no RailwayPublishTarget named <ref>` | `False` | `Refused` | `targetRef.name` names nothing. |
 | `refused: namespace <ns> may not use target <ref>` | `False` | `Refused` | The Workload's namespace is not in the target's `allowedNamespaces`. |
 | `refused: variable <VAR> is not permitted on target <ref>` | `False` | `Refused` | The variable name is not in the target's `variableNames`. |
 | `refused: only the https endpoint of a hermes workload is published` | `False` | `Refused` | A second guarantee behind the admission rule; not reachable through an admitted Workload. |
 | any `refused` line followed by `; existing variable retained, no further updates` | `False` | `Retained` | The grant was revoked after the variable was published: it is kept as it is. See [Revoking](#revoking-a-grant). |
-| any `pending` line followed by `; existing variable retained, no further updates` | `False` | `Pending` | Nothing was revoked: the target is not fetched yet or the Ingress object is not Ready, and the variable published earlier is kept meanwhile. |
+| any `pending` line followed by `; existing variable retained, no further updates` | `False` | `Pending` | Nothing was revoked: the target is not fetched yet or the composed Ingress `Object` is not Ready, and the variable published earlier is kept meanwhile. |
 | either of the two above followed by `; its Secret could not be restored` | `False` | as above | The `Variable` is kept, but no valid URL is left to restore its Secret from, so the Secret is not rendered. |
 | (empty) | `False` | `NotRequested` | `spec.publish` was set earlier and has been removed; the condition message is `spec.publish is unset`. A Workload that never set `spec.publish` has no `Published` condition at all. |
 
@@ -168,7 +169,9 @@ Two more status fields go with it:
 | `status.publishedValue` | The URL last published, carried forward while the variable is retained; empty when nothing is published. |
 
 `published` says the two resources were composed. Whether Railway accepted the write is on the
-`Variable` itself, in its `Synced` and `Ready` conditions:
+`Variable` itself, in its `Synced` and `Ready` conditions. The composed Secret and `Variable` also
+count toward the Workload's own `Ready`, so a published Workload is `Ready=True` only once the
+`Variable` is (read in the Composition, not run against Railway):
 
 ```console
 kubectl get variable.railway.m.crossplane.io -n platform
@@ -213,8 +216,9 @@ practice is one namespace per target, which the operator sets in `allowedNamespa
   which Railway services Workload authors can write to and restart. Authors need no access to the
   kind; Crossplane reads it for the Composition.
 - **Do not grant tenants RBAC on `railway.m.crossplane.io` resources.** The allowlist guards the
-  `Workload` path only. Someone who can create a `Variable` directly is not stopped by it. Nobody
-  but the operator has that RBAC today.
+  `Workload` path only. Someone who can create a `Variable` directly is not stopped by it. Per
+  the operator README, nobody but the operator has that RBAC today; nothing in the repository
+  grants it.
 - **Do not grant tenants write access to the `workloads/status` subresource.** While a variable is
   retained, its Secret is restored from `status.publishedValue` rather than from the Secret in the
   namespace, so that a hand edit of the Secret is put back instead of reaching Railway. Whoever can

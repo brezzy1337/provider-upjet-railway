@@ -19,6 +19,9 @@ the token. No cluster has been created, so `Ready=True`, the kubeconfig Secret's
 > **Warning.** With a real `DIGITALOCEAN_TOKEN` on the plane, applying this creates a billable DOKS
 > cluster. Delete the object when you are done.
 
+The examples on these pages use the namespace `platform`; create it first with
+`kubectl create namespace platform`.
+
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: KubernetesCluster
@@ -66,8 +69,8 @@ Secrets, with the message `connectionSecretName must not name a provider credent
 
 Crossplane adds `status.conditions`. The object is `Ready=True` once DOKS reports the cluster
 running: readiness is the composed `Cluster`'s alone, and the two `ProviderConfig`s count as ready
-as soon as they exist. A `Workload` should wait for that, because only then is the kubeconfig
-Secret filled.
+as soon as they exist. A `Workload` should wait for that, because the kubeconfig Secret is
+expected to be filled only then (not observed on a live cluster yet).
 
 ## Credentials
 
@@ -109,7 +112,7 @@ kubectl delete kubernetescluster hermes-dev -n platform
 - One cloud (`digitalocean`) and one node pool, named `default`.
 - The name is reserved for the two composed `ProviderConfig`s: do not create a `ProviderConfig` of
   `kubernetes.m.crossplane.io` or `helm.m.crossplane.io` named after a `KubernetesCluster` by hand,
-  and do not name a `KubernetesCluster` after an existing one.
+  and do not name a `KubernetesCluster` after an existing `ProviderConfig` of either kind.
 - `spec.crossplane.writeConnectionSecretToRef` is accepted and never written: a Crossplane 2.x
   namespaced composite resource publishes no connection Secret of its own. The kubeconfig is in the
   Secret named by `status.kubeconfigSecretName`.

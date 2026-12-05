@@ -23,7 +23,7 @@ API; the live proof is pending. The last full harness run, on 2026-12-04, report
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
-| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 | Harness, fake token: rendered and refused by the DigitalOcean API; no cluster created |
+| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Harness, fake token: rendered and refused by the DigitalOcean API; no cluster created |
 | [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Harness, applied onto the plane itself: `manifests` to `Ready=True`, `hermes` applied without reaching Ready, `helm` rendered |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 

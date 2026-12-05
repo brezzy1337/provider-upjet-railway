@@ -99,8 +99,9 @@ Decided 2026-11-26. In order:
    Secret), and from that Secret a per-cluster
    `ProviderConfig` for provider-kubernetes and provider-helm, which also join the plane as
    supervised processes. On the harness, with a fake token, `verify` passes 113 checks: the three
-   providers run, the XR renders into a DOKS `Cluster` and the kubeconfig Secret, and the provider
-   runs Terraform until the DigitalOcean API refuses the token. Next step: set the sealed
+   providers run, the XR renders into a DOKS `Cluster` whose `writeConnectionSecretToRef` names the
+   kubeconfig Secret, and the provider runs Terraform until the DigitalOcean API refuses the token.
+   Next step: set the sealed
    `DIGITALOCEAN_TOKEN` on the Railway service and raise `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` from
    70 to 100 (ten components now) before deploying, then the live proof: one `KubernetesCluster` in
    `sfo3`, `s-1vcpu-2gb`, one node, `kubectl get nodes`, one `Object` and one `Release`, delete,

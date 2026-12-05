@@ -185,7 +185,7 @@ restrictions:
 The first four are set from the first reconcile. Crossplane adds `status.conditions`: `Synced`
 carries the template's refusals, and `Ready` is true once every composed resource is ready. For
 `hermes` that means the Deployment reports `Available`; for `helm`, that the chart's workloads are
-up.
+up. With `spec.publish`, the published Secret and `Variable` count too.
 
 ```console
 kubectl get workload -n platform
