@@ -1,7 +1,8 @@
 # Deploy the control plane to Railway
 
 _Last updated 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
-the live service's drain window set to 100 s and `main` `5d26702` deployed; on 2026-11-28 the
+the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
+deployed; on 2026-11-28 the
 `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
 functions and the two deploys of that day are noted under Later deploys); otherwise written after
@@ -183,6 +184,9 @@ change (three more providers, 201 CRDs applied at boot) was deployment `1fb4c961
 from upload to up, build included; the boot alone was not timed separately (on the harness it took
 59 s on the fix-round run of 2026-11-28). A redeploy at 17:54 the same day (`f3c46c39`) made the
 plane read a replaced `DIGITALOCEAN_TOKEN` ([2026-12-05 report](../reports/2026-12-05.md)).
+`main` `9153a8d` (PR #28, the two Composition fixes from the live run) was deployed later that day
+as deployment `b90be3d3`: uploaded at 20:13:09 UTC, `control plane UP` at 20:15:02, no warnings in
+the boot log.
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at

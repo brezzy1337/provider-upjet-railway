@@ -644,14 +644,15 @@ both ProviderConfigs within 11 s, and the cluster's API endpoint stopped answeri
 
 **The version field, and the bug the live run found.** Rendering `forProvider.version: latest` for
 good made the provider ask DigitalOcean for an upgrade to `latest` on every reconcile once the
-cluster existed, and DigitalOcean refused each call. The design decision, in PR #28 (branch
-`fix/live-proof-findings`): the field stays under `forProvider`, and when `spec.version` is unset
+cluster existed, and DigitalOcean refused each call. The design decision, from PR #28 (merged as
+`9153a8d`): the field stays under `forProvider`, and when `spec.version` is unset
 or `latest` the template renders the composed Cluster's observed `status.atProvider.version` as
 soon as there is one, and `latest` only until then; any other slug is rendered as given.
 `initProvider` is not used, because it was tried on the live cluster and the provider's refresh
 then failed. The fix was applied to the live plane by hand and seen working on the running
-cluster; it reaches the Railway image only when the PR is merged and `main` is deployed. The
-contract is in
+cluster. It reached the Railway image with the deploy of `main` `9153a8d` on 2026-12-05
+(deployment `b90be3d3`), and the Composition the plane loaded from the image was read back with
+it. The contract is in
 [The version field](../../cluster/compositions/kubernetescluster/README.md#the-version-field) of
 the Composition README, the full account in the [2026-12-05 report](../reports/2026-12-05.md).
 
@@ -713,7 +714,7 @@ and `http://<name>.<targetNamespace>.svc:8642` without a host. The Deployment is
 `baseline` with `automountServiceAccountToken: false`, pod `seccompProfile: RuntimeDefault`, and
 container `allowPrivilegeEscalation: false`, `capabilities` with `drop: [ALL]` and `add: [CHOWN,
 SETUID, SETGID, DAC_OVERRIDE, FOWNER]`, and `seccompProfile: RuntimeDefault`. The five added
-capabilities are a design decision from the live run of 2026-12-05, in PR #28: the image starts as
+capabilities are a design decision from the live run of 2026-12-05, from PR #28 (merged as `9153a8d` and deployed that day): the image starts as
 root and drops to the user `hermes`, uid 10000, so with `drop: [ALL]` alone, as first built, the
 pod crash-looped, and the hardening was kept with five capabilities added back rather than
 dropped. The five are the smallest set tried that worked, not a proven minimum. `runAsNonRoot`
@@ -824,7 +825,7 @@ installing ingress-nginx 4.13.0 was Ready 42 s after it was applied, and Digital
 load balancer IP about 20 s later. The `hermes` preset, with a host, a `tlsSecretName` (a
 self-signed certificate), a 1Gi volume and `resources` of 250m CPU and 512Mi: the Namespace, env
 Secret, PVC (Bound on `do-block-storage`), Service and Ingress were applied; after the capabilities
-fix above, applied to the live plane by hand, the pod ran and the Workload was Ready; through the
+fix above, applied to the live plane by hand during the run, the pod ran and the Workload was Ready; through the
 Ingress over HTTPS, `/health` answered 200, `/v1/models` 401 without the bearer key and 200 with it, and plain HTTP 308 to the
 `https` URL. The default `resources` (2 CPU, 4Gi) cannot schedule on an `s-1vcpu-2gb` node (920m
 CPU and about 1.5 GB allocatable). A changed env Secret reached the target cluster 2 to 4.5 minutes
