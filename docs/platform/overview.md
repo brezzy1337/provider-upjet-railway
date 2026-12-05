@@ -24,16 +24,17 @@ fixes were applied to the live plane by hand for the proof. They were then merge
 image has them. No cluster or Workload has been created since that deploy.
 Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
 harness only, with fake tokens: nothing has been written to Railway from a `Workload`. Also not
-proven live: the `manifests` preset on DOKS, the `openclaw` preset (added on 2026-12-05 and
-rendered on the harness only), the refresh of a cluster's 7-day credentials, and a real model call
-by the agent. Each page says what was and was not proven for its kind.
+proven live: the `manifests` preset on DOKS, the `openclaw` preset (in PR #30, open on 2026-12-05;
+rendered on the harness only, not run on a cluster), the refresh of a cluster's 7-day
+credentials, and a real model call by the agent. Each page says what was and was not proven for
+its kind.
 
 ## The three kinds
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
 | [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset was added on 2026-12-05 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` rendered on the harness only (2026-12-05, a smoke test by hand); never run on a cluster |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset is in PR #30 (open, not merged on 2026-12-05) | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` rendered on the harness only (2026-12-05), not run on a cluster |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the
@@ -58,7 +59,8 @@ flow with the components behind it.
 4. **A `Workload` with `preset: hermes`** runs the agent, and with `host` and `tlsSecretName` set
    serves it on `https://<host>`, which it reports in `status.endpoint`
    ([Workload](workload.md#hermes)). `preset: openclaw` runs an OpenClaw Gateway in the same way
-   ([Workload](workload.md#openclaw)); its endpoint cannot be published in steps 5 and 6.
+   ([Workload](workload.md#openclaw)); there `host` requires `tlsSecretName`, and its endpoint
+   cannot be published in steps 5 and 6.
 5. **The operator creates a `RailwayPublishTarget`** that names the application's Railway service
    and environment, the variable names that may be written there, and the namespaces allowed to
    write them ([Publish an endpoint to Railway](publish-to-railway.md)).

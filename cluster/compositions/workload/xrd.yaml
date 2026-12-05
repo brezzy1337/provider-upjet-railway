@@ -106,6 +106,12 @@ spec:
               message: helm.chart.version is required (an unpinned chart floats)
             - rule: "!has(self.publish) || ( has(self.hermes) && has(self.hermes.host) && has(self.hermes.tlsSecretName) )"
               message: spec.publish requires the hermes preset with spec.hermes.host and spec.hermes.tlsSecretName (only a TLS-protected public hermes endpoint is published; an openclaw endpoint is not, and helm and manifests workloads have no endpoint of their own)
+            # An openclaw Ingress is TLS or nothing: the Control UI is opened on
+            # the endpoint and asks for the gateway token, so an http://<host>
+            # endpoint would carry both in clear. tlsSecretName without host
+            # stays allowed and is ignored.
+            - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.tlsSecretName)"
+              message: "spec.openclaw.host requires spec.openclaw.tlsSecretName (without TLS the gateway token and the Control UI would travel over plain HTTP); set tlsSecretName, or leave host unset and reach the Gateway inside the cluster"
             properties:
               clusterRef:
                 type: object
@@ -237,6 +243,17 @@ spec:
                   Settings of the openclaw preset. Required when preset is openclaw. There is no
                   replicas field: the Deployment always has one replica, because two Gateways
                   must never share the state volume.
+                # A transition rule (it reads oldSelf), so the API server runs it
+                # on updates only, and only when spec.openclaw exists before and
+                # after. host is fixed at creation: openclaw.json, which holds the
+                # Control UI's allowed origin, is copied to the state volume on
+                # first boot only, so a later host (set, changed or removed) would
+                # move status.endpoint and the Ingress while the Gateway on the
+                # volume still allowed the old origin. An absent host compares as
+                # the empty string, which the host pattern cannot match.
+                x-kubernetes-validations:
+                - rule: "(has(oldSelf.host) ? oldSelf.host : '') == (has(self.host) ? self.host : '')"
+                  message: "spec.openclaw.host cannot be changed after creation: the Control UI's allowed origin is written to the state volume on first boot only; recreate the Workload, or keep the host"
                 properties:
                   image:
                     type: string
@@ -260,12 +277,13 @@ spec:
                     type: object
                     description: >-
                       A Secret in this namespace whose keys are OpenClaw environment variables:
-                      OPENCLAW_GATEWAY_TOKEN (the token the Gateway authenticates with) and at
-                      least one model provider key (ANTHROPIC_API_KEY, OPENAI_API_KEY,
-                      GEMINI_API_KEY or OPENROUTER_API_KEY). provider-kubernetes copies its data
-                      into the target cluster at reconcile time, as the Secret <name>-env; the
-                      Composition never sees it. The Secret carries a finalizer while the Workload
-                      exists.
+                      OPENCLAW_GATEWAY_TOKEN (the token the Gateway authenticates clients with)
+                      and, to be of use, at least one model provider key (ANTHROPIC_API_KEY,
+                      OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY). Nothing checks the
+                      keys at admission: every key of the Secret becomes an environment variable
+                      of the gateway container. provider-kubernetes copies its data into the
+                      target cluster at reconcile time, as the Secret <name>-env; the Composition
+                      never sees it. The Secret carries a finalizer while the Workload exists.
                     properties:
                       name:
                         type: string
@@ -278,12 +296,15 @@ spec:
                     type: string
                     description: >-
                       Host of an Ingress in front of the Gateway. No Ingress is rendered when
-                      unset; status.endpoint is then the in-cluster Service URL. With host and
-                      without tlsSecretName the Ingress serves plain HTTP and status.endpoint is
-                      http://<host>. The endpoint is also the one origin the Control UI is allowed
-                      from (gateway.controlUi.allowedOrigins), written to the state volume on first
-                      boot only. A DNS-1123 subdomain: a bare host name, without scheme, user info,
-                      port, path or query, because the endpoint URL is built from it.
+                      unset; status.endpoint is then the in-cluster Service URL. host requires
+                      tlsSecretName (a CEL rule), so with host status.endpoint is always
+                      https://<host>. That endpoint is also the one origin the Control UI is
+                      allowed from (gateway.controlUi.allowedOrigins), written to the state volume
+                      on first boot only, which is why host is fixed at creation: a CEL rule
+                      refuses setting, changing or removing it on an existing Workload (recreate
+                      the Workload instead). A DNS-1123 subdomain: a bare host name, without
+                      scheme, user info, port, path or query, because the endpoint URL is built
+                      from it.
                     pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
                     maxLength: 253
                   ingressClassName:
@@ -295,11 +316,11 @@ spec:
                     description: >-
                       Name of a TLS Secret (type kubernetes.io/tls) in targetNamespace inside the
                       target cluster, which must already exist there or be created by cert-manager.
-                      When set with host, the Ingress gets spec.tls for that host and
-                      status.endpoint is https://<host>. The Gateway authenticates with a token
-                      (OPENCLAW_GATEWAY_TOKEN), so without TLS the token travels in clear; an
-                      ingress controller with a default certificate is not assumed. Ignored without
-                      host.
+                      Required when host is set (a CEL rule): the Ingress gets spec.tls for that
+                      host and status.endpoint is https://<host>. The Gateway authenticates with a
+                      token (OPENCLAW_GATEWAY_TOKEN) that the Control UI asks for, so without TLS
+                      the token would travel in clear; an ingress controller with a default
+                      certificate is not assumed. Allowed and ignored without host.
                     pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
                     maxLength: 63
                   resources:
@@ -491,9 +512,10 @@ spec:
                 description: >-
                   hermes: https://<host> when spec.hermes.host and spec.hermes.tlsSecretName are
                   set, http://<host> with host alone (what the Ingress then serves), else the
-                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. openclaw: the same three
-                  forms from spec.openclaw.host and spec.openclaw.tlsSecretName, with port 18789
-                  in the in-cluster URL. Empty for helm and manifests.
+                  in-cluster URL http://<name>.<targetNamespace>.svc:8642. openclaw: https://<host>
+                  when spec.openclaw.host is set (it requires spec.openclaw.tlsSecretName), else
+                  the in-cluster URL http://<name>.<targetNamespace>.svc:18789; never
+                  http://<host>. Empty for helm and manifests.
               publishedVariable:
                 type: string
                 description: >-

@@ -124,13 +124,17 @@
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
 # Ready=False on the Deployment, since nothing schedules Pods here; the
-# openclaw preset must be refused without its own block, with spec.publish or
-# with a host that is not a bare DNS name, and must apply its seven objects:
-# the copied env Secret, the ConfigMap whose openclaw.json binds the Gateway
-# to the Service and allows the Control UI from the https endpoint only, the
-# PVC, a single-replica Recreate Deployment at the image the XRD defaults to
-# (uid 1000, read-only root, every capability dropped), the Service and an
-# Ingress with TLS on port 18789; the helm
+# openclaw preset must be refused without its own block, with a hermes block
+# in its place, with spec.publish, with a host that is not a bare DNS name and
+# with a host but no tlsSecretName, and once a Workload exists an update that
+# changes, removes or adds its host must be refused too; with host and
+# tlsSecretName it must apply its seven objects: the copied env Secret, the
+# ConfigMap whose openclaw.json binds the Gateway to the Service and allows
+# the Control UI from the https endpoint only, the PVC, a single-replica
+# Recreate Deployment at the image the XRD defaults to (uid 1000, read-only
+# root, every capability dropped, in the init container as well), the Service
+# and an Ingress with TLS on port 18789; without a host it must apply six, no
+# Ingress, publish the in-cluster Service URL and allow no origin; the helm
 # preset must render its Release, which is installed only with
 # VERIFY_LIVE_HELM=1 (provider-helm pulls the chart from the internet); and
 # deleting the XRs must remove Objects, Releases and target namespaces by
@@ -1493,8 +1497,9 @@ workload_publish_probe() {
 # capabilities drop ALL plus the five the image's start-up needs, copy
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
-# openclaw preset (section 3b) must pass its own admission cases and render
-# and apply its seven objects as the comment there says; the
+# openclaw preset (sections 3b and 3c) must pass its own admission cases,
+# refuse a host changed after creation, and render and apply its seven
+# objects with a host and its six without one, as the comments there say; the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
 # provider-helm pulls the chart from the internet); deleting the XRs must
 # take Objects, Releases and target namespaces with them. Phase 3 item 4 adds
@@ -1517,6 +1522,10 @@ workload_probe() {
   # the XRD alone and a bump needs no edit here.
   local xr_o=probe-openclaw ns_o=workload-openclaw env_secret_o=openclaw-probe-env
   local oc_host=openclaw.probe.invalid oc_image="" oc_want
+  # Its minimal variant (section 3c): no host, so no Ingress, and memory set.
+  # oc_fixed is the start of the XRD's message for a host changed on update.
+  local xr_om=probe-openclaw-min ns_om=workload-openclaw-min
+  local oc_fixed='spec\.openclaw\.host cannot be changed after creation'
   # The publish probe (section 5; workload_publish_probe and its helpers read
   # these). tgt is the RailwayPublishTarget that grants workload-probe the
   # variable pub_name, tgt_closed one that lists another namespace, tgt_missing
@@ -1557,7 +1566,7 @@ workload_probe() {
   # and a failed setup cascaded into the next check.
   [ "${_check_ok}" = 1 ] || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_o" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
   # The publish probe's targets are cluster-scoped: nothing above removes one
   # an interrupted run left behind (possibly with its grant revoked).
@@ -1673,8 +1682,11 @@ workload_probe() {
   # one thing wrong, so the refusal is about that thing. Without its block and
   # with a hermes block in its place the two pairing rules answer (each case
   # asks for the message of the rule it is about); spec.publish is for hermes
-  # only; and the host must be a bare DNS name, since the endpoint and the
-  # Control UI's allowed origin are built from it.
+  # only; the host must be a bare DNS name, since the endpoint and the
+  # Control UI's allowed origin are built from it; and a host needs a
+  # tlsSecretName, since the Control UI asks for the gateway token on that
+  # endpoint. Five cases. (The sixth rule, host fixed at creation, compares
+  # with the stored object, so it is tried on the applied XR further down.)
   workload_admission_case "Workload with preset openclaw and no openclaw block is refused by the XRD's CEL rule (spec.openclaw is required when preset is openclaw and not allowed otherwise)" \
     'spec\.openclaw is required when preset is openclaw and not allowed otherwise' "$fx/workload-openclaw.yaml" '^  preset: openclaw$' \
     -e '/^  openclaw:$/,$d'
@@ -1686,11 +1698,16 @@ workload_probe() {
     -e "\$s/\$/\\n  publish:\\n    railway:\\n      targetRef: {name: ${tgt}}/"
   workload_admission_case "Workload with spec.openclaw.host u:p@evil.example is refused (host must be a DNS-1123 subdomain: the endpoint and the Control UI's allowed origin are built from it)" \
     'spec\.openclaw\.host' "$fx/workload-openclaw.yaml" '^    host: "u:p@evil\.example"$' -e 's/^    host: .*$/    host: "u:p@evil.example"/'
+  # The tlsSecretName line is turned into a comment, not deleted, so the
+  # derivation has a line to prove itself with.
+  workload_admission_case "Workload with spec.openclaw.host ${oc_host} and no tlsSecretName is refused by the XRD's CEL rule (spec.openclaw.host requires spec.openclaw.tlsSecretName: without TLS the gateway token and the Control UI would travel over plain HTTP)" \
+    'spec\.openclaw\.host requires spec\.openclaw\.tlsSecretName' "$fx/workload-openclaw.yaml" '^    # tlsSecretName removed$' \
+    -e 's/^    tlsSecretName: .*$/    # tlsSecretName removed/'
   # The pinned Gateway image is the XRD's default for spec.openclaw.image. It
   # is read here from the CRD Crossplane generated from the applied XRD and
   # compared with the Deployment below, so the tag is written in the XRD only.
   # The fixture sets no image, so the API server's defaulting is what puts it
-  # into the XR; the Composition's own fallback copy of the tag is not reached.
+  # into the XR; the Composition has no copy of the tag and takes the field.
   oc_image="$("${k[@]}" get "customresourcedefinition.apiextensions.k8s.io/${xrd}" \
     -o 'jsonpath={.spec.versions[?(@.name=="v1alpha1")].schema.openAPIV3Schema.properties.spec.properties.openclaw.properties.image.default}' 2>/dev/null)" || oc_image=""
   check "the applied Workload CRD defaults spec.openclaw.image to a pinned tag (${oc_image:-<no default could be read>}; not empty, not untagged, not :latest)" \
@@ -1747,6 +1764,13 @@ workload_probe() {
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{.spec.template.spec.automountServiceAccountToken}|{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.securityContext.runAsNonRoot}|{.securityContext.runAsUser}|{.securityContext.readOnlyRootFilesystem}|{.securityContext.allowPrivilegeEscalation}|{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "false|true|1000|true|false|ALL|" ]' \
     _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
+  # The init container only copies the seed files onto the two volumes, so it
+  # gets the same context as the gateway plus the group. Rendered fields only:
+  # busybox has not been run under it here (no Pod runs on the plane).
+  check "OpenClaw init container init-config has runAsNonRoot=true, runAsUser=1000, runAsGroup=1000, allowPrivilegeEscalation=false, readOnlyRootFilesystem=true, capabilities drop exactly ALL and no add" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{range .spec.template.spec.initContainers[?(@.name==\"init-config\")]}{.securityContext.runAsNonRoot}|{.securityContext.runAsUser}|{.securityContext.runAsGroup}|{.securityContext.allowPrivilegeEscalation}|{.securityContext.readOnlyRootFilesystem}|{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "true|1000|1000|false|true|ALL|" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_o" "$xr_o"
   check "OpenClaw container gateway takes its environment from Secret ${xr_o}-env alone (envFrom) and has the preset's default resources: requests 250m CPU and 512Mi memory, limits 1 CPU and 2Gi memory" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.envFrom[*].secretRef.name}|{.envFrom[*].configMapRef.name}|{.resources.requests.cpu}|{.resources.requests.memory}|{.resources.limits.cpu}|{.resources.limits.memory}{end}" 2>/dev/null)" = "$4-env||250m|512Mi|1|2Gi" ]' \
@@ -1764,6 +1788,60 @@ workload_probe() {
       -o jsonpath="{range .items[*]}{.metadata.annotations.crossplane\.io/composition-resource-name}={.status.conditions[?(@.type==\"Synced\")].status}/{.status.conditions[?(@.type==\"Ready\")].status}{\"\n\"}{end}" 2>/dev/null \
       | sort | tr "\n" " ")" = "config=True/True deployment=True/False ingress=True/True namespace=True/True pvc=True/True secret=True/True service=True/True " ]' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr_o" "$obj"
+  # host is fixed at creation: openclaw.json, which holds the Control UI's
+  # allowed origin, reaches the state volume on first boot only. The XRD's
+  # rule compares with the stored object, so it can only be shown on an update
+  # of an XR that exists: the same server-side dry run as the admission cases,
+  # which is now an update of probe-openclaw and stores nothing. Both cases
+  # keep tlsSecretName, so the host-requires-TLS rule has nothing to say (a
+  # tlsSecretName without host is allowed) and the refusal is this rule's.
+  workload_admission_case "an update of Workload ${xr_o} that changes spec.openclaw.host to openclaw2.probe.invalid is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
+    "$oc_fixed" "$fx/workload-openclaw.yaml" '^    host: openclaw2\.probe\.invalid$' -e 's/^    host: .*$/    host: openclaw2.probe.invalid/'
+  workload_admission_case "an update of Workload ${xr_o} that removes spec.openclaw.host (tlsSecretName kept) is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
+    "$oc_fixed" "$fx/workload-openclaw.yaml" '^    # host removed$' -e 's/^    host: .*$/    # host removed/'
+  check "Workload ${xr_o} still has spec.openclaw.host ${oc_host} after the two refused updates" \
+    workload_jsonpath_is "$ns" "$xr_o" '{.spec.openclaw.host}' "$oc_host"
+
+  # 3c. openclaw preset without a host, the smallest Workload the preset
+  # admits: no Ingress, so six Objects, the in-cluster Service URL as the
+  # endpoint and no origin allowed in openclaw.json. Its fixture sets
+  # resources.memory alone: a value set is both request and limit, the unset
+  # CPU keeps the preset's request under its limit.
+  checked "workload XR ${xr_om} (preset openclaw, no host, resources.memory 768Mi) applies" "${k[@]}" apply -f "$fx/workload-openclaw-min.yaml" || return 0
+  check "Workload ${xr_om} rendered Objects namespace, secret, config, pvc, deployment and service, and no Object ingress" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "config deployment namespace pvc secret service " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_om" "$obj"
+  check "Workload ${xr_om} is Synced=True" \
+    wait_until 120 workload_jsonpath_is "$ns" "$xr_om" '{.status.conditions[?(@.type=="Synced")].status}' True
+  check "Workload ${xr_om} status reports objects 6, endpoint http://${xr_om}.${ns_om}.svc:18789 (no host: the in-cluster Service URL) and targetNamespace ${ns_om}" \
+    wait_until 60 workload_jsonpath_is "$ns" "$xr_om" '{.status.objects}|{.status.endpoint}|{.status.targetNamespace}' "6|http://${xr_om}.${ns_om}.svc:18789|${ns_om}"
+  # The Deployment and the Service must be there first, so "no Ingress" is not
+  # read off a namespace nothing was applied into yet; the list must succeed
+  # and come back empty.
+  check "provider-kubernetes applied the OpenClaw Deployment and Service of ${xr_om} into namespace ${ns_om}, and no Ingress exists there" \
+    wait_until 120 bash -c '
+      "$1" --kubeconfig "$2" -n "$3" get "deployment/$4" "service/$4" >/dev/null 2>&1 || exit 1
+      i=$("$1" --kubeconfig "$2" -n "$3" get ingress -o name 2>/dev/null) || exit 1
+      [ -z "$i" ]' _ "$BIN/kubectl" "$KC" "$ns_om" "$xr_om"
+  # An absent allowedOrigins reads as the empty string after the last
+  # separator (workload_openclaw_gateway).
+  oc_want="lan|18789|token|"
+  check "openclaw.json in ConfigMap ${xr_om}-config parses as JSON with gateway.bind lan, gateway.port 18789, gateway.auth.mode token and no gateway.controlUi.allowedOrigins (no host, so no origin to allow)" \
+    wait_until 60 workload_openclaw_gateway_is "$ns_om" "${xr_om}-config" "$oc_want"
+  if [ "${_check_ok}" != 1 ]; then
+    msg="$(workload_openclaw_gateway "$ns_om" "${xr_om}-config")" || msg=""
+    printf 'openclaw.json gateway settings read as bind|port|auth.mode|allowedOrigins: %s (wanted %s)\n' "${msg:-<missing, or not JSON>}" "$oc_want" >&2
+  fi
+  check "OpenClaw container gateway of ${xr_om} has memory request and limit 768Mi (spec.openclaw.resources.memory, used as both) and the preset's default CPU, request 250m under limit 1" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"gateway\")]}{.resources.requests.cpu}|{.resources.requests.memory}|{.resources.limits.cpu}|{.resources.limits.memory}{end}" 2>/dev/null)" = "250m|768Mi|1|768Mi" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_om" "$xr_om"
+  # The third way to change a host: setting one on a Workload created without.
+  # With tlsSecretName, so again only the transition rule can refuse it.
+  workload_admission_case "an update of Workload ${xr_om} that adds spec.openclaw.host added.probe.invalid with tlsSecretName probe-tls is refused by the XRD's CEL transition rule (spec.openclaw.host cannot be changed after creation)" \
+    "$oc_fixed" "$fx/workload-openclaw-min.yaml" '^    host: added\.probe\.invalid$' \
+    -e 's/^  openclaw:$/&\n    host: added.probe.invalid\n    tlsSecretName: probe-tls/'
 
   # 4. helm preset: the render is checked on the composed Release's spec; the
   # install is opt-in (provider-helm fetches the chart from the internet and
@@ -1835,7 +1913,7 @@ workload_probe() {
   # workload_teardown's is used for the leftovers of an interrupted run and by
   # the publish probe's own teardown. The probe namespace must still answer, so
   # a dead API server cannot pass this.
-  for x in "$xr_m" "$xr_h" "$xr_o" "$xr_helm"; do
+  for x in "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm"; do
     "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
   # 300 s: when the publish round trip is skipped, nothing stands between the
@@ -1847,14 +1925,14 @@ workload_probe() {
       [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
       for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
       for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_o},${xr_helm},${xr_hp})" \
-    "$xr_m $xr_h $xr_o $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_o $ns_helm $ns_hp"
+    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_o},${xr_om},${xr_helm},${xr_hp})" \
+    "$xr_m $xr_h $xr_o $xr_om $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp"
   # The check above is the verdict; this is only cleanup. If the cascade was
   # too slow, finish it with the finalizer fallback before the probe namespace
   # goes: deleting the namespace under composed resources that are still there
   # takes ProviderConfig local away from them and leaves the namespace
   # Terminating for good, which fails the next run at its first step.
-  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_o" "$xr_helm" "$xr_hp" || true
+  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" || true
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 

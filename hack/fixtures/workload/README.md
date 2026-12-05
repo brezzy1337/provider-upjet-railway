@@ -17,6 +17,7 @@ belongs on a plane that users apply Workloads to (see the `local` ProviderConfig
 | `workload-hermes.yaml`             | `Workload` `probe-hermes`, `preset: hermes`, `targetNamespace: workload-hermes`, `secretRef hermes-probe-env`, `host hermes.probe.invalid`. |
 | `secret-openclaw-env.yaml`         | Secret `openclaw-probe-env` in `workload-probe` with two **fake** keys (`OPENCLAW_GATEWAY_TOKEN`, `ANTHROPIC_API_KEY`); the openclaw preset copies it. |
 | `workload-openclaw.yaml`           | `Workload` `probe-openclaw`, `preset: openclaw`, `targetNamespace: workload-openclaw`, `secretRef openclaw-probe-env`, `host openclaw.probe.invalid`, `tlsSecretName probe-tls`, no `image` (so the XRD's default). |
+| `workload-openclaw-min.yaml`       | `Workload` `probe-openclaw-min`, `preset: openclaw`, `targetNamespace: workload-openclaw-min`, `secretRef openclaw-probe-env`, no `host` (so no Ingress), `resources.memory 768Mi`, no `image`. |
 | `workload-publish.yaml`            | `Workload` `probe-publish`, `preset: hermes`, `targetNamespace: workload-publish`, `host hermes.probe.invalid`, `tlsSecretName probe-tls`, `spec.publish.railway.targetRef.name probe-website`, no `variableName` (so `PROBE_PUBLISH_ENDPOINT`). |
 | `railwaypublishtarget.yaml`        | `RailwayPublishTarget` `probe-website` (cluster-scoped): **fake UUID** `serviceId` and `environmentId`, `variableNames [PROBE_PUBLISH_ENDPOINT]`, `allowedNamespaces [workload-probe]`. |
 | `railwaypublishtarget-closed.yaml` | `RailwayPublishTarget` `probe-closed`: the same IDs and variable, `allowedNamespaces [workload-probe-elsewhere]` (a namespace that does not exist), for the "namespace not listed" refusal. |
@@ -77,11 +78,14 @@ environment.
 
 `verify` builds its negative and follow-up cases from the admitted fixtures with `sed`, so a
 fixture and its variants cannot drift apart. The headers of `workload-publish.yaml`,
-`railwaypublishtarget.yaml`, `workload-manifests.yaml` and `workload-openclaw.yaml` say which lines
-the expressions rely on (the metadata `name` line, `targetNamespace`, `host`, `tlsSecretName`, the
-one-line `targetRef: {name: ...}`, the publish block last in the file, `variableNames` on one line;
-for openclaw the `preset` line, the `openclaw:` line with its block last in the file, and `host`). A case
-that cannot be derived because a layout changed is a FAIL that says so, never a silent pass.
+`railwaypublishtarget.yaml`, `workload-manifests.yaml`, `workload-openclaw.yaml` and
+`workload-openclaw-min.yaml` say which lines the expressions rely on (the metadata `name` line,
+`targetNamespace`, `host`, `tlsSecretName`, the one-line `targetRef: {name: ...}`, the publish
+block last in the file, `variableNames` on one line; for openclaw the `preset` line, the
+`openclaw:` line with its block last in the file, `host` and `tlsSecretName`; for the minimal
+openclaw fixture the `openclaw:` line). A case that cannot be derived because a layout changed is
+a FAIL that says so, never a silent pass. The openclaw cases that take a line away replace it with
+a comment line instead of deleting it, so the derivation can be checked on the result.
 
 ## What `verify` does with it (`workload_probe`)
 
@@ -91,12 +95,12 @@ Setup (a failure at any step ends the probe instead of cascading):
    CompositionRevision of `workload-presets` to report `ValidPipeline=True`.
 2. Creates `workload-probe`, builds `local-kubeconfig` as above, applies `providerconfig-local.yaml`
    `secret-hermes-env.yaml` and `secret-openclaw-env.yaml`.
-3. Removes leftovers of an interrupted run: the seven XRs (`probe-manifests`, `probe-hermes`,
-   `probe-openclaw`, `probe-helm`, `probe-hostpath`, `probe-publish`, `probe-publish-second`),
-   their composed Objects,
-   Releases, publish Secret and Variable (found by the label `crossplane.io/composite`; finalizers
-   stripped after 60 s if any remain) and the target namespaces `workload-target`,
-   `workload-hermes`, `workload-openclaw`, `workload-helm`, `workload-hostpath`, `workload-publish`,
+3. Removes leftovers of an interrupted run: the eight XRs (`probe-manifests`, `probe-hermes`,
+   `probe-openclaw`, `probe-openclaw-min`, `probe-helm`, `probe-hostpath`, `probe-publish`,
+   `probe-publish-second`), their composed Objects, Releases, publish Secret and Variable (found by
+   the label `crossplane.io/composite`; finalizers stripped after 60 s if any remain) and the eight
+   target namespaces `workload-target`, `workload-hermes`, `workload-openclaw`,
+   `workload-openclaw-min`, `workload-helm`, `workload-hostpath`, `workload-publish`,
    `workload-publish-second` (deleted by hand in this setup path only), waiting up to 120 s for all
    of it to be gone; then the cluster-scoped targets `probe-website` and `probe-closed`.
 
@@ -135,13 +139,15 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    Deployment's `Available` condition, which cannot be `True` without nodes); and for
    `status.endpoint` to be `http://hermes.probe.invalid` (the fixture sets `host` and no
    `tlsSecretName`, so the Ingress serves plain HTTP and the endpoint says so).
-4. **openclaw preset.** Admission first, four server-side dry runs of `workload-openclaw.yaml` with
-   one thing wrong, made while no `probe-openclaw` exists: without its `openclaw` block (refused
-   with `spec.openclaw is required when preset is openclaw and not allowed otherwise`); with the
-   block renamed `hermes` (the refusal must carry `spec.hermes is required when preset is hermes
-   and not allowed otherwise`); with a `publish` block (`targetRef: {name: probe-website}`)
-   appended (`spec.publish requires the hermes preset`); with `host: "u:p@evil.example"` (the
-   refusal must name `spec.openclaw.host`). Then the default of `spec.openclaw.image` is read from
+4. **openclaw preset.** 32 check lines. Admission first, five server-side dry runs of
+   `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
+   a create): without its `openclaw` block (refused with `spec.openclaw is required when preset is
+   openclaw and not allowed otherwise`); with the block renamed `hermes` (the refusal must carry
+   `spec.hermes is required when preset is hermes and not allowed otherwise`); with a `publish`
+   block (`targetRef: {name: probe-website}`) appended (`spec.publish requires the hermes preset`);
+   with `host: "u:p@evil.example"` (the refusal must name `spec.openclaw.host`); without its
+   `tlsSecretName` line (`spec.openclaw.host requires spec.openclaw.tlsSecretName`). Then the
+   default of `spec.openclaw.image` is read from
    the applied CRD `workloads.platform.railway.crossplane.io` and must be a tagged image other than
    `:latest`; the Deployment is compared with that value, so the pinned tag is written in the XRD
    only. Then applies the fixture and waits for the seven Objects `namespace`, `secret`, `config`,
@@ -160,13 +166,37 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    the one init container `init-config` at `busybox:1.38` and the one container `gateway` at the
    CRD's default image; `automountServiceAccountToken: false` and, on `gateway`, `runAsNonRoot:
    true`, `runAsUser: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
-   `capabilities.drop: [ALL]` and no `add`; `envFrom` the Secret `probe-openclaw-env` and nothing
+   `capabilities.drop: [ALL]` and no `add`; on `init-config`, `runAsNonRoot: true`, `runAsUser:
+   1000`, `runAsGroup: 1000`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
+   `capabilities.drop: [ALL]` and no `add`; on `gateway` again, `envFrom` the Secret
+   `probe-openclaw-env` and nothing
    else, requests `250m`/`512Mi` and limits `1`/`2Gi` (the fixture sets no `resources`);
    `service/probe-openclaw` with port and targetPort `18789`; `ingress/probe-openclaw` with the
    host, TLS Secret `probe-tls` for that host, backend `probe-openclaw:18789` and the annotations
    `nginx.ingress.kubernetes.io/proxy-read-timeout` and `proxy-send-timeout` at `"3600"`; and all
    seven Objects `Synced=True`, `deployment` `Ready=False` (no nodes) and the other six
    `Ready=True`.
+
+   **Host fixed at creation.** The XRD's transition rule compares with the stored object, so it
+   is tried on the applied XR: two more server-side dry runs of `workload-openclaw.yaml`, now
+   updates of `probe-openclaw`, one with `host: openclaw2.probe.invalid` and one without its
+   `host` line. Both keep `tlsSecretName` (allowed without `host`), so only the transition rule
+   can refuse them, and both refusals must carry `spec.openclaw.host cannot be changed after
+   creation`. A dry run stores nothing; one more line reads `spec.openclaw.host` back and requires
+   `openclaw.probe.invalid`.
+
+   **Without a host.** Applies `workload-openclaw-min.yaml` and waits for exactly the six Objects
+   `namespace`, `secret`, `config`, `pvc`, `deployment`, `service` (no `ingress`); for the XR to be
+   `Synced=True` with `status.objects 6`, `status.endpoint
+   http://probe-openclaw-min.workload-openclaw-min.svc:18789` and `status.targetNamespace
+   workload-openclaw-min`; for `deployment/probe-openclaw-min` and `service/probe-openclaw-min` to
+   exist in `workload-openclaw-min` while listing its Ingresses succeeds and returns none; for
+   `openclaw.json` to parse with `gateway.bind lan`, `gateway.port 18789`, `gateway.auth.mode
+   token` and no `gateway.controlUi.allowedOrigins`; and for the `gateway` container to have
+   memory request and limit `768Mi` (the fixture's `resources.memory`) with the default CPU,
+   request `250m` and limit `1`. Last, a third update dry run: the fixture with `host:
+   added.probe.invalid` and `tlsSecretName: probe-tls` inserted must be refused with the same
+   transition message.
 5. **helm preset.** Applies `workload-helm.yaml` and reads the composed Release's spec:
    `chart.name ingress-nginx`, `chart.version 4.13.0`, `chart.repository
    https://kubernetes.github.io/ingress-nginx`, `namespace workload-helm`, `providerConfigRef
@@ -259,10 +289,14 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       deletes both XRs and requires their composed resources and target namespaces to be gone
       (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
       cluster-scoped targets by name and requires them gone. Nothing else would remove them.
-8. **Teardown.** Deletes the remaining XRs (`probe-manifests`, `probe-hermes`, `probe-openclaw`,
-   `probe-helm`; `probe-hostpath` went in step 2) and waits up to 300 s for: no Object or Release
-   labelled with any of those five composite names, no XR, and none of their five target namespaces
-   (the plane's namespace controller runs, so they do go). The publish XRs are not in this set: step 7
+8. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
+   `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
+   here, it was first asked for in step 5) and waits up to 300 s, for those five and for
+   `probe-hostpath`, deleted in step 2: no Object or Release labelled with any of the six composite
+   names, none of the six XRs, and none of their six target namespaces (`workload-target`,
+   `workload-hermes`, `workload-openclaw`, `workload-openclaw-min`, `workload-helm`,
+   `workload-hostpath`; the plane's namespace controller runs, so they do go). The publish XRs
+   are not in this set: step 7
    deletes them (with the fallback above). No finalizer fallback here: this step is the proof that
    deletion cascades by itself. Only after a FAIL of that check does the probe finish the cleanup
    with the finalizer fallback, and then `workload-probe` is deleted with `--wait=false`. Deleting
@@ -306,10 +340,7 @@ What was run: on 2026-12-04, with the documented fake tokens given to both `up` 
 including the `<readable>-<hash>` names, the `status.publishedValue` checks and the hand edit of
 the frozen Secret. Without the token variables step 6 passes and step 7 prints its SKIP line.
 
-On 2026-12-05 the openclaw step (step 4, 19 check lines) passed in full twice in a row on one
-plane with `verify` run without the token variables (159 PASS, 0 FAIL, 5 SKIP each), and then
-once on the same plane with the fake tokens, step 7 included: 210 PASS, 0 FAIL, 2 SKIP (the live
-Railway and live helm SKIPs).
+On 2026-12-05 the openclaw step passed on a plane booted with the fake tokens: 223 PASS, 0 FAIL, 2 SKIP (210 plus 13 new check lines; the two skips are the opt-in live round trips).
 
 Both comparisons are made inside the shell, so the value is never an argument of a process.
 Otherwise the round trip is one SKIP line that says which condition failed; the admission cases of
@@ -327,13 +358,17 @@ container that cannot escalate privileges and holds only the five capabilities l
 provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
-is set without `tlsSecretName`); deletion cascades. For the openclaw preset: the API server
-refuses the four malformed cases of step 4; the seven objects are rendered and applied with the
-names, the image the XRD defaults to, the single-replica `Recreate` Deployment, the uid-1000,
-read-only-root, drop-`ALL` security context, the copied env Secret taken with `envFrom`, the
-default resources, the seeded `openclaw.json` (bind, port, auth mode, the one allowed origin) and
-the Ingress with TLS and the two timeout annotations; `status.endpoint` is `https://<host>` when
-`host` and `tlsSecretName` are set. For publishing, behind the gate: the API server
+is set without `tlsSecretName`, hermes only); deletion cascades. For the openclaw preset: the API
+server refuses the five malformed creates of step 4 and the three updates that change, remove or
+add `host` on an existing Workload; the seven objects are rendered and applied with the names,
+the image the XRD defaults to, the single-replica `Recreate` Deployment, the uid-1000,
+read-only-root, drop-`ALL` security context on both the `gateway` and the `init-config`
+container, the copied env Secret taken with `envFrom`, the default resources, the seeded
+`openclaw.json` (bind, port, auth mode, the one allowed origin) and the Ingress with TLS and the
+two timeout annotations; `status.endpoint` is `https://<host>` when `host` and `tlsSecretName`
+are set; without `host`, six objects and no Ingress, the in-cluster Service URL as
+`status.endpoint`, no allowed origin in `openclaw.json`, and a `resources.memory` used as both
+request and limit beside the default CPU. For publishing, behind the gate: the API server
 refuses the ten malformed cases (these on any plane); a Workload publishes only through a target
 that exists and lists its namespace and its variable, and says why not in `status.publish`
 otherwise; the pair is named from the target, the variable and the hash of both; the published
@@ -369,18 +404,21 @@ never becomes available, its Object stays `Ready=False`, the `probe-hermes` Work
 vars is a question for a real cluster (a `KubernetesCluster` on DigitalOcean), not for this probe.
 The same holds for `probe-openclaw`: its Deployment never becomes available and the Workload never
 reaches `Ready`, so nothing here shows that the Gateway starts (the init container's seeding, uid
-1000 on a read-only root, the pinned image being pullable), that its probes pass, that the Control
-UI opens through the Ingress from the allowed origin, or that the two nginx annotations are what a
-WebSocket needs. Not exercised for openclaw either: the variants without `host` (six Objects, the
-in-cluster endpoint, no `allowedOrigins`) and with `host` alone (plain HTTP), an explicit `image`,
-`resources`, `volumeSize`, `storageClassName` or `ingressClassName`, the PVC's fields, the
-container's command, env, probes and mounts, the init container's script, and the Composition's own
-fallback copy of the image tag (the API server's default always reaches the XR first).
+1000 on a read-only root, `busybox:1.38` running its script under the init container's security
+context, the pinned image being pullable), that its probes pass, that the Control UI opens through
+the Ingress from the allowed origin, or that the two nginx annotations are what a WebSocket needs.
+Not exercised for openclaw either: an explicit `image`, `resources.cpu`, `volumeSize`,
+`storageClassName` or `ingressClassName`, the PVC's fields, the container's command, env, probes
+and mounts, the init container's script, a `tlsSecretName` without `host` (admitted and ignored),
+and the two `fail` guards of the template (an empty `image`; a `host` without `tlsSecretName`),
+which the API server's default and CEL rule keep out of reach. The host rule is shown by dry-run
+updates only: no real update was attempted, and whether a delete and re-create with another host
+behaves is a question for a real cluster.
 A real Railway variable being written with the endpoint, and the target service redeploying on a
 change, is the future live-proof step above.
 
 Validate structurally with:
 
 ```sh
-.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/workload/providerconfig-local.yaml -f hack/fixtures/workload/secret-hermes-env.yaml -f hack/fixtures/workload/workload-manifests.yaml -f hack/fixtures/workload/workload-hermes.yaml -f hack/fixtures/workload/secret-openclaw-env.yaml -f hack/fixtures/workload/workload-openclaw.yaml -f hack/fixtures/workload/workload-publish.yaml -f hack/fixtures/workload/workload-helm.yaml -f hack/fixtures/workload/railwaypublishtarget.yaml -f hack/fixtures/workload/railwaypublishtarget-closed.yaml   # needs a running plane; the two negative fixtures are meant to be refused
+.work/native/bin/kubectl --kubeconfig .work/native/home/kubeconfig apply --dry-run=server -f hack/fixtures/workload/providerconfig-local.yaml -f hack/fixtures/workload/secret-hermes-env.yaml -f hack/fixtures/workload/workload-manifests.yaml -f hack/fixtures/workload/workload-hermes.yaml -f hack/fixtures/workload/secret-openclaw-env.yaml -f hack/fixtures/workload/workload-openclaw.yaml -f hack/fixtures/workload/workload-openclaw-min.yaml -f hack/fixtures/workload/workload-publish.yaml -f hack/fixtures/workload/workload-helm.yaml -f hack/fixtures/workload/railwaypublishtarget.yaml -f hack/fixtures/workload/railwaypublishtarget-closed.yaml   # needs a running plane; the two negative fixtures are meant to be refused
 ```

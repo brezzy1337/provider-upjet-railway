@@ -13,9 +13,10 @@
 # never to reach Ready here. The host is in the reserved .invalid TLD, so
 # nothing resolves it.
 #
-# verify derives its admission cases from this file with sed, so keep the
-# layout: the `  preset: openclaw` line, the `  openclaw:` line with the block
-# last in the file, and its `    host:` line.
+# verify derives its admission cases and its refused updates from this file
+# with sed, so keep the layout: the `  preset: openclaw` line, the
+# `  openclaw:` line with the block last in the file, and its `    host:` and
+# `    tlsSecretName:` lines.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:

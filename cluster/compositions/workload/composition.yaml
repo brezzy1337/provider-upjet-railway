@@ -554,7 +554,14 @@ spec:
           {{- end }}
           {{- else if eq $spec.preset "openclaw" }}
           {{- $oc := $spec.openclaw }}
-          {{- $image := dig "image" "ghcr.io/openclaw/openclaw:2026.11.10-slim" $oc }}
+          {{- /* The image is the field itself: the XRD's default always fills it,
+                 so the pinned tag is written once, in xrd.yaml. An empty value
+                 (the default removed from the XRD, or image set to "") fails
+                 here instead of rendering a Deployment without an image. */}}
+          {{- $image := $oc.image }}
+          {{- if not $image }}
+          {{- fail "spec.openclaw.image is empty; the XRD defaults it to the pinned OpenClaw release, so set spec.openclaw.image or restore the default in xrd.yaml" }}
+          {{- end }}
           {{- $volumeSize := dig "volumeSize" "10Gi" $oc }}
           {{- $storageClass := dig "storageClassName" "" $oc }}
           {{- $host := dig "host" "" $oc }}
@@ -570,22 +577,26 @@ spec:
           {{- $envSecret := printf "%s-env" $name }}
           {{- $configMap := printf "%s-config" $name }}
           {{- $labels := dict "app.kubernetes.io/name" "openclaw" "app.kubernetes.io/instance" $name }}
-          {{- /* The endpoint is what the rendered Ingress serves: https only
-                 when a TLS Secret is named, plain http on the host otherwise,
-                 the in-cluster Service URL without an Ingress. */}}
-          {{- if and $host $tls }}
+          {{- /* The endpoint is what the rendered Ingress serves, https://<host>,
+                 or the in-cluster Service URL without an Ingress. There is no
+                 http://<host> form: the XRD's CEL rule requires tlsSecretName
+                 with host, because the Control UI is opened on the endpoint and
+                 asks for the gateway token. The fail repeats that rule, so an
+                 http origin is never rendered silently if the rule were absent. */}}
+          {{- if and $host (not $tls) }}
+          {{- fail "spec.openclaw.host is set without spec.openclaw.tlsSecretName; the gateway token and the Control UI would travel over plain HTTP, so set tlsSecretName or leave host unset" }}
+          {{- end }}
+          {{- if $host }}
           {{- $endpoint = printf "https://%s" $host }}
-          {{- else if $host }}
-          {{- $endpoint = printf "http://%s" $host }}
           {{- else }}
           {{- $endpoint = printf "http://%s.%s.svc:18789" $name $ns }}
           {{- end }}
           {{- /* openclaw.json is OpenClaw's own Kubernetes config with two
                  changes. bind is "lan", not "loopback": the Gateway is reached
                  through the Service, not a port-forward. With a host, the
-                 endpoint is the one origin the Control UI may be opened from.
-                 Built as a dict and rendered with toPrettyJson, so no value is
-                 pasted into JSON text. */}}
+                 endpoint (https://<host>) is the one origin the Control UI may
+                 be opened from. Built as a dict and rendered with toPrettyJson,
+                 so no value is pasted into JSON text. */}}
           {{- $controlUi := dict "enabled" true }}
           {{- if $host }}
           {{- $_ := set $controlUi "allowedOrigins" (list $endpoint) }}
@@ -634,8 +645,10 @@ spec:
                 type: Opaque
           ---
           # The seed of the state volume: the init container copies each file
-          # only when the volume has none, so a change here (a new host, for
-          # one) does not reach a volume that already booted.
+          # only when the volume has none, so a change here does not reach a
+          # volume that already booted. That is why the XRD fixes
+          # spec.openclaw.host at creation: the allowed origin in openclaw.json
+          # is the only value here that comes from the spec.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
@@ -780,9 +793,21 @@ spec:
                           # fsGroup leaves the root-owned emptyDir non-sticky. Mount an owned
                           # sticky child at /tmp so the unsafe volume root is not an ancestor.
                           mkdir -p /tmp-volume/gateway-tmp && chmod 1777 /tmp-volume/gateway-tmp || { echo "init-config: cannot prepare sticky-protected /tmp; ensure tmp-volume is writable by UID 1000" >&2; exit 1; }
+                        # OpenClaw's manifest sets runAsUser and runAsGroup only.
+                        # The other four fields go beyond it: the script writes
+                        # to the two mounted volumes and nowhere else, so it
+                        # needs no writable root filesystem, no capability and no
+                        # privilege escalation. Unproven live: busybox:1.38 has
+                        # not been run under this securityContext.
                         securityContext:
+                          runAsNonRoot: true
                           runAsUser: 1000
                           runAsGroup: 1000
+                          allowPrivilegeEscalation: false
+                          readOnlyRootFilesystem: true
+                          capabilities:
+                            drop:
+                            - ALL
                         resources:
                           requests:
                             memory: 32Mi
@@ -957,15 +982,13 @@ spec:
                     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
                 spec:
                   ingressClassName: {{ $ingressClass | quote }}
-                  {{- with $tls }}
                   # The TLS Secret is the user's (or cert-manager's), in the
-                  # target namespace; the Composition never sees it. Without it
-                  # the Ingress serves http and the gateway token travels in clear.
+                  # target namespace; the Composition never sees it. Always
+                  # rendered: a host without tlsSecretName is refused above.
                   tls:
                   - hosts:
                     - {{ $host | quote }}
-                    secretName: {{ . | quote }}
-                  {{- end }}
+                    secretName: {{ $tls | quote }}
                   rules:
                   - host: {{ $host | quote }}
                     http:

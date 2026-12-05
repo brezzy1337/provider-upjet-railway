@@ -14,8 +14,8 @@ expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), r
 composes them onto a provisioned cluster through provider-kubernetes and provider-helm (built and
 proven on the harness 2026-11-29; see [The Workload API](#the-workload-api) and the
 [roadmap](../roadmap.md), Phase 3). A second agent preset, `openclaw`, for an
-[OpenClaw](https://github.com/openclaw/openclaw) Gateway, was added on 2026-12-05; it is rendered
-on the harness and has not been run on a cluster.
+[OpenClaw](https://github.com/openclaw/openclaw) Gateway, is in PR #30 (open, not merged on
+2026-12-05); it is rendered on the harness only, not run on a cluster.
 
 The control plane lives in this repository, under `cluster/images/control-plane/` (Dockerfile,
 Makefile, the `control-plane.sh` supervisor) with `hack/native-cluster.sh` as its Docker-less test
@@ -112,9 +112,9 @@ cluster ([report](../reports/2026-12-05.md)); its third item, the `Workload` API
 `helm` and `manifests` presets, is
 built and proven on the harness against the plane itself (2026-11-29, [report](../reports/2026-11-29.md);
 see [The Workload API](#the-workload-api)), and its `helm` and `hermes` presets were proven live on
-that cluster the same day (a fourth preset, `openclaw`, was added on 2026-12-05 and is rendered on
-the harness only); its fourth item, publishing the endpoint to Railway, is proven on the
-harness only; EKS and GKE follow in Phase 4.
+that cluster the same day (a fourth preset, `openclaw`, is in PR #30, open on 2026-12-05, and is
+rendered on the harness only, not run on a cluster); its fourth item, publishing the endpoint to
+Railway, is proven on the harness only; EKS and GKE follow in Phase 4.
 
 ## The state root
 
@@ -696,13 +696,15 @@ argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026
 composite, with both ProviderConfigs composed, reached Ready.
 
 **Four presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
-XRD carries twelve CEL rules. Nine sit on `spec`: eight require exactly the block of the same name
+XRD carries fourteen CEL rules. Ten sit on `spec`: eight require exactly the block of the same name
 (`hermes`, `openclaw`, `helm` or `manifests`), `apiVersion` and `kind` on every manifest item,
 `allowClusterScoped` for a cluster-scoped kind, `url` or `repository` plus `name` for a chart, and
-`version` on a chart, and the ninth allows `publish` only with the `hermes` preset and its `host`
-and `tlsSecretName`. Two sit at the schema root and one on `spec.publish.railway.variableName`; they
-belong to publishing, below. A new preset is a new branch and a new schema block, and the XR needs
-no selector. `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
+`version` on a chart; the ninth allows `publish` only with the `hermes` preset and its `host`
+and `tlsSecretName`; the tenth allows `openclaw.host` only with `openclaw.tlsSecretName`. One sits
+on `spec.openclaw` and keeps `host` as it was at creation. Two sit at the schema root and one on
+`spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
+branch and a new schema block, and the XR needs no selector.
+`manifests` renders a Namespace `Object` plus one `Object` per item with the item's
 `metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
 Deployment of `nousresearch/hermes-agent:v0.23.4` running `gateway run` with
@@ -733,37 +735,42 @@ copies it at reconcile time from the Secret `spec.hermes.secretRef` names in the
 (`spec.references[].patchesFrom`). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
 
-**The `openclaw` preset** (added 2026-12-05; decided by the user that day; rendered on the harness,
-not run on a cluster). [OpenClaw](https://github.com/openclaw/openclaw) (MIT, stewarded by the
-OpenClaw Foundation) is a self-hosted AI agent gateway, the closest peer of Hermes Agent. The
-branch follows the Kubernetes manifests OpenClaw publishes
+**The `openclaw` preset** (PR #30, open and not merged on 2026-12-05; decided by the user that day;
+rendered on the harness only, not run on a cluster).
+[OpenClaw](https://github.com/openclaw/openclaw) is a self-hosted AI agent gateway. The branch
+follows the Kubernetes manifests OpenClaw publishes
 ([docs.openclaw.ai/install/kubernetes](https://docs.openclaw.ai/install/kubernetes)) and renders
 the same kinds as `hermes` plus a ConfigMap: Objects for a Namespace, a Secret copied from
 `spec.openclaw.secretRef` by the same mechanism, a ConfigMap that seeds `openclaw.json`, a
 PersistentVolumeClaim (default 10Gi) mounted at `/home/node/.openclaw`, a Deployment of
 `ghcr.io/openclaw/openclaw:2026.11.10-slim` with one replica, strategy `Recreate` and an init
-container, a Service on 18789 and, when `host` is set, an Ingress. `status.endpoint` has the same
-three forms as for `hermes`, with port 18789 in the in-cluster URL. Three design points:
+container, a Service on 18789 and, when `host` is set, an Ingress with TLS. `status.endpoint` is
+`https://<host>` with a host and `http://<name>.<targetNamespace>.svc:18789` without one. It is a
+preset of its own, not a generalised `hermes`, because the two pods share little beyond their
+kinds; the argument is under Decided in
+[Session 4 of the 2026-12-05 report](../reports/2026-12-05.md#session-4-2026-12-05-duplicate-test-and-the-openclaw-preset).
+The design points:
 
-- **A preset of its own, not a generalised `hermes`** (the session's choice, for review). The two
-  pods share little beyond their kinds: OpenClaw runs as non-root uid 1000 on a read-only root
-  filesystem with all capabilities dropped and none added, where the hermes image starts as root
-  and needs five; it has an init container and a seeded configuration file, its own port, probes
-  and Secret keys. A new preset is a new branch and a new schema block, as designed.
-- **Four deliberate differences from OpenClaw's manifest.** The gateway binds `lan` instead of
-  `loopback`, so that a Service and an Ingress can reach it. With `host`, the Control UI's allowed
-  origin is set to the endpoint. The credentials come from the Workload's Secret, which must hold
-  `OPENCLAW_GATEWAY_TOKEN` and at least one model provider key. The image pin is
-  `2026.11.10-slim` (released 2026-11-25) rather than OpenClaw's older `2026.7.1-2-slim`: security
-  advisories were fixed in between (the latest published high-severity one is fixed in 2026.11.4),
-  and the pin is a release at least 7 days old.
-- **Seeded once.** The init container copies `openclaw.json` to the state volume only on first
-  boot, so a later change of `host` does not reach the allowed origin on a volume that already
-  booted.
+- **TLS is required with `host`.** A CEL rule refuses `openclaw.host` without
+  `openclaw.tlsSecretName`, and the template repeats the refusal. The Control UI is opened on the
+  endpoint and asks for the gateway token, so both would otherwise travel over plain HTTP.
+- **`host` is immutable.** The init container copies `openclaw.json` to the state volume only on
+  first boot, and the Control UI's allowed origin, `https://<host>`, is in that file. A transition
+  rule on `spec.openclaw` therefore refuses setting, changing or removing `host` on an existing
+  Workload; the remedy is to recreate the Workload.
+- **Both containers are hardened.** The gateway container and the pod take OpenClaw's own security
+  context: non-root uid 1000, a read-only root filesystem, no privilege escalation, all
+  capabilities dropped and none added. The init container gets the same restrictions, which goes
+  beyond OpenClaw's manifest and is unproven live.
+- **Three more deliberate differences from OpenClaw's manifest.** The gateway binds `lan` instead
+  of `loopback`, so that a Service and an Ingress can reach it. The credentials come from the
+  Workload's Secret, whose keys are not checked at admission. The image is a newer pin than the
+  tag in OpenClaw's manifest, written once as the XRD default.
 
 Unset, the gateway container requests 250m CPU and 512Mi under limits of 1 CPU and 2Gi, sized for
 one `s-1vcpu-2gb` node. `spec.publish` stays `hermes`-only: an openclaw Workload that sets it is
-refused at admission, and extending it is a possible follow-up, not decided. The contract is in
+refused at admission, and extending it is a possible follow-up, not decided. The contract, the
+full list of differences and the reason for the image pin are in
 [The openclaw preset](../../cluster/compositions/workload/README.md#the-openclaw-preset) and
 [The openclaw container's security
 context](../../cluster/compositions/workload/README.md#the-openclaw-containers-security-context)
@@ -858,9 +865,10 @@ available, its Object stays `Ready=False` and the `probe-hermes` Workload never 
 expected, and asserted); and the probe proves the wiring, not Hermes itself, which was a question
 for the live cluster.
 
-The `openclaw` preset was rendered the same way on 2026-12-05, in a smoke test by hand: the seven
-objects of an openclaw Workload with `host` were applied to the harness plane. The same limit
-holds: no pod runs there, so the render says nothing about OpenClaw itself.
+The `openclaw` preset was rendered the same way on 2026-12-05: the seven objects of an openclaw
+Workload with `host` and `tlsSecretName` were applied to the harness plane, and the two `host`
+rules were tried by hand there and refused their cases. The same limit holds: no pod runs there,
+so the render says nothing about OpenClaw itself.
 
 **What the live run proved** (2026-12-05, on the DOKS cluster of the previous section; the
 [2026-12-05 report](../reports/2026-12-05.md) has the times). The `helm` preset: a Workload
@@ -883,8 +891,9 @@ logs at start that its API server is network-accessible and its terminal backend
 Still to prove live: the `manifests` preset on DOKS, a real model call (the model key was a
 placeholder), `readOnlyRootFilesystem`, the whole `openclaw` preset (pod start, the probes, the
 `lan` bind behind a Service, the Control UI through the Ingress, WebSocket through ingress-nginx,
-scheduling on the small node), and publishing. Publishing needs a real Railway service and
-environment named on a `RailwayPublishTarget`: no `Variable` has been written to Railway from a
+scheduling on the small node, the hardened init container), and publishing. Publishing needs a
+real Railway service and environment named on a `RailwayPublishTarget`:
+no `Variable` has been written to Railway from a
 `Workload` yet, and the takeover by upsert and the redeploy on every variable write have only been
 read in the upstream provider's source.
 
