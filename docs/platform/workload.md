@@ -23,7 +23,11 @@ kinds.
   HTTPS through the Ingress: `/health` returned 200, `/v1/models` returned 401 without the bearer
   key and 200 with it, and plain HTTP was redirected (308) to HTTPS. This needed a fix to the
   container's capabilities, found on that run (see [Security notes](#security-notes-for-hermes)).
-- **Deleting** both Workloads removed what they had applied.
+  The fix is in PR #28 (branch `fix/live-proof-findings`) and was applied to the live plane by hand
+  for the proof; it reaches the Railway image only when the PR is merged and `main` is deployed.
+- **Deleting** both Workloads: their composed objects were gone from the plane, the target
+  namespaces and the PersistentVolume were gone from the cluster, and the load balancer's IP
+  stopped answering. DigitalOcean's side was not checked by the session.
 
 Not proven live: the `manifests` preset on DOKS (on the native harness it reaches `Ready=True`
 against the control plane's own API server), a real model call (the model key was a placeholder),
@@ -55,19 +59,26 @@ byte for byte, so a trailing newline becomes part of the value. On the live run 
 newline at the end of `API_SERVER_KEY` made every authenticated request fail with 401: the bearer
 token a client sends can never match a key that ends in a newline. Text editors usually add
 one. Rewrite each file with `printf %s`, which prints its argument with nothing after it; the
-`$(cat ...)` drops the trailing newline and keeps the key itself off the command line:
+`$(cat ...)` drops the trailing newline and keeps the key itself off the command line. Run
+`umask 077` first, so that the files the shell creates are readable by your user only (it holds
+for the rest of that shell session):
 
 ```console
+umask 077
 printf %s "$(cat ./downloaded-api-server-key)" > ./api-server-key
 printf %s "$(cat ./downloaded-anthropic-key)" > ./anthropic-key
 
 kubectl -n platform create secret generic hermes-dev-env \
   --from-file=API_SERVER_KEY=./api-server-key \
   --from-file=ANTHROPIC_API_KEY=./anthropic-key
+
+rm ./downloaded-api-server-key ./downloaded-anthropic-key ./api-server-key ./anthropic-key
 ```
 
-Never type a key as a literal argument: it would land in the shell history. Delete the key files
-when the Secret exists.
+Never type a key as a literal argument: it would land in the shell history. Once the Secret
+exists, remove the downloaded source files as well as the written key files, as the last line
+does. `umask` does not change files that already exist, so the downloaded files keep whatever
+permissions they were saved with until they are removed.
 
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
@@ -93,7 +104,7 @@ the Composition has made the namespace.
 
 | Field | Type | Required | Default | Meaning |
 |-------|------|----------|---------|---------|
-| `image` | string | no | `nousresearch/hermes-agent:v0.23.4` | The agent image. The default is a pinned release. |
+| `image` | string | no | `nousresearch/hermes-agent:v0.23.4` | The agent image. The default is a pinned release. Any image set here runs with the same securityContext as the default, including the five added capabilities, whether or not it needs them (see [Security notes](#security-notes-for-hermes)). |
 | `replicas` | integer | no | `1` | Fixed at 1 (minimum 1, maximum 1): the data volume is ReadWriteOnce. |
 | `volumeSize` | string | no | `10Gi` | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity. |
 | `storageClassName` | string | no | unset | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS). |
@@ -262,7 +273,9 @@ about a second, but the objects it composed are removed in the background: the p
 and the load balancer on the target cluster. On 2026-12-05, for the two example Workloads
 together, all of that was gone within about 70 to 90 seconds: every `Object` and the `Release`,
 the target namespaces, the PersistentVolume (its reclaim policy is `Delete`, so the data goes with
-it), and the load balancer address had stopped answering.
+it), and the load balancer address had stopped answering. That is what the plane and the cluster
+showed; DigitalOcean's side was not checked by the session, so look in the DigitalOcean dashboard
+for a leftover load balancer or volume.
 
 Delete in this order:
 
@@ -284,19 +297,33 @@ Delete in this order:
   then drops to the user `hermes`, uid 10000. So `runAsNonRoot` cannot be set: on 2026-12-05 a pod
   forced to run as uid 10000 failed during start-up.
 - **Capabilities.** A capability is one slice of root's power, such as changing a file's owner.
-  The container drops `ALL` capabilities and adds back the five that start-up needs: `CHOWN`,
-  `SETUID`, `SETGID`, `DAC_OVERRIDE` and `FOWNER`. With `ALL` dropped and nothing added, which is
-  what the Composition rendered before 2026-12-05, the pod crash-looped (exit code 111,
-  `s6-applyuidgid: fatal: unable to set supplementary group list: Operation not permitted`). With
-  only `CHOWN`, `SETUID` and `SETGID` the container ran but its API never listened.
-  `allowPrivilegeEscalation: false` and the `RuntimeDefault` seccomp profile stay set.
+  The container drops `ALL` capabilities and adds back five: `CHOWN`, `SETUID`, `SETGID`,
+  `DAC_OVERRIDE` and `FOWNER`. These are the smallest set tried that worked, not a proven minimum.
+  With `ALL` dropped and nothing added, which is what the Composition rendered before the fix in
+  PR #28, the pod crash-looped at start-up. With only `CHOWN`, `SETUID` and `SETGID` the container
+  ran but its API never listened. `DAC_OVERRIDE` and `FOWNER` were then added together and were
+  not tried apart; finding out whether one of them is enough is a follow-up.
+  `allowPrivilegeEscalation: false` and the `RuntimeDefault` seccomp profile stay set. The
+  [2026-12-05 report](../reports/2026-12-05.md) has the errors, and
+  [the Composition README](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities)
+  the contract.
+- **`DAC_OVERRIDE` and `FOWNER` are the broad ones.** `DAC_OVERRIDE` bypasses file permission
+  checks (read, write and execute). `FOWNER` bypasses the ownership checks on operations such as
+  `chmod`.
+- **A custom image gets the same capabilities.** An image set through `spec.hermes.image` runs
+  with the same securityContext, these five capabilities included, whether or not it needs them.
+  There is no field to turn them off.
 - **`readOnlyRootFilesystem` is not set** and has not been tested.
 - **Hermes warns about an unsandboxed terminal.** At start the agent logs: "API server is
   network-accessible (0.0.0.0) AND the terminal backend is 'local' (unsandboxed)". The preset binds
   the API to `0.0.0.0` on purpose, so that the Service can reach it, and does not configure the
-  terminal backend. The warning is recorded here as seen on 2026-12-05; nothing was changed
-  because of it. Until that is looked at, set `host` together with `tlsSecretName` and keep
+  terminal backend. In plain words: the agent's `local` terminal backend runs commands inside this
+  container, which starts as root and carries the capabilities above. There is no sandbox between
+  those commands and the container. The warning is recorded here as seen on 2026-12-05; nothing was
+  changed because of it. Until that is looked at, set `host` together with `tlsSecretName` and keep
   `API_SERVER_KEY` server-side.
+- **NetworkPolicy: not checked.** Whether a NetworkPolicy restricts traffic to or from the
+  Workload's namespace was not checked.
 
 ## Limits
 

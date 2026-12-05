@@ -176,12 +176,13 @@ The container drops `ALL` capabilities and adds back five: `CHOWN`, `SETUID`, `S
 the namespace's `enforce: baseline` label admits the pod. `allowPrivilegeEscalation: false` and the
 `RuntimeDefault` seccomp profile are unchanged.
 
-The reason is what `nousresearch/hermes-agent:v0.23.4` does at start, observed on a live DOKS
-cluster on 2026-12-05. The image is built on s6-overlay: it starts as root, chowns `/opt/data` and
-`/run/hermes-service`, then drops to the user `hermes` (uid 10000). With `drop: [ALL]` and nothing
-added, which is what the Composition rendered until then, the pod crash-looped with exit code 111
-and the log line `s6-applyuidgid: fatal: unable to set supplementary group list: Operation not
-permitted`. Three variants were then tried on that cluster with throwaway pods:
+The five are the smallest set tried that worked, not a proven minimum. The reason for adding any
+is what `nousresearch/hermes-agent:v0.23.4` does at start, observed on a live DOKS cluster on
+2026-12-05. The image is built on s6-overlay: it starts as root and drops to the user `hermes`
+(uid 10000). With `drop: [ALL]` and nothing added, which is what the Composition rendered until
+then, the pod crash-looped with exit code 111 and the log line `s6-applyuidgid: fatal: unable to
+set supplementary group list: Operation not permitted`. Three variants were then tried on that
+cluster with throwaway pods:
 
 | Container `securityContext`                                              | Result                                                                                                                                   |
 |--------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
@@ -189,36 +190,36 @@ permitted`. Three variants were then tried on that cluster with throwaway pods:
 | drop `ALL`, add `CHOWN`, `SETUID`, `SETGID`                              | The container runs but the API never listens (`chmod: changing permissions of '/run/hermes-service': Operation not permitted`).          |
 | drop `ALL`, with `runAsUser`, `runAsGroup` and `fsGroup` 10000           | Fails in s6 preinit (`/run belongs to uid 0 instead of 10000`).                                                                          |
 
-So `runAsNonRoot` is not possible with this image, and `readOnlyRootFilesystem` is still untested.
-The five capabilities were then proven through the Composition on the same cluster: the fixed
-Composition was applied to the live plane with `kubectl` at 18:39:29 UTC, the Deployment rolled,
-the pod ran 1/1 and the `Workload` was Ready by 18:42:04. An image set through `spec.hermes.image`
-gets the same `securityContext`.
+So `CHOWN`, `SETUID` and `SETGID` alone did not serve, and adding `DAC_OVERRIDE` and `FOWNER`
+together did. The two were not tried apart, so it is not known whether both are required.
+`DAC_OVERRIDE` is the broad one: it bypasses file permission checks. Bisecting the two is a
+follow-up for the next live cluster. `runAsNonRoot` is not possible with this image, and
+`readOnlyRootFilesystem` is still untested.
+
+The five capabilities were then run through the Composition on the same cluster: with the fixed
+Composition applied to the live plane, the Deployment rolled, the pod ran 1/1 and the `Workload`
+became Ready. An image set through `spec.hermes.image` gets the same `securityContext`.
 
 ### What the live run showed
 
-Findings of the live run of 2026-12-05 (a DOKS cluster with one `s-1vcpu-2gb` node) that a user of
-the hermes preset needs to know:
+What the live run of 2026-12-05 (a DOKS cluster with one `s-1vcpu-2gb` node) means for a user of
+the hermes preset, in short. The guidance is on the
+[Workload page](../../../docs/platform/workload.md); the measurements are in the report of
+[2026-12-05](../../../docs/reports/2026-12-05.md).
 
-- **The default resources do not fit `s-1vcpu-2gb`.** The node has 920m allocatable CPU and about
-  1.5 GB allocatable memory, and system pods plus ingress-nginx already requested 612m CPU. The
-  preset's defaults (`cpu: "2"`, `memory: 4Gi`) cannot schedule on it; the proof set
-  `resources: {cpu: 250m, memory: 512Mi}` (and `volumeSize: 1Gi`).
-- **A trailing newline in the env Secret breaks authentication.** A Secret created with `kubectl
-  create secret generic --from-file=KEY=./file` keeps the file's trailing newline. With a newline
-  in `API_SERVER_KEY` every authenticated request got 401, because the header value can never
-  match. After the Secret was recreated from a file without a trailing newline (written with
-  `printf %s`), the keyed request returned 200.
-- **A changed Secret arrives late and does not restart the pod.** The changed Secret reached the
-  target cluster between 2 and 4.5 minutes after it changed on the plane (provider-kubernetes
-  polls; its watches are off), and the pod did not restart by itself: `kubectl rollout restart` on
-  the target cluster was needed.
+- **The default resources do not fit `s-1vcpu-2gb`.** `cpu: "2"`, `memory: 4Gi` cannot schedule on
+  one such node; the proof set `resources: {cpu: 250m, memory: 512Mi}`.
+- **A trailing newline in the env Secret breaks authentication.** `--from-file` keeps the file's
+  trailing newline, and with one in `API_SERVER_KEY` every authenticated request got 401.
+- **A changed Secret arrives late and does not restart the pod.** It reaches the target cluster on
+  provider-kubernetes's next poll (minutes, not seconds), and the pod needs a `kubectl rollout
+  restart` on the target cluster.
+- **Deleting a `Workload` returns before its objects are gone.** Wait for the composed objects
+  before deleting the `KubernetesCluster`; see [Tenancy and ordering](#tenancy-and-ordering).
 - **Security note: Hermes warns about its own exposure at start.** It logs "API server is
   network-accessible (0.0.0.0) AND the terminal backend is 'local' (unsandboxed)". The preset sets
   `API_SERVER_HOST=0.0.0.0` (see "Hermes facts" above). The warning is recorded here and not
   acted on.
-- **Deleting a `Workload` returns before its objects are gone.** See
-  [Tenancy and ordering](#tenancy-and-ordering).
 
 ## Publishing the endpoint to Railway
 
@@ -483,11 +484,9 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   they hang on their finalizers. The order is Workloads, then the cluster; the cluster's
   `destroyAllAssociatedResources` takes volumes and load balancers with it either way.
 - **Wait for the composed objects, not for `kubectl delete`.** `kubectl delete workload` returns at
-  once (the Workload object is gone within about a second) while its composed objects are removed
-  in the background. On the live run of 2026-12-05, for a helm and a hermes Workload together,
-  every Object and the Release on the plane, the target namespaces and the PersistentVolume
-  (reclaim policy `Delete`) were gone, and the load balancer IP had stopped answering, within about
-  70 to 90 seconds. Delete the `KubernetesCluster` only once `kubectl get
+  once while its composed objects are removed in the background (about 70 to 90 seconds for a helm
+  and a hermes Workload together on the live run of 2026-12-05). Delete the `KubernetesCluster`
+  only once `kubectl get
   object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io -n <namespace>` shows none of the
   Workloads' resources: its ProviderConfigs are what those deletes use.
 - **`dependsOn` orders deletion, not creation.** provider-kubernetes puts a finalizer on each
@@ -512,14 +511,23 @@ The XRD and the Composition are applied by the supervisor (or the harness). The 
 an env Secret the user creates first:
 
 ```sh
+umask 077                                                # files written below: owner-only
+printf %s "$(cat ./downloaded-api-server-key)" > ./api-server-key   # no trailing newline
+printf %s "$(cat ./downloaded-anthropic-key)" > ./anthropic-key
+
 kubectl -n platform create secret generic hermes-dev-env \
   --from-file=API_SERVER_KEY=./api-server-key \
   --from-file=ANTHROPIC_API_KEY=./anthropic-key          # from files, never on a command line
+
+rm ./downloaded-api-server-key ./downloaded-anthropic-key ./api-server-key ./anthropic-key
 ```
 
 The files must not end in a newline: `--from-file` keeps it, and a newline in `API_SERVER_KEY`
 makes every authenticated request answer 401 (see
-[What the live run showed](#what-the-live-run-showed)).
+[What the live run showed](#what-the-live-run-showed)); `printf %s` writes the key with nothing
+after it. `umask 077` comes first so that the written files are readable by the owner only; it
+does not change the downloaded files, so once the Secret exists remove the downloaded source
+files as well as the written ones, as the last line does.
 
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
@@ -641,35 +649,30 @@ was added on 2026-11-30 against this repository's own `Variable` CRD
   asserted; it is installed onto the plane only with `VERIFY_LIVE_HELM=1` (provider-helm then pulls
   the chart from the internet). Whether PSA on the plane admits the chart's pods under baseline is
   only exercised in that mode.
-- **Live, proven** (2026-12-05, plane deployed from main `5d26702`, against a DOKS cluster from a
-  `KubernetesCluster`: `sfo3`, `s-1vcpu-2gb`, 1 node): the ProviderConfig key name
-  (`attribute.kube_config.0.raw_config`) and both per-cluster ProviderConfigs. A `helm` preset
-  `Workload` installing ingress-nginx 4.13.0 reached `Ready` in 42 s and its controller pod ran;
-  DigitalOcean assigned the LoadBalancer IP about 20 s later. The `hermes` preset's Namespace,
-  Secret, PVC (bound on `do-block-storage`), Service and Ingress were applied, and the Ingress got
-  the load balancer address.
-- **Live, the hermes preset, proven through the Composition** (same run, times UTC): a hermes
-  `Workload` with `host` (a `nip.io` name on the load balancer IP), `tlsSecretName` (a self-signed
-  certificate created by hand in the target namespace), `volumeSize: 1Gi` and `resources: {cpu:
-  250m, memory: 512Mi}`. Under `capabilities: {drop: [ALL]}` its Deployment crash-looped (see
-  [The hermes container's capabilities](#the-hermes-containers-capabilities)). With the fixed
-  Composition (the five added capabilities), applied to the live plane with `kubectl` at 18:39:29,
-  the Deployment rolled, the pod ran 1/1 and the `Workload` was Ready by 18:42:04, with
-  `status.endpoint` `https://<host>`. Through the Ingress over HTTPS, verified against the
-  self-signed certificate: `GET /health` 200, `GET /v1/models` 401 without the bearer key and 200
-  with it, and plain HTTP answered 308 to the `https` URL. No model call was made (the model key
-  was a placeholder). The plane's image still carried the old Composition; the fixed one was
-  applied by hand.
-- **Live, deletion, proven as far as the plane can see** (same run): the deletion behaviour and
-  order described under [Tenancy and ordering](#tenancy-and-ordering): both Workloads' composed
-  objects, the target namespaces and the PersistentVolume gone and the load balancer IP silent
-  within about 70 to 90 seconds (the cluster's own deletion is in
+
+The live run of 2026-12-05 (plane deployed from main `5d26702`, a DOKS cluster from a
+`KubernetesCluster`: `sfo3`, `s-1vcpu-2gb`, 1 node) is recorded with its timings and error strings
+in the report of [2026-12-05](../../../docs/reports/2026-12-05.md). In short:
+
+- **Live, proven**: the ProviderConfig key name (`attribute.kube_config.0.raw_config`) and both
+  per-cluster ProviderConfigs. A `helm` preset `Workload` installing ingress-nginx 4.13.0 reached
+  `Ready`, its controller pod ran and DigitalOcean assigned the LoadBalancer IP.
+- **Live, the hermes preset, proven through the Composition, applied by hand**: a hermes
+  `Workload` with `host`, `tlsSecretName` (a self-signed certificate created by hand in the target
+  namespace), `volumeSize: 1Gi` and `resources: {cpu: 250m, memory: 512Mi}`. With the fixed
+  Composition (see [The hermes container's capabilities](#the-hermes-containers-capabilities))
+  applied to the live plane with `kubectl` (the plane's image still carried the old one), the
+  `Workload` became Ready with `status.endpoint` `https://<host>`. Through the Ingress over HTTPS:
+  `GET /health` 200, `GET /v1/models` 401 without the bearer key and 200 with it, and plain HTTP
+  answered 308 to the `https` URL. No model call was made (the model key was a placeholder).
+- **Live, deletion, proven as far as the plane can see**: the behaviour and order described under
+  [Tenancy and ordering](#tenancy-and-ordering) (the cluster's own deletion is in
   [`../kubernetescluster/README.md`](../kubernetescluster/README.md)). DigitalOcean's side was not
-  checked by the session (its token has no load balancer or volume scopes): leftover load
-  balancers and volumes are to be checked in the DigitalOcean dashboard.
-- **Live, not proven**: `readOnlyRootFilesystem`, a real model call, the `manifests` preset on
-  DOKS, and an Ingress without `tlsSecretName` (the run used TLS). Publishing is not proven live
-  either: it needs a real Railway
-  service and environment (and an account token covering their project), so no `Variable` has been
-  written to Railway from a `Workload` yet; the harness can only show the composition path (the
-  composed Secret and `Variable` objects), not the write to Railway.
+  checked by the session: leftover load balancers and volumes are to be checked in the
+  DigitalOcean dashboard.
+- **Live, not proven**: whether `DAC_OVERRIDE` and `FOWNER` are both required,
+  `readOnlyRootFilesystem`, a real model call, the `manifests` preset on DOKS, and an Ingress
+  without `tlsSecretName` (the run used TLS). Publishing is not proven live either: it needs a
+  real Railway service and environment (and an account token covering their project), so no
+  `Variable` has been written to Railway from a `Workload` yet; the harness can only show the
+  composition path (the composed Secret and `Variable` objects), not the write to Railway.

@@ -400,20 +400,13 @@ spec:
                         {{- toYaml $labels | trimSuffix "\n" | nindent 16 }}
                     spec:
                       # The agent calls no Kubernetes API, so no service-account
-                      # token is mounted. The default image is built on s6-overlay:
-                      # it starts as root, chowns /opt/data and /run/hermes-service,
-                      # then drops to the user hermes (uid 10000). So the container
-                      # drops ALL capabilities and adds back the five that start-up
-                      # needs (CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER), all in
-                      # the set the Pod Security "baseline" profile allows. Observed
-                      # on a live DOKS cluster on 2026-12-05 with v0.23.4: drop ALL
-                      # alone crash-loops (exit 111, s6-applyuidgid cannot set the
-                      # supplementary group list); CHOWN, SETUID and SETGID alone
-                      # leave the API not listening (chmod on /run/hermes-service
-                      # is refused); runAsUser/runAsGroup/fsGroup 10000 fails in s6
-                      # preinit (/run belongs to uid 0), so runAsNonRoot is not
-                      # possible with this image. readOnlyRootFilesystem is still
-                      # untested and not set.
+                      # token is mounted. The default image starts as root and drops
+                      # to uid 10000 through s6-overlay, so the container drops ALL
+                      # capabilities and adds back five, the smallest set tried
+                      # that worked (CHOWN, SETUID and SETGID alone did not serve;
+                      # DAC_OVERRIDE and FOWNER were added together, not tried
+                      # apart). All five are allowed by Pod Security "baseline".
+                      # See README.md, "The hermes container's capabilities".
                       automountServiceAccountToken: false
                       securityContext:
                         seccompProfile:

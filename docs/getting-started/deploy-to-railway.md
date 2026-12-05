@@ -50,18 +50,29 @@ readiness gate restarted the container each time (the start order was then fixed
 ### The DigitalOcean token's scopes
 
 A DigitalOcean personal access token carries either Full Access or a list of custom scopes. A scope
-is one permission, written `resource:action`. Use custom scopes, never Full Access. The list below
-comes from the first live cluster, on 2026-12-05 ([report](../reports/2026-12-05.md)).
+is one permission, written `resource:action`. Use custom scopes, not Full Access and not
+`api:write`, which is every scope. Seal the variable and give the token a 30-day expiry. The list
+below comes from the first live cluster, on 2026-12-05 ([report](../reports/2026-12-05.md)).
 
-| Scopes | Status |
-|--------|--------|
-| `kubernetes:create`, `kubernetes:read`, `kubernetes:update`, `kubernetes:delete`, `kubernetes:access_cluster`, `regions:read`, `sizes:read`, `vpc:read` | The eight scopes this page listed until 2026-12-05. A token with only these was refused at cluster create: `401 ... tagging requires tag:create permission`. DOKS tags every cluster |
-| `tag:create`, `tag:read`, `actions:read` | Known necessary beyond the eight: `tag:create` from the error above; `tag:read` per DigitalOcean's API reference for cluster create; `actions:read` because DigitalOcean lists it as required by every `kubernetes` scope |
-| `vpc:create`, `tag:delete`, `project:read`, `registry:read` | Added as a precaution. Not individually proven necessary |
+**Grant these eleven.** They are the baseline: each is either proven or documented as required.
 
-The token the plane held when it created and deleted the cluster on 2026-12-05 had all fifteen.
-That token has no load balancer or volume scopes, so it cannot be used to list what a cluster's
-Services and volume claims created; check those in the DigitalOcean dashboard.
+| Scopes | Why |
+|--------|-----|
+| `kubernetes:create`, `kubernetes:read`, `kubernetes:update`, `kubernetes:delete`, `kubernetes:access_cluster`, `regions:read`, `sizes:read`, `vpc:read` | The eight scopes this page listed until 2026-12-05. They are not enough alone: a token with only these was refused at cluster create with `401 ... tagging requires tag:create permission`. DOKS tags every cluster |
+| `tag:create` | Named by DigitalOcean in the error above |
+| `tag:read` | Listed in DigitalOcean's API reference for cluster create |
+| `actions:read` | Listed by DigitalOcean as required by every `kubernetes` scope |
+
+**These four are optional.** `vpc:create`, `tag:delete`, `project:read` and `registry:read` were
+added as a precaution and were on the token that worked. None of them is individually proven
+necessary. Leave them out, and add one only when DigitalOcean names it in a refusal, as it named
+`tag:create`.
+
+Leaving the four out is itself untested: the token the plane held when it created and deleted the
+cluster on 2026-12-05 had all fifteen, and no token with exactly the eleven has been tried.
+
+Neither set has load balancer or volume scopes, so the token cannot be used to list what a
+cluster's Services and volume claims created; check those in the DigitalOcean dashboard.
 
 ## The first deploy, with the CLI
 

@@ -58,20 +58,16 @@ spec:
             annotations:
               {{ setResourceNameAnnotation "cluster" }}
           spec:
-            # version: "latest" (the XRD default) is only valid at create. Observed
-            # live on 2026-12-05 with forProvider.version: latest kept after create:
-            # DigitalOcean resolved it to 1.37.2-do.0, the provider then saw a diff
-            # on every reconcile and called the cluster upgrade endpoint with the
-            # slug "latest", refused with 422 "invalid version slug", so the Cluster
-            # stayed Synced=False while the cluster ran. Moving it to initProvider
-            # was tried on the same cluster and is worse: the provider's refresh
-            # fails with 'The argument "version" is required'. So for latest the
-            # template renders the version the cloud reports (status.atProvider.version)
-            # as soon as the Cluster has one, and "latest" only until then; any
-            # other slug is rendered as given and managed.
+            # For version unset or "latest" the template renders the version the
+            # cloud reports (status.atProvider.version) once there is one, and
+            # "latest" until then or when that value is empty; any other slug is
+            # rendered as given. Why: "latest" kept after create makes the provider
+            # call the upgrade endpoint, refused with 422, and initProvider was
+            # tried live and fails the provider's refresh. See README.md, "The
+            # version field".
             {{- $version := $spec.version | default "latest" }}
             {{- if eq $version "latest" }}
-            {{- $version = dig "status" "atProvider" "version" "latest" $cluster }}
+            {{- $version = dig "status" "atProvider" "version" "" $cluster | default "latest" }}
             {{- end }}
             forProvider:
               name: {{ $name | quote }}

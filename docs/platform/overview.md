@@ -16,9 +16,12 @@ does not serve them.
 
 **Proof status.** `KubernetesCluster` and `Workload` were proven live on 2026-12-05, once: the
 Railway-hosted plane created a DOKS cluster, a `helm` Workload installed an ingress controller on
-it, a `hermes` Workload answered over HTTPS through the Ingress, and all of it was deleted again
-([2026-12-05 report](../reports/2026-12-05.md)). The run found two bugs in the Compositions, both
-fixed since. Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
+it, a `hermes` Workload answered over HTTPS through the Ingress, and the objects were deleted from
+the plane again ([2026-12-05 report](../reports/2026-12-05.md)). What DigitalOcean still holds
+after the delete was not checked by the session. The run found two bugs in the Compositions. The
+fixes are in PR #28 (branch `fix/live-proof-findings`) and were applied to the live plane by hand
+for the proof; they reach the Railway image only when the PR is merged and `main` is deployed.
+Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
 harness only, with fake tokens: nothing has been written to Railway from a `Workload`. Also not
 proven live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a
 real model call by the agent. Each page says what was and was not proven for its kind.
@@ -27,8 +30,8 @@ real model call by the agent. Each page says what was and was not proven for its
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
-| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, deleted. The credential refresh is not proven |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted. `manifests` on the harness only, applied onto the plane itself |
+| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the

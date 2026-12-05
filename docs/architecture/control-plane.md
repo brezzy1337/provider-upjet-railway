@@ -642,19 +642,18 @@ node, and `expires_at` was 7 days out. `Object`s and a `Release` went through bo
 `ProviderConfig`s. Deleting the `KubernetesCluster` removed the composed Cluster, the Secret and
 both ProviderConfigs within 11 s, and the cluster's API endpoint stopped answering.
 
-**The version field, and the bug the live run found.** The template first rendered
-`forProvider.version: latest` for good. DigitalOcean resolved it to `1.37.2-do.0` at create, and
-the provider then called `POST /v2/kubernetes/clusters/<id>/upgrade` on every reconcile, refused
-with `422 validation error: invalid version slug`; the composed Cluster sat at `Synced=False`
-(`ReconcileError`, "update failed: apply failed: Unable to upgrade cluster version") while the
-cluster ran and the composite stayed Ready. Moving `latest` to `initProvider.version`, with no
-`forProvider.version`, was tried on the same cluster and rejected: the provider's refresh failed
-with `Missing required argument: The argument "version" is required, but no definition was found.`
-The template now keeps the field under `forProvider`: when `spec.version` is unset or `latest` it
-renders the composed Cluster's observed `status.atProvider.version` as soon as there is one, and
-`latest` only until then; any other slug is rendered as given. Applied to the running cluster,
-that made `forProvider.version` `1.37.2-do.0` and the Cluster `Synced=True` until it was deleted,
-with no further upgrade call.
+**The version field, and the bug the live run found.** Rendering `forProvider.version: latest` for
+good made the provider ask DigitalOcean for an upgrade to `latest` on every reconcile once the
+cluster existed, and DigitalOcean refused each call. The design decision, in PR #28 (branch
+`fix/live-proof-findings`): the field stays under `forProvider`, and when `spec.version` is unset
+or `latest` the template renders the composed Cluster's observed `status.atProvider.version` as
+soon as there is one, and `latest` only until then; any other slug is rendered as given.
+`initProvider` is not used, because it was tried on the live cluster and the provider's refresh
+then failed. The fix was applied to the live plane by hand and seen working on the running
+cluster; it reaches the Railway image only when the PR is merged and `main` is deployed. The
+contract is in
+[The version field](../../cluster/compositions/kubernetescluster/README.md#the-version-field) of
+the Composition README, the full account in the [2026-12-05 report](../reports/2026-12-05.md).
 
 Still to prove live: a create from scratch with that template and an explicit version slug, the
 refresh of the 7-day credentials, and, from DigitalOcean's side, that a delete leaves no load
@@ -714,12 +713,14 @@ and `http://<name>.<targetNamespace>.svc:8642` without a host. The Deployment is
 `baseline` with `automountServiceAccountToken: false`, pod `seccompProfile: RuntimeDefault`, and
 container `allowPrivilegeEscalation: false`, `capabilities` with `drop: [ALL]` and `add: [CHOWN,
 SETUID, SETGID, DAC_OVERRIDE, FOWNER]`, and `seccompProfile: RuntimeDefault`. The five added
-capabilities come from the live run of 2026-12-05: the image (s6-overlay) starts as root and drops
-to the user `hermes`, uid 10000, and with `drop: [ALL]` alone, as first built, the pod crash-looped
-(exit 111, `s6-applyuidgid: fatal: unable to set supplementary group list: Operation not
-permitted`). `runAsNonRoot` therefore cannot be set with this image (`runAsUser`, `runAsGroup` and
-`fsGroup` 10000 failed in the s6 preinit), and `readOnlyRootFilesystem` is untested and not set
-([the workload README](../../cluster/compositions/workload/README.md) has the detail).
+capabilities are a design decision from the live run of 2026-12-05, in PR #28: the image starts as
+root and drops to the user `hermes`, uid 10000, so with `drop: [ALL]` alone, as first built, the
+pod crash-looped, and the hardening was kept with five capabilities added back rather than
+dropped. The five are the smallest set tried that worked, not a proven minimum. `runAsNonRoot`
+cannot be set with this image, and `readOnlyRootFilesystem` is untested and not set
+([The hermes container's capabilities](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities)
+in the Composition README has the contract, the [2026-12-05 report](../reports/2026-12-05.md) the
+account of the run).
 provider-kubernetes runs
 with `--sanitize-secrets` here, so the `data` of the Secret the `hermes` preset copies is redacted
 from the Object's status ([Tenancy and
@@ -823,8 +824,8 @@ installing ingress-nginx 4.13.0 was Ready 42 s after it was applied, and Digital
 load balancer IP about 20 s later. The `hermes` preset, with a host, a `tlsSecretName` (a
 self-signed certificate), a 1Gi volume and `resources` of 250m CPU and 512Mi: the Namespace, env
 Secret, PVC (Bound on `do-block-storage`), Service and Ingress were applied; after the capabilities
-fix above the pod ran and the Workload was Ready; through the Ingress over HTTPS, `/health`
-answered 200, `/v1/models` 401 without the bearer key and 200 with it, and plain HTTP 308 to the
+fix above, applied to the live plane by hand, the pod ran and the Workload was Ready; through the
+Ingress over HTTPS, `/health` answered 200, `/v1/models` 401 without the bearer key and 200 with it, and plain HTTP 308 to the
 `https` URL. The default `resources` (2 CPU, 4Gi) cannot schedule on an `s-1vcpu-2gb` node (920m
 CPU and about 1.5 GB allocatable). A changed env Secret reached the target cluster 2 to 4.5 minutes
 after it changed on the plane, because provider-kubernetes polls with its watches off, and the pod

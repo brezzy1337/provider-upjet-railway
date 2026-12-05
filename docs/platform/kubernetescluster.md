@@ -13,11 +13,18 @@ kinds.
 ([2026-12-05 report](../reports/2026-12-05.md)): the example below (`sfo3`, `s-1vcpu-2gb`, one
 node, default version) was `Ready=True` about 7 minutes after DigitalOcean accepted the create, the
 node ran Kubernetes v1.37.2, all four status fields were set, the kubeconfig Secret listed the node,
-two Workloads deployed through the composed `ProviderConfig`s, and deleting the object removed the
-cluster. Not proven live: the refresh of the 7-day credentials, a create from scratch with the
+and two Workloads deployed through the composed `ProviderConfig`s. After the object was deleted,
+the composed `Cluster`, the kubeconfig Secret and both `ProviderConfig`s were gone from the plane
+and the cluster's API endpoint stopped answering; DigitalOcean's side was not checked by the
+session. Not proven live: the refresh of the 7-day credentials, a create from scratch with the
 `latest` handling as it is now (see [The version field](#the-version-field)), an explicit version
-slug, and what DigitalOcean still holds after a delete (not checked from DigitalOcean's side). The
-native harness covers the rendering only, with a fake token.
+slug, and what DigitalOcean still holds after a delete. The native harness covers the rendering
+only, with a fake token.
+
+The run found a bug in how `latest` was rendered. The fix is in PR #28 (branch
+`fix/live-proof-findings`) and was applied to the live plane by hand for the proof; it reaches the
+Railway image only when the PR is merged and `main` is deployed. This page describes the fixed
+behaviour.
 
 ## Example
 
@@ -70,16 +77,23 @@ A version slug is DigitalOcean's name for a Kubernetes release, such as `1.37.2-
 - **Unset or `latest`.** The create request sends `latest` and DigitalOcean resolves it to a real
   slug (`1.37.2-do.0` on 2026-12-05). As soon as the composed `Cluster` reports its version, the
   Composition renders that reported slug instead of `latest`. So `latest` means "the newest version
-  at create", not "keep upgrading": the Composition never asks for a newer version afterwards.
-- **Any other slug.** Rendered as given.
+  at create", not "keep upgrading": the Composition asks for no upgrade afterwards. It also pins
+  nothing: it follows whatever version the cluster runs, so an upgrade made outside the plane (in
+  the DigitalOcean dashboard, for example) is accepted, not reverted. If the reported version were
+  ever missing again, `latest` would be rendered until it is back (not observed).
+- **Any other slug.** Rendered as given and managed. **A slug lower than the version the cluster
+  runs recreates the cluster.**
 
 The reason is a bug found on the live run of 2026-12-05. With `latest` kept after the create, the
 provider asked DigitalOcean to upgrade the cluster to the slug `latest` on every reconcile, and
 DigitalOcean refused each time (`422 validation error: invalid version slug`). The composed
 `Cluster` showed `Synced=False` while the cluster ran and the `KubernetesCluster` stayed Ready. The
-fix was applied to that running cluster: the rendered version became `1.37.2-do.0`, the `Cluster`
-went `Synced=True` and stayed so until it was deleted, and no further upgrade call was made. A
-create from scratch with the fixed Composition and an explicit slug have not been run live.
+fix (PR #28) was applied by hand to that running cluster: the rendered version became
+`1.37.2-do.0`, the `Cluster` went `Synced=True` and stayed so until it was deleted, and no further
+upgrade call was made. A create from scratch with the fixed Composition and an explicit slug have
+not been run live. Until PR #28 is merged and `main` is deployed, a plane booted from the Railway
+image still has the bug. The full account is in the
+[2026-12-05 report](../reports/2026-12-05.md).
 
 ## Status and readiness
 
@@ -142,18 +156,19 @@ kubectl delete kubernetescluster hermes-dev -n platform
   ([Workload, Deleting](workload.md#deleting) has the commands); on 2026-12-05 that took about 70
   to 90 seconds for two Workloads.
 - **What the delete did live.** On 2026-12-05, 11 seconds after the delete the composed `Cluster`
-  was gone, with the kubeconfig Secret and both `ProviderConfig`s, and the cluster's API endpoint
-  had stopped answering.
-- **Data on the cluster is deleted with it.** The composed `Cluster` sets
+  was gone from the plane, with the kubeconfig Secret and both `ProviderConfig`s, and the cluster's
+  API endpoint had stopped answering. That is what was observed; DigitalOcean's side was not
+  checked by the session.
+- **Data on the cluster is meant to go with it.** The composed `Cluster` sets
   `destroyAllAssociatedResources: true`, which asks DigitalOcean to delete the load balancers and
   volumes created from inside the cluster (Services of type `LoadBalancer`,
-  PersistentVolumeClaims) with the cluster, so that nothing outlives it and keeps billing. The data
-  on those volumes is gone. This setting was not put to the test on 2026-12-05: the Workloads were
-  deleted first, which already removed the load balancer and the volume.
+  PersistentVolumeClaims) with the cluster, so that nothing outlives it and keeps billing. Treat
+  the data on those volumes as gone. This setting was not put to the test on 2026-12-05: the
+  Workloads were deleted first, after which the PersistentVolume was gone from the cluster and the
+  load balancer's IP had stopped answering.
 - **Check the DigitalOcean dashboard afterwards.** A token with the scopes in the runbook cannot
   list load balancers or volumes, so the live run could not confirm from DigitalOcean's side that
-  none was left. Look in the dashboard for
-  leftover load balancers and volumes after a delete.
+  none was left. Look in the dashboard for leftover load balancers and volumes after a delete.
 
 ## Limits
 
@@ -167,8 +182,8 @@ kubectl delete kubernetescluster hermes-dev -n platform
 - The key the `ProviderConfig`s read from the kubeconfig Secret,
   `attribute.kube_config.0.raw_config`, was confirmed on the live cluster of 2026-12-05 (see
   [Credentials](#credentials)).
-- `latest` is resolved once, at create; the Composition asks for no upgrade afterwards (see
-  [The version field](#the-version-field)).
+- `latest` is resolved once, at create; afterwards the Composition follows the version the cluster
+  runs and asks for no upgrade (see [The version field](#the-version-field)).
 
 The full contract, including what the Composition renders and what was proven, is in
 [`cluster/compositions/kubernetescluster/README.md`](../../cluster/compositions/kubernetescluster/README.md);

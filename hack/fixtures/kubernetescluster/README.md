@@ -27,7 +27,8 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    an empty `spec.initProvider` (absent or `{}`: the Composition renders the version the cloud
    reports once `status.atProvider.version` exists, which the fake token never allows, and never
    renders `initProvider`, which fails the provider's refresh; both shapes come from the live run
-   of 2026-12-05); for the two composed `ProviderConfig`s named `probe`
+   of 2026-12-05; the observed-version branch is step 5); for the two composed `ProviderConfig`s
+   named `probe`
    (`kubernetes.m.crossplane.io/v1alpha1` and `helm.m.crossplane.io/v1beta1`, resource names
    `providerconfig-kubernetes` and `providerconfig-helm`) to exist in `kubernetescluster-probe`
    with the label `crossplane.io/composite=probe` and
@@ -44,7 +45,16 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    `executable file not found`) and not a missing-ProviderConfig message
    (`cannot get referenced ProviderConfig`, `cannot get terraform setup`). The message is printed
    on FAIL.
-5. Deletes the XR and checks that the Cluster, both ProviderConfigs and the XR are gone and that
+5. Patches the Cluster's status subresource so that `status.atProvider.version` reads
+   `1.99.9-do.0` (a deliberately fake slug, standing in for the version the cloud would report),
+   then waits up to 120 s for the Cluster's `spec.forProvider.version` to become `1.99.9-do.0`
+   with `spec.initProvider` still empty (absent or `{}`). This is the observed-version branch of
+   the Composition, the one a real cluster takes after create. It assumes that the provider,
+   refused by the API, does not rewrite `status.atProvider`; if the follow check fails, the
+   Cluster's `status.atProvider.version`, `spec.forProvider.version` and `spec.initProvider` are
+   printed so a rewritten status can be told from a Composition that did not follow. If the patch
+   itself fails, that is one FAIL and the follow check is not run.
+6. Deletes the XR and checks that the Cluster, both ProviderConfigs and the XR are gone and that
    no Secret `probe-kubeconfig` remains within 90 s (with the fake token the provider never wrote
    it, so absent is the expected state, not proof of a deletion), then deletes the namespace. The
    ProviderConfigs are composed, so the XR's deletion removes them; no managed resource references
