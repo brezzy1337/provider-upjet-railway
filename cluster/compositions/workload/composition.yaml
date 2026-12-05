@@ -400,11 +400,13 @@ spec:
                         {{- toYaml $labels | trimSuffix "\n" | nindent 16 }}
                     spec:
                       # The agent calls no Kubernetes API, so no service-account
-                      # token is mounted. Pod and container hardening below is what
-                      # the restricted PSA profile asks for, minus runAsNonRoot and
-                      # readOnlyRootFilesystem: the image's uid and the paths it
-                      # writes outside /opt/data are unconfirmed, so those two wait
-                      # for a live run rather than guess and crash-loop.
+                      # token is mounted. The default image starts as root and drops
+                      # to uid 10000 through s6-overlay, so the container drops ALL
+                      # capabilities and adds back five, the smallest set tried
+                      # that worked (CHOWN, SETUID and SETGID alone did not serve;
+                      # DAC_OVERRIDE and FOWNER were added together, not tried
+                      # apart). All five are allowed by Pod Security "baseline".
+                      # See README.md, "The hermes container's capabilities".
                       automountServiceAccountToken: false
                       securityContext:
                         seccompProfile:
@@ -417,6 +419,12 @@ spec:
                           capabilities:
                             drop:
                             - ALL
+                            add:
+                            - CHOWN
+                            - SETUID
+                            - SETGID
+                            - DAC_OVERRIDE
+                            - FOWNER
                           seccompProfile:
                             type: RuntimeDefault
                         args:

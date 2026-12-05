@@ -90,13 +90,17 @@
 # (one XR `probe`, spec.provider digitalocean) against the plane's own XRD and
 # Composition from cluster/compositions and checks that the pipeline rendered
 # the provider-upjet-digitalocean Cluster with writeConnectionSecretToRef set
-# to spec.connectionSecretName, rendered one ProviderConfig each for
+# to spec.connectionSecretName, forProvider.version latest (no version is
+# observed here) and no initProvider, rendered one ProviderConfig each for
 # kubernetes.m and helm.m (named after the XR, credentials from that Secret's
 # attribute.kube_config.0.raw_config key) and published the names in the XR's
 # status.kubeconfigSecretName and status.providerConfig (the provider writes
 # the kubeconfig Secret itself; nothing is composed for it), then that the
 # Cluster reaches Synced=False with the API's refusal of the fake token (a
-# Terraform init or mirror failure is a FAIL). It never expects Ready and never
+# Terraform init or mirror failure is a FAIL), then that a fake observed
+# version patched into the Cluster's status.atProvider is followed by
+# forProvider.version (the branch a real cluster takes once the cloud reports
+# its version), still with no initProvider. It never expects Ready and never
 # creates a cluster; with a real token in `up` it would, so the probe is not
 # meant for a plane that holds one.
 #
@@ -116,7 +120,8 @@
 # dry run) and the template must refuse a hostPath volume; the hermes preset
 # must apply Deployment, Service, PVC, Ingress and the copied env Secret (keys
 # compared, values never printed) into a namespace labelled for Pod Security
-# Admission baseline, with no ServiceAccount token and no privilege escalation,
+# Admission baseline, with no ServiceAccount token, no privilege escalation and
+# capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
 # Ready=False on the Deployment, since nothing schedules Pods here; the helm
 # preset must render its Release, which is installed only with
@@ -817,13 +822,19 @@ kubernetescluster_teardown() {
 # provider-upjet-digitalocean Cluster with the spec the Composition promises
 # (writeConnectionSecretToRef named by spec.connectionSecretName; the provider
 # writes that kubeconfig Secret itself, the Composition composes no copy),
+# with forProvider.version latest and no initProvider (the Composition renders
+# the version the cloud reports once there is one, which never happens here),
 # render one ProviderConfig each for kubernetes.m and helm.m, named after the
 # XR and reading their credentials from that Secret's
 # attribute.kube_config.0.raw_config key, and publish the names in
 # status.kubeconfigSecretName and status.providerConfig; and the Cluster must
 # reach Synced=False because the DigitalOcean API refused the fake token,
 # which proves the provider ran Terraform through the mirror (an init or
-# mirror failure reads differently and is a FAIL). Ready is never expected and
+# mirror failure reads differently and is a FAIL). After that refusal the probe
+# patches a fake observed version into the Cluster's status.atProvider and
+# requires forProvider.version to follow it, still with no initProvider (the
+# observed-version branch of the Composition; it assumes the refused provider
+# does not rewrite atProvider). Ready is never expected and
 # no cluster is ever created, so the kubeconfig Secret is never written
 # either. Runs inside verify (it uses `check` and `fails`); setup failures are
 # failures, as in functions_probe.
@@ -837,6 +848,9 @@ kubernetescluster_probe() {
   local xrd=kubernetesclusters.platform.railway.crossplane.io xrk=kubernetesclusters.platform.railway.crossplane.io
   local cl=cluster.kubernetes.digitalocean.m.crossplane.io
   local pck=providerconfig.kubernetes.m.crossplane.io pch=providerconfig.helm.m.crossplane.io
+  # Not a pin: a fake DOKS slug the probe writes into the Cluster's status to
+  # exercise the Composition's observed-version branch (see below).
+  local obsver=1.99.9-do.0
   product_api_ready "$xrd" "$comp" || return 0
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
   # A leftover XR from an interrupted run would make "rendered" trivially true.
@@ -848,6 +862,16 @@ kubernetescluster_probe() {
     wait_until 90 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
       -o jsonpath="{range .items[*]}{.spec.forProvider.region} {.spec.forProvider.nodePool[0].size} {.spec.forProvider.nodePool[0].nodeCount} {.spec.forProvider.destroyAllAssociatedResources} {.spec.writeConnectionSecretToRef.name}{\"\n\"}{end}" \
       | grep -qxF "sfo3 s-1vcpu-2gb 1 true $6"' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$secret"
+  # The live run of 2026-12-05 found both wrong shapes: `latest` kept after
+  # create is sent to the upgrade endpoint and refused, and a version under
+  # initProvider fails the provider's refresh. With the fake token the Cluster
+  # never has status.atProvider, so the template must still say `latest`. A
+  # missing initProvider prints nothing; the provider's own writes may leave an
+  # empty `{}` behind (the Go field is a struct), which is just as empty.
+  check "composed Cluster of XR ${xr} has forProvider.version latest (kept until the cloud reports a version, which the fake token never allows) and no initProvider (a version there fails the provider's refresh)" \
+    wait_until 90 bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+      -o jsonpath="{range .items[*]}{.spec.forProvider.version}|{.spec.initProvider}{\"\n\"}{end}" 2>/dev/null) \
+      && { [ "$out" = "latest|" ] || [ "$out" = "latest|{}" ]; }' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl"
   # Both ProviderConfigs are fetched by name (the XR's), must carry the
   # composite label and must read the kubeconfig the provider will write, from
   # the key upjet derives for kube_config[0].raw_config.
@@ -870,6 +894,35 @@ kubernetescluster_probe() {
   # one of the init-stage failures (refused_by_api, top level).
   refused_by_api "Cluster of XR ${xr} reaches Synced=False with a non-empty message that is not a Terraform init or mirror failure (the DigitalOcean API refused the fake token)" \
     Cluster 180 "$ns" "$cl" "crossplane.io/composite=$xr"
+  # The branch the live run of 2026-12-05 was fixed with: once the Cluster has
+  # an observed status.atProvider.version, the Composition must render that
+  # slug into forProvider.version instead of `latest`. No cloud reports one
+  # here, so the harness writes one itself through the status subresource;
+  # ${obsver} is a deliberately fake slug that no DOKS release carries, so it
+  # can only have come from this patch. Placed after refused_by_api so the
+  # provider has already reconciled and written its conditions.
+  # Assumption: the provider, refused by the API, does not rewrite the patched
+  # status.atProvider. It held on the harness run of 2026-12-05 (the patched
+  # value survived; the reason, an observe that fails before it writes status,
+  # is presumed). Should it stop holding, the follow check fails and the line
+  # printed under it shows status.atProvider.version no longer holding the
+  # fake slug.
+  if checked "composed Cluster of XR ${xr} accepts a status patch setting status.atProvider.version to the fake slug ${obsver} (harness stand-in for the version the cloud would report)" \
+      bash -c 'name=$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name) && [ -n "$name" ] \
+        && "$1" --kubeconfig "$2" -n "$3" patch "$name" --subresource=status --type=merge \
+          -p "{\"status\":{\"atProvider\":{\"version\":\"$6\"}}}"' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$obsver"; then
+    # The composite reconciles on a change of its composed resources and on
+    # its poll interval, hence the longer wait.
+    check "composed Cluster of XR ${xr} follows the observed version: forProvider.version becomes ${obsver} (from the patched status.atProvider.version, replacing latest) and initProvider stays empty" \
+      wait_until 120 bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" \
+        -o jsonpath="{range .items[*]}{.spec.forProvider.version}|{.spec.initProvider}{\"\n\"}{end}" 2>/dev/null) \
+        && { [ "$out" = "$6|" ] || [ "$out" = "$6|{}" ]; }' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$obsver"
+    # Tell a Composition that did not follow from a provider that rewrote the
+    # patched status (the assumption above).
+    [ "${_check_ok}" = 1 ] || printf 'Cluster after the status patch (status.atProvider.version|spec.forProvider.version|spec.initProvider): %s\n' \
+      "$("${k[@]}" -n "$ns" get "$cl" -l "crossplane.io/composite=$xr" \
+        -o jsonpath='{range .items[*]}{.status.atProvider.version}|{.spec.forProvider.version}|{.spec.initProvider}{"\n"}{end}' 2>/dev/null || true)" >&2
+  fi
   check "deleting XR ${xr} removes the composed Cluster, both composed ProviderConfigs and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
     kubernetescluster_teardown "$ns" "$xr" "$secret"
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
@@ -1406,7 +1459,8 @@ workload_publish_probe() {
 # enforces is the PSA baseline label the Composition puts on every target
 # namespace); the hermes preset must render and apply all six objects with the
 # pinned image, label its namespace for PSA baseline, run the Deployment
-# without a ServiceAccount token and with allowPrivilegeEscalation=false, copy
+# without a ServiceAccount token, with allowPrivilegeEscalation=false and with
+# capabilities drop ALL plus the five the image's start-up needs, copy
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
@@ -1552,6 +1606,13 @@ workload_probe() {
   check "Hermes Deployment runs without a ServiceAccount token and with allowPrivilegeEscalation=false" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{.spec.template.spec.automountServiceAccountToken} {range .spec.template.spec.containers[?(@.name==\"hermes\")]}{.securityContext.allowPrivilegeEscalation}{end}" 2>/dev/null)" = "false false" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h"
+  # The image starts as root and drops to uid 10000 through s6-overlay; on the
+  # live cluster of 2026-12-05 drop ALL alone crash-looped. No Pod runs here,
+  # so only the rendered lists are compared, in the template's order.
+  check "Hermes container drops ALL capabilities and adds exactly CHOWN SETUID SETGID DAC_OVERRIDE FOWNER (what the image's root start-up needs before it drops to uid 10000)" \
+    wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+      -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"hermes\")]}{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "ALL|CHOWN SETUID SETGID DAC_OVERRIDE FOWNER" ]' \
     _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h"
   # Keys only: a go-template over .data prints the (sorted) key names of each
   # Secret and the two lists must be equal and non-empty. No value is read.

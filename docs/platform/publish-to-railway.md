@@ -11,7 +11,9 @@ is optional, and it only applies to the `hermes` preset with both `spec.hermes.h
 
 **Proof status.** Proven on the native harness only, with fake tokens (`verify` 187 PASS, 0 FAIL,
 2 SKIP on 2026-12-04). The Railway API refused the fake token, so no variable has been written to
-Railway from a `Workload` yet; the live proof is pending. [What is proven and what is
+Railway from a `Workload` yet. The live run of 2026-12-05 proved the cluster and the HTTPS endpoint
+that would be published, not the publishing: that needs a target service on Railway and has not
+been run. [What is proven and what is
 not](#what-is-proven-and-what-is-not) has the detail.
 
 ## Two roles
@@ -268,8 +270,10 @@ analysis, including which claims were read in source, which were run, and which 
 - **Not run against Railway.** The harness uses fake tokens and the Railway API refuses them. That
   an existing variable is taken over by the upsert, that every write redeploys the service, and
   what editing a target's IDs does, come from reading the Terraform provider's source.
-- **Not run live.** No `KubernetesCluster` has been provisioned, so no real Ingress has served the
-  URL that would be published.
+- **Publishing not run live.** On 2026-12-05 a `hermes` Workload on a real DOKS cluster served its
+  `https://<host>` endpoint through the Ingress
+  ([2026-12-05 report](../reports/2026-12-05.md)), but publishing was not part of that run: it
+  needs a target Railway service from the user, and nothing was written to Railway.
 
 The operator's full contract is in
 [`cluster/compositions/railwaypublishtarget/README.md`](../../cluster/compositions/railwaypublishtarget/README.md#what-listing-a-name-means),

@@ -9,10 +9,22 @@ It is a namespaced composite resource in `platform.railway.crossplane.io/v1alpha
 directly (no claim). See the [Platform APIs overview](overview.md) for how it relates to the other
 kinds.
 
-**Proof status.** Proven on the native harness only, with a fake DigitalOcean token: the object
-renders into a DOKS `Cluster`, and the provider runs Terraform until the DigitalOcean API refuses
-the token. No cluster has been created, so `Ready=True`, the kubeconfig Secret's contents,
-`status.clusterId`, `status.endpoint` and deletion are not proven yet.
+**Proof status.** Proven live on 2026-12-05, once, from the Railway-hosted plane
+([2026-12-05 report](../reports/2026-12-05.md)): the example below (`sfo3`, `s-1vcpu-2gb`, one
+node, default version) was `Ready=True` about 7 minutes after DigitalOcean accepted the create, the
+node ran Kubernetes v1.37.2, all four status fields were set, the kubeconfig Secret listed the node,
+and two Workloads deployed through the composed `ProviderConfig`s. After the object was deleted,
+the composed `Cluster`, the kubeconfig Secret and both `ProviderConfig`s were gone from the plane
+and the cluster's API endpoint stopped answering; DigitalOcean's side was not checked by the
+session. Not proven live: the refresh of the 7-day credentials, a create from scratch with the
+`latest` handling as it is now (see [The version field](#the-version-field)), an explicit version
+slug, and what DigitalOcean still holds after a delete. The native harness covers the rendering
+only, with a fake token.
+
+The run found a bug in how `latest` was rendered. The fix is in PR #28 (branch
+`fix/live-proof-findings`) and was applied to the live plane by hand for the proof; it reaches the
+Railway image only when the PR is merged and `main` is deployed. This page describes the fixed
+behaviour.
 
 ## Example
 
@@ -51,12 +63,37 @@ Secret lands in the same namespace (see [Credentials](#credentials)).
 | `spec.region` | string | yes | | The cloud's region slug. DigitalOcean: a datacenter slug such as `sfo3`. |
 | `spec.nodeSize` | string | yes | | The cloud's node size slug for the default node pool. DigitalOcean: a Droplet size such as `s-1vcpu-2gb`. |
 | `spec.nodeCount` | integer | no | `1` | Nodes in the default node pool, minimum 1. |
-| `spec.version` | string | no | `latest` | Kubernetes version slug the cloud accepts (`doctl kubernetes options versions` on DigitalOcean). A lower version than the running one recreates the cluster. |
+| `spec.version` | string | no | `latest` | Kubernetes version slug the cloud accepts (`doctl kubernetes options versions` on DigitalOcean), or `latest`. With `latest` the cloud picks the version at create and the Composition asks for no upgrade afterwards (see [The version field](#the-version-field)). A lower version than the running one recreates the cluster. |
 | `spec.connectionSecretName` | string | no | `<metadata.name>-kubeconfig` | Name of the Secret, in the object's namespace, that receives the kubeconfig. |
 
 `connectionSecretName` is a DNS-1123 name (pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, at most 253
 characters). A CEL rule refuses `digitalocean-creds` and `railway-creds`, the provider credentials
 Secrets, with the message `connectionSecretName must not name a provider credentials Secret`.
+
+### The version field
+
+A version slug is DigitalOcean's name for a Kubernetes release, such as `1.37.2-do.0`.
+
+- **Unset or `latest`.** The create request sends `latest` and DigitalOcean resolves it to a real
+  slug (`1.37.2-do.0` on 2026-12-05). As soon as the composed `Cluster` reports its version, the
+  Composition renders that reported slug instead of `latest`. So `latest` means "the newest version
+  at create", not "keep upgrading": the Composition asks for no upgrade afterwards. It also pins
+  nothing: it follows whatever version the cluster runs, so an upgrade made outside the plane (in
+  the DigitalOcean dashboard, for example) is accepted, not reverted. If the reported version were
+  ever missing again, `latest` would be rendered until it is back (not observed).
+- **Any other slug.** Rendered as given and managed. **A slug lower than the version the cluster
+  runs recreates the cluster.**
+
+The reason is a bug found on the live run of 2026-12-05. With `latest` kept after the create, the
+provider asked DigitalOcean to upgrade the cluster to the slug `latest` on every reconcile, and
+DigitalOcean refused each time (`422 validation error: invalid version slug`). The composed
+`Cluster` showed `Synced=False` while the cluster ran and the `KubernetesCluster` stayed Ready. The
+fix (PR #28) was applied by hand to that running cluster: the rendered version became
+`1.37.2-do.0`, the `Cluster` went `Synced=True` and stayed so until it was deleted, and no further
+upgrade call was made. A create from scratch with the fixed Composition and an explicit slug have
+not been run live. Until PR #28 is merged and `main` is deployed, a plane booted from the Railway
+image still has the bug. The full account is in the
+[2026-12-05 report](../reports/2026-12-05.md).
 
 ## Status and readiness
 
@@ -69,23 +106,31 @@ Secrets, with the message `connectionSecretName must not name a provider credent
 
 Crossplane adds `status.conditions`. The object is `Ready=True` once DOKS reports the cluster
 running: readiness is the composed `Cluster`'s alone, and the two `ProviderConfig`s count as ready
-as soon as they exist. A `Workload` should wait for that, because the kubeconfig Secret is
-expected to be filled only then (not observed on a live cluster yet).
+as soon as they exist. On the live run of 2026-12-05 that took about 7 minutes from the accepted
+create. A `Workload` should wait for it: the kubeconfig Secret was read, and worked, once the
+object was Ready; whether it is filled any earlier was not checked.
 
 ## Credentials
 
 - **The plane's DigitalOcean token.** The cluster is created with the `DIGITALOCEAN_TOKEN` set on
   the control-plane service, which the supervisor turns into the default provider configuration at
-  boot ([Deploy the control plane to Railway](../getting-started/deploy-to-railway.md) lists the
-  scopes). The object carries no credentials.
+  boot ([Deploy the control plane to Railway](../getting-started/deploy-to-railway.md#the-digitalocean-tokens-scopes)
+  lists the scopes; the list was corrected on 2026-12-05, a token without `tag:create` is refused
+  at cluster create). The object carries no credentials.
 - **The kubeconfig Secret is cluster-admin.** The DigitalOcean provider writes the cluster's
   kubeconfig and connection details to the Secret named by `status.kubeconfigSecretName`. Anyone
   who can read Secrets in that namespace holds cluster-admin on the cluster. Two
   `KubernetesCluster`s in one namespace with the same `connectionSecretName` would fight over the
   Secret; the default name avoids that.
-- **Credentials expire.** DOKS credentials expire seven days after they are issued. The provider
+- **What the Secret holds.** Seven keys, read off the live cluster on 2026-12-05:
+  `attribute.kube_config.0.raw_config` (the whole kubeconfig as one document, and the key the two
+  `ProviderConfig`s read) and beside it `attribute.kube_config.0.client_certificate`, `client_key`,
+  `cluster_ca_certificate`, `expires_at`, `host` and `token`. A kubeconfig taken from `raw_config`
+  listed the cluster's node.
+- **Credentials expire.** DOKS credentials expire seven days after they are issued: on the live
+  cluster, Ready at 18:02 UTC on 2026-12-05, `expires_at` read `2026-12-12T18:02:26Z`. The provider
   re-reads them on every poll and rewrites the Secret; whether that refresh arrives before the old
-  credentials expire has not been observed yet.
+  credentials expire has not been observed, because the cluster lived about an hour.
 
 ## Cost
 
@@ -93,19 +138,37 @@ The repository's README for this kind states DigitalOcean's prices as: Basic nod
 month per node, billed hourly, about $0.02 per hour for one `s-1vcpu-2gb` node, with the DOKS
 control plane itself free without HA. The cluster bills for as long as the object exists.
 
+The live run of 2026-12-05 kept the cluster for about 66 minutes, a load balancer for about 36
+minutes and a 1 Gi volume for about 35 minutes. The estimate from list prices is under $0.05; it
+was not read from the bill.
+
 ## Deleting
 
 ```console
 kubectl delete kubernetescluster hermes-dev -n platform
 ```
 
-- **Delete the namespace's Workloads first.** The two `ProviderConfig`s go with the cluster object,
-  and a `Workload` deleted afterwards cannot reach the cluster to remove what it applied, so it
-  hangs on its finalizers.
-- **Data on the cluster is deleted with it.** The composed `Cluster` sets
-  `destroyAllAssociatedResources: true`, so the load balancers and volumes created from inside the
-  cluster (Services of type `LoadBalancer`, PersistentVolumeClaims) are deleted with the cluster.
-  Nothing outlives it and keeps billing, and the data on those volumes is gone.
+- **Delete the namespace's Workloads first, and wait for them to finish.** The two
+  `ProviderConfig`s go with the cluster object, and a `Workload` deleted afterwards cannot reach
+  the cluster to remove what it applied, so it hangs on its finalizers. `kubectl delete workload`
+  returns at once while the Workload's objects are still being removed in the background, so a
+  finished command is not the signal. Wait until the composed objects are gone
+  ([Workload, Deleting](workload.md#deleting) has the commands); on 2026-12-05 that took about 70
+  to 90 seconds for two Workloads.
+- **What the delete did live.** On 2026-12-05, 11 seconds after the delete the composed `Cluster`
+  was gone from the plane, with the kubeconfig Secret and both `ProviderConfig`s, and the cluster's
+  API endpoint had stopped answering. That is what was observed; DigitalOcean's side was not
+  checked by the session.
+- **Data on the cluster is meant to go with it.** The composed `Cluster` sets
+  `destroyAllAssociatedResources: true`, which asks DigitalOcean to delete the load balancers and
+  volumes created from inside the cluster (Services of type `LoadBalancer`,
+  PersistentVolumeClaims) with the cluster, so that nothing outlives it and keeps billing. Treat
+  the data on those volumes as gone. This setting was not put to the test on 2026-12-05: the
+  Workloads were deleted first, after which the PersistentVolume was gone from the cluster and the
+  load balancer's IP had stopped answering.
+- **Check the DigitalOcean dashboard afterwards.** A token with the scopes in the runbook cannot
+  list load balancers or volumes, so the live run could not confirm from DigitalOcean's side that
+  none was left. Look in the dashboard for leftover load balancers and volumes after a delete.
 
 ## Limits
 
@@ -117,8 +180,10 @@ kubectl delete kubernetescluster hermes-dev -n platform
   namespaced composite resource publishes no connection Secret of its own. The kubeconfig is in the
   Secret named by `status.kubeconfigSecretName`.
 - The key the `ProviderConfig`s read from the kubeconfig Secret,
-  `attribute.kube_config.0.raw_config`, is expected from the Upjet source and not yet observed on a
-  live cluster. A wrong key would make a `Workload` fail loudly with "cannot get credentials".
+  `attribute.kube_config.0.raw_config`, was confirmed on the live cluster of 2026-12-05 (see
+  [Credentials](#credentials)).
+- `latest` is resolved once, at create; afterwards the Composition follows the version the cluster
+  runs and asks for no upgrade (see [The version field](#the-version-field)).
 
 The full contract, including what the Composition renders and what was proven, is in
 [`cluster/compositions/kubernetescluster/README.md`](../../cluster/compositions/kubernetescluster/README.md);

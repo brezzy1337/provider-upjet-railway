@@ -14,7 +14,8 @@
 # "<metadata.name>-kubeconfig") in the composite's namespace, and
 # provider-upjet-digitalocean writes its connection details there itself (the
 # sensitive Terraform attribute kube_config, keys in Upjet's attribute.<path>
-# form; the exact names are recorded after the first live run). Nothing is
+# form, attribute.kube_config.0.raw_config and its siblings, read off the live
+# run of 2026-12-05). Nothing is
 # copied: a composed Secret would re-emit `data: {}` on every pass in which the
 # details are absent and, applied server-side, drop keys the provider had
 # written. status.kubeconfigSecretName tells the reader where to look.
@@ -57,10 +58,21 @@ spec:
             annotations:
               {{ setResourceNameAnnotation "cluster" }}
           spec:
+            # For version unset or "latest" the template renders the version the
+            # cloud reports (status.atProvider.version) once there is one, and
+            # "latest" until then or when that value is empty; any other slug is
+            # rendered as given. Why: "latest" kept after create makes the provider
+            # call the upgrade endpoint, refused with 422, and initProvider was
+            # tried live and fails the provider's refresh. See README.md, "The
+            # version field".
+            {{- $version := $spec.version | default "latest" }}
+            {{- if eq $version "latest" }}
+            {{- $version = dig "status" "atProvider" "version" "" $cluster | default "latest" }}
+            {{- end }}
             forProvider:
               name: {{ $name | quote }}
               region: {{ $spec.region | quote }}
-              version: {{ $spec.version | default "latest" | quote }}
+              version: {{ $version | quote }}
               nodePool:
               - name: default
                 size: {{ $spec.nodeSize | quote }}
@@ -83,8 +95,10 @@ spec:
           # name is the contract). Both read the kubeconfig from the Secret above.
           # The key is Upjet's flattening of the Terraform attribute
           # kube_config[0].raw_config (brackets become dots: pkg/resource/sensitive.go
-          # in upjet v2.2.0), expected and not yet observed on a live cluster; the
-          # first live run confirms it or corrects it here and in the README.
+          # in upjet v2.2.0), confirmed on a live cluster on 2026-12-05: the Secret
+          # had the keys attribute.kube_config.0.{client_certificate,client_key,
+          # cluster_ca_certificate,expires_at,host,raw_config,token}, and a
+          # kubeconfig read from raw_config listed the node.
           # Neither ProviderConfig reports a Ready condition and function-auto-ready
           # v0.7.4 has no health check for the kind, so without the ready
           # annotation they would keep the composite at Creating forever; a

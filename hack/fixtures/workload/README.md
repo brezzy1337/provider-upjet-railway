@@ -118,7 +118,10 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    var `API_SERVER_ENABLED` and a mount at `/opt/data`; for the namespace `workload-hermes` to
    carry the label `pod-security.kubernetes.io/enforce=baseline` (written by the Composition); for
    the Deployment's Pod template to have `automountServiceAccountToken: false` and the `hermes`
-   container `securityContext.allowPrivilegeEscalation: false`; for the key list of
+   container `securityContext.allowPrivilegeEscalation: false`; for that container's
+   `securityContext.capabilities` to be `drop: [ALL]` and `add: [CHOWN, SETUID, SETGID,
+   DAC_OVERRIDE, FOWNER]`, in that order (the image starts as root and drops to uid 10000; with
+   `drop: [ALL]` alone it crash-looped on the live cluster of 2026-12-05); for the key list of
    `workload-hermes/probe-hermes-env` to equal that of `workload-probe/hermes-probe-env`; for the
    `deployment` Object to be `Synced=True` and `Ready=False` (its readiness follows the
    Deployment's `Available` condition, which cannot be `True` without nodes); and for
@@ -273,7 +276,8 @@ its value and that removing `spec.publish` deletes it.
 Proven: the XRD admits and refuses what its CEL rules say; the Composition renders every preset's
 objects with the right names, namespaces, image and wiring, labels the target namespace for Pod
 Security Admission `baseline` and gives the Hermes Pod template no ServiceAccount token and a
-container that cannot escalate privileges; provider-kubernetes applies them (and copies the Secret
+container that cannot escalate privileges and holds only the five capabilities listed in step 3;
+provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
 is set without `tlsSecretName`); deletion cascades. For publishing, behind the gate: the API server
