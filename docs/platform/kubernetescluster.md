@@ -104,7 +104,7 @@ run live. The full account is in the
 | `status.providerConfig` | Name of the two namespaced `ProviderConfig`s (`kubernetes.m.crossplane.io` and `helm.m.crossplane.io`) composed in the object's namespace. It equals `metadata.name`, and it is what a `Workload`'s `spec.clusterRef.name` resolves to. Set from the first reconcile. |
 | `status.clusterId` | The cloud's cluster identifier (the DigitalOcean cluster UUID). Empty until the provider reports it. |
 | `status.endpoint` | URL of the cluster's Kubernetes API server. Empty until the provider reports it. |
-| `status.version` | The Kubernetes version slug the cloud reports for the cluster (the composed `Cluster`'s `status.atProvider.version`). Empty until the provider reports it. Unlike `spec.version`, never the literal `latest`. Added on 2026-12-06 with the [kubectl columns](#kubectl-columns); see that section for its proof status. |
+| `status.version` | The Kubernetes version slug the cloud reports for the cluster (the composed `Cluster`'s `status.atProvider.version`). Empty until the provider reports it. Unlike `spec.version`, never the literal `latest`. Added with the [kubectl columns](#kubectl-columns), merged on 2026-12-06 (PR #32); see that section for its proof status. |
 
 Crossplane adds `status.conditions`. The object is `Ready=True` once DOKS reports the cluster
 running: readiness is the composed `Cluster`'s alone, and the two `ProviderConfig`s count as ready
@@ -126,7 +126,8 @@ Crossplane 2.2.1 appends the second group after it.
 `latest`. `VERSION` and `ENDPOINT` are empty until the cloud reports them. There is no status
 column of its own: readiness is Crossplane's `READY` and `SYNCED`.
 
-**Proof status.** The columns and `status.version` were built on 2026-12-06 and are proven on the
+**Proof status.** The columns and `status.version` were merged on 2026-12-06
+([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and are proven on the
 native harness only, with a fake token and a fake observed version: the generated CRD lists the
 columns in this order, `kubectl get` prints the default table, and `status.version` follows the
 observed version. This is not in the image deployed to Railway yet, and the columns have not

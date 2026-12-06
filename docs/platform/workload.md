@@ -573,9 +573,10 @@ A Workload has no region or version of its own. Those are on its cluster, so the
 ([KubernetesCluster, kubectl columns](kubernetescluster.md#kubectl-columns)). There is no status
 column of its own: readiness is Crossplane's `READY` and `SYNCED`.
 
-**Proof status.** Built on 2026-12-06 and proven on the native harness only: the generated CRD
-lists the columns in this order, and `kubectl get` on a `manifests` Workload prints the default
-table. It is not in the image deployed to Railway yet, and the columns have not been seen on a
+**Proof status.** Merged on 2026-12-06
+([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and proven on the native
+harness only: the generated CRD lists the columns in this order, and `kubectl get` on a
+`manifests` Workload prints the default table. It is not in the image deployed to Railway yet, and the columns have not been seen on a
 live cluster. Where kubectl places the wide-only columns relative to each other was not observed.
 
 ## Publishing the endpoint

@@ -258,14 +258,18 @@ templates follow this phase (see Phase 2). Item 1 was kicked off from the handof
 
 Decided by the user on 2026-12-05, with the shape of the second part decided on 2026-12-06. It is
 not one of the four Phase 3 items above and does not change the phase's done-when. The first part
-is built on a branch; the second part is the next feature to build:
+was merged on 2026-12-06 and is not deployed yet; the second part is the next feature to build:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
-  - **Printer columns on `kubectl get` for `KubernetesCluster` and `Workload`. Built and
-    harness-proven on 2026-12-06 (`verify` 233 PASS, 0 FAIL, 2 SKIP with the fake tokens);
-    [PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32) is open, not merged
-    and not deployed to Railway, and no live cluster was used.** The columns are listed on the
+  - **Printer columns on `kubectl get` for `KubernetesCluster` and `Workload`. Merged on
+    2026-12-06 as `666efd6`
+    ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)); harness-proven only
+    (`verify` 233 PASS, 0 FAIL, 2 SKIP with the fake tokens); not deployed to Railway, and no live
+    cluster was used.** The Railway service `control-plane` still runs deployment `a654c8c5` from
+    `main` `6260da7`, so the live plane does not print the new columns. Decided by the user on
+    2026-12-06: `main` is deployed after the admin dashboard script below is merged. The order of
+    the wide-only columns has not been observed. The columns are listed on the
     platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
     [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
     [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
