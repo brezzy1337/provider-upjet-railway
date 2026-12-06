@@ -98,9 +98,7 @@ For the admin there are two aids, neither of them a kind. `kubectl get` prints e
 `KubernetesCluster` and `Workload` ([KubernetesCluster](kubernetescluster.md#kubectl-columns),
 [Workload](workload.md#kubectl-columns)). The [Admin dashboard](admin-dashboard.md) is a script the
 admin runs locally with the plane's admin kubeconfig: it writes one static HTML page with the
-clusters, the Workloads and their pods, grouped by plane namespace. The script was built on
-2026-12-06 on the branch `phase-3/admin-dashboard`; it is not merged, and it is proven on the
-native harness and from fixtures only.
+clusters, the Workloads and their pods, grouped by plane namespace.
 
 ## Where the contract lives
 

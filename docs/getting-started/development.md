@@ -58,7 +58,7 @@ additionally pin Kubernetes (`v1.35.8`), etcd (`v3.6.14`) and the Alpine base in
 | `package/crds/`                   | generated     | CRD YAML, also what `hack/dev-cluster.sh` applies  |
 | `examples-generated/`             | generated     | One example manifest per kind                      |
 | `hack/`                           | yes           | Dev scripts and the upstream patch                 |
-| `hack/admin-dashboard.sh`         | yes           | Writes the admin's static HTML page of clusters, Workloads and pods; see [Admin dashboard](../platform/admin-dashboard.md) |
+| `hack/admin-dashboard.sh`         | yes           | The [Admin dashboard](../platform/admin-dashboard.md) script |
 | `cluster/images/`                 | yes           | Dockerfile for the provider image                  |
 | `docs/`                           | yes           | This documentation (GitBook-synced)                |
 
