@@ -12,8 +12,8 @@ kinds.
 **Proof status.** Proven live on 2026-12-05, once, from the Railway-hosted plane
 ([2026-12-05 report](../reports/2026-12-05.md)): the example below (`sfo3`, `s-1vcpu-2gb`, one
 node, default version) was `Ready=True` about 7 minutes after DigitalOcean accepted the create, the
-node ran Kubernetes v1.37.2, all four status fields were set, the kubeconfig Secret listed the node,
-and two Workloads deployed through the composed `ProviderConfig`s. After the object was deleted,
+node ran Kubernetes v1.37.2, the four status fields that existed on that day were set, the
+kubeconfig Secret listed the node, and two Workloads deployed through the composed `ProviderConfig`s. After the object was deleted,
 the composed `Cluster`, the kubeconfig Secret and both `ProviderConfig`s were gone from the plane
 and the cluster's API endpoint stopped answering; DigitalOcean's side was not checked by the
 session. Not proven live: the refresh of the 7-day credentials, a create from scratch with the
@@ -104,12 +104,34 @@ run live. The full account is in the
 | `status.providerConfig` | Name of the two namespaced `ProviderConfig`s (`kubernetes.m.crossplane.io` and `helm.m.crossplane.io`) composed in the object's namespace. It equals `metadata.name`, and it is what a `Workload`'s `spec.clusterRef.name` resolves to. Set from the first reconcile. |
 | `status.clusterId` | The cloud's cluster identifier (the DigitalOcean cluster UUID). Empty until the provider reports it. |
 | `status.endpoint` | URL of the cluster's Kubernetes API server. Empty until the provider reports it. |
+| `status.version` | The Kubernetes version slug the cloud reports for the cluster (the composed `Cluster`'s `status.atProvider.version`). Empty until the provider reports it. Unlike `spec.version`, never the literal `latest`. Added on 2026-12-06 with the [kubectl columns](#kubectl-columns); see that section for its proof status. |
 
 Crossplane adds `status.conditions`. The object is `Ready=True` once DOKS reports the cluster
 running: readiness is the composed `Cluster`'s alone, and the two `ProviderConfig`s count as ready
 as soon as they exist. On the live run of 2026-12-05 that took about 7 minutes from the accepted
 create. A `Workload` should wait for it: the kubeconfig Secret was read, and worked, once the
 object was Ready; whether it is filled any earlier was not checked.
+
+### kubectl columns
+
+`kubectl get kubernetesclusters` prints these columns. The first group is declared by the XRD;
+Crossplane 2.2.1 appends the second group after it.
+
+| Output | Columns after `NAME` |
+|--------|----------------------|
+| default | `PROVIDER` (`spec.provider`), `REGION` (`spec.region`), `VERSION` (`status.version`), `ENDPOINT` (`status.endpoint`), then Crossplane's `SYNCED`, `READY`, `COMPOSITION`, `AGE` |
+| `-o wide` adds | `NODE-SIZE` (`spec.nodeSize`), `NODES` (`spec.nodeCount`), `CLUSTER-ID` (`status.clusterId`), and Crossplane's `COMPOSITIONREVISION` |
+
+`VERSION` shows the version the cloud reports, not `spec.version`, which is usually the literal
+`latest`. `VERSION` and `ENDPOINT` are empty until the cloud reports them. There is no status
+column of its own: readiness is Crossplane's `READY` and `SYNCED`.
+
+**Proof status.** The columns and `status.version` were built on 2026-12-06 and are proven on the
+native harness only, with a fake token and a fake observed version: the generated CRD lists the
+columns in this order, `kubectl get` prints the default table, and `status.version` follows the
+observed version. This is not in the image deployed to Railway yet, and the columns have not
+been seen on a live cluster. Where kubectl places the wide-only columns relative to each other was
+not observed.
 
 ## Credentials
 

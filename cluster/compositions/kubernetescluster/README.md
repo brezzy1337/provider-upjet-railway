@@ -37,8 +37,25 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | `providerConfig`       | Name of the two namespaced `ProviderConfig`s (`kubernetes.m.crossplane.io`, `helm.m.crossplane.io`) composed in the XR's namespace; what a `Workload`'s `spec.clusterRef.name` resolves to. Equals `metadata.name`; set from the first reconcile. |
 | `clusterId`            | The cloud's cluster identifier (DigitalOcean cluster UUID); `""` until the Cluster's `status.atProvider` has it. |
 | `endpoint`             | URL of the cluster's Kubernetes API server; `""` until the Cluster's `status.atProvider` has it.               |
+| `version`              | Kubernetes version slug the cloud reports for the cluster (DigitalOcean: the Cluster's `status.atProvider.version`); `""` until the Cluster's `status.atProvider` has it. Unlike `spec.version`, never the literal `latest`. |
 
 Crossplane adds `spec.crossplane.*` (composition selection) and `status.conditions` itself.
+
+### kubectl columns
+
+The XRD declares `additionalPrinterColumns`; Crossplane copies them into the generated CRD and
+appends five of its own after them, so the XRD does not declare those: `SYNCED`, `READY`,
+`COMPOSITION`, `COMPOSITIONREVISION` (priority 1, so `-o wide` only) and `AGE`. In Crossplane
+v2.2.1 the list is `CompositeResourcePrinterColumns` in `internal/xcrd/schemas.go`, appended in
+`internal/xcrd/crd.go`.
+
+| Output                              | Columns after `NAME`                                                                                  |
+|-------------------------------------|-------------------------------------------------------------------------------------------------------|
+| `kubectl get kubernetesclusters`    | `PROVIDER` (`spec.provider`), `REGION` (`spec.region`), `VERSION` (`status.version`), `ENDPOINT` (`status.endpoint`), then `SYNCED`, `READY`, `COMPOSITION`, `AGE`. |
+| `-o wide` adds                      | `NODE-SIZE` (`spec.nodeSize`), `NODES` (`spec.nodeCount`), `CLUSTER-ID` (`status.clusterId`), and Crossplane's `COMPOSITIONREVISION`. |
+
+`VERSION` and `ENDPOINT` are empty until the cloud reports them. What is proven about the columns
+is on the [KubernetesCluster page](../../../docs/platform/kubernetescluster.md#kubectl-columns).
 
 ## What the Composition renders
 
@@ -76,9 +93,9 @@ for a nil map, so no guard is needed) and emits four documents:
    composition-resource-name annotation and only a `status`, which function-go-templating treats as
    a status update rather than a composed resource (it merges the document's `status` into the
    desired composite's, creating it when absent). Emitted on every pass: `kubeconfigSecretName` is
-   the Secret name above, `providerConfig` is the XR's name, `clusterId` is `status.atProvider.id`
-   and `endpoint` is `status.atProvider.endpoint` of the observed Cluster, `""` until the provider
-   fills them.
+   the Secret name above, `providerConfig` is the XR's name, `clusterId` is `status.atProvider.id`,
+   `endpoint` is `status.atProvider.endpoint` and `version` is `status.atProvider.version` of the
+   observed Cluster, `""` until the provider fills them.
 
 ### The version field
 
@@ -253,7 +270,7 @@ error strings in the report of [2026-12-05](../../../docs/reports/2026-12-05.md)
 - **Live, proven**: a `KubernetesCluster` (`sfo3`, `s-1vcpu-2gb`, 1 node, default version) reached
   Cluster and composite `Ready` about 7 minutes after the create was accepted, with both
   ProviderConfigs composed, so the composite does become Ready with them. The four status fields
-  were set, the Secret's key names were confirmed, a kubeconfig read from `raw_config` listed the
+  that existed then were set (`status.version` did not exist yet), the Secret's key names were confirmed, a kubeconfig read from `raw_config` listed the
   node, and a helm-preset and a hermes-preset `Workload` ran through the two ProviderConfigs (see
   [`../workload/README.md`](../workload/README.md)).
 - **Live, the version fix, proven on the running cluster only**: the final template was applied to

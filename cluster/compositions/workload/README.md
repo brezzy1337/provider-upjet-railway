@@ -147,6 +147,20 @@ they derive from the spec and from what was rendered. `publish`, `publishedVaria
 Object's readiness, an existing `Variable`). Crossplane adds `spec.crossplane.*` and `status.conditions` itself; with `spec.publish`
 the Composition adds a `Published` condition to them.
 
+### kubectl columns
+
+The XRD declares `additionalPrinterColumns`; Crossplane copies them into the
+generated CRD and appends five of its own after them, so the XRD does not declare those: `SYNCED`,
+`READY`, `COMPOSITION`, `COMPOSITIONREVISION` (priority 1, so `-o wide` only) and `AGE` (Crossplane
+v2.2.1: the list is `CompositeResourcePrinterColumns` in `internal/xcrd/schemas.go`, appended in
+`internal/xcrd/crd.go`). `kubectl get workloads` shows, after `NAME`: `PRESET` (`spec.preset`),
+`CLUSTER` (`spec.clusterRef.name`), `ENDPOINT` (`status.endpoint`, empty for `helm` and
+`manifests`), then `SYNCED`, `READY`, `COMPOSITION`, `AGE`. `-o wide` adds `TARGET-NAMESPACE`
+(`status.targetNamespace`), `OBJECTS` (`status.objects`), `PUBLISH` (`status.publish`, empty when
+`spec.publish` is unset) and Crossplane's `COMPOSITIONREVISION`.
+What is proven about the columns is on the
+[Workload page](../../../docs/platform/workload.md#kubectl-columns).
+
 ## What each preset renders
 
 `workload-presets` has two pipeline steps. `render` runs one inline Go template through
@@ -884,8 +898,9 @@ OpenClaw's own Kubernetes manifests and install pages.
   admitted).
   Not asserted: the probes, the whole init script, the template's three `fail`s (not reachable
   through an admitted Workload) and most explicit-field overrides (listed in the
-  [fixtures README](../../../hack/fixtures/workload/README.md)). The harness result for this
-  tree: 228 PASS, 0 FAIL, 2 SKIP.
+  [fixtures README](../../../hack/fixtures/workload/README.md)). The harness result on
+  `main` at `6260da7` (2026-12-06): 228 PASS, 0 FAIL, 2 SKIP; with the kubectl columns
+  (2026-12-06): 233 PASS, 0 FAIL, 2 SKIP.
 - **The openclaw preset, live, proven** (2026-12-05). One run on a DOKS cluster: region `sfo3`,
   Kubernetes 1.37.2, one `s-2vcpu-4gb` node, the default image
   `ghcr.io/openclaw/openclaw:2026.11.10-slim`, ingress-nginx chart 4.13.0 installed through a

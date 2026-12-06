@@ -15,7 +15,14 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
 1. Waits for the XRD `kubernetesclusters.platform.railway.crossplane.io` to be `Established` and
    for the CompositionRevision of `kubernetescluster-digitalocean` to report `ValidPipeline=True`
    (both functions the pipeline names are registered with the composition capability). A failure
-   here ends the probe instead of cascading.
+   here ends the probe instead of cascading. Then waits up to 60 s for the generated CRD of the
+   same name to list, for `v1alpha1`, exactly the printer columns `PROVIDER REGION VERSION ENDPOINT
+   NODE-SIZE NODES CLUSTER-ID` (declared by the XRD) followed by `SYNCED READY COMPOSITION
+   COMPOSITIONREVISION AGE` (the five Crossplane appends; `COMPOSITIONREVISION` is priority 1, so
+   it shows with `-o wide` only), in that order. A mismatch is one FAIL and does not end the probe;
+   the `kubectl get` table check of step 3 is then not run (no SKIP line, nothing counted: the
+   CRD FAIL already reports the cause). The exact list is tied to the Crossplane pin
+   (`CROSSPLANE_VERSION` in the `Makefile`).
 2. Creates the namespace and removes a leftover `probe` XR from an interrupted run (with the
    finalizer cleanup below), so "rendered" cannot be trivially true.
 3. Applies `xr.yaml` and waits (90 s each) for a `cluster.kubernetes.digitalocean.m.crossplane.io`
@@ -37,7 +44,11 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    `status.providerConfig` to read `probe`, both of which the Composition sets from the spec on
    its first pass. The Composition composes no Secret: the DigitalOcean provider writes the
    kubeconfig Secret itself, under the `writeConnectionSecretToRef` name, once a cluster exists,
-   and the ProviderConfigs read it from there.
+   and the ProviderConfigs read it from there. Last in this step, and only when the CRD column-list
+   check of step 1 passed, `kubectl get` on the XR (default output, not `-o wide`) must print a table whose header starts `NAME PROVIDER REGION VERSION
+   ENDPOINT` and whose row starts `probe digitalocean sfo3`: the API server serves the columns, not
+   only the CRD lists them. Whitespace is normalised with `awk`, and the row is compared no
+   further than `REGION` because `VERSION` and `ENDPOINT` are empty at this point.
 4. Waits up to 180 s for the Cluster to reach `Synced=False` with a non-empty message, then
    requires that the message is **not** a Terraform init or mirror failure
    (`Failed to query available provider packages`, `Failed to install provider`,
@@ -52,8 +63,10 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    the Composition, the one a real cluster takes after create. It assumes that the provider,
    refused by the API, does not rewrite `status.atProvider`; if the follow check fails, the
    Cluster's `status.atProvider.version`, `spec.forProvider.version` and `spec.initProvider` are
-   printed so a rewritten status can be told from a Composition that did not follow. If the patch
-   itself fails, that is one FAIL and the follow check is not run.
+   printed so a rewritten status can be told from a Composition that did not follow. Then waits up
+   to 120 s for the XR's `status.version` to read `1.99.9-do.0` too (the Composition copies the
+   observed version there; it is what the `VERSION` column prints). If the patch itself fails,
+   that is one FAIL and neither of the two checks after it is run.
 6. Deletes the XR and checks that the Cluster, both ProviderConfigs and the XR are gone and that
    no Secret `probe-kubeconfig` remains within 90 s (with the fake token the provider never wrote
    it, so absent is the expected state, not proof of a deletion), then deletes the namespace. The

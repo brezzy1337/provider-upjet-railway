@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-05._
+_Last updated 2026-12-06._
 
 ## End goal
 
@@ -256,15 +256,27 @@ templates follow this phase (see Phase 2). Item 1 was kicked off from the handof
 `.claude/handoff/phase-3-functions-spike.md`; item 2 starts from
 `.claude/handoff/phase-3-digitalocean.md`.
 
-Planned, not built (decided by the user on 2026-12-05). It is not one of the four Phase 3 items
-above and does not change the phase's done-when; it is the next feature to build:
+Decided by the user on 2026-12-05, with the shape of the second part decided on 2026-12-06. It is
+not one of the four Phase 3 items above and does not change the phase's done-when. The first part
+is built on a branch; the second part is the next feature to build:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
-  namespace per user. It has two parts. First, extra printer columns on `kubectl get` for
-  `KubernetesCluster` and `Workload`: region, version, endpoint and status. Second, a script that
-  reads the plane and generates one links page grouped by namespace: each cluster links to its
-  DigitalOcean page (from `status.clusterId`), and each Workload shows its readiness and links to
-  its endpoint. Not decided: per-pod links, a hosted dashboard with login, per-cluster metrics.
+  namespace per user. It has two parts, which ship as separate changes.
+  - **Printer columns on `kubectl get` for `KubernetesCluster` and `Workload`. Built and
+    harness-proven on 2026-12-06 (`verify` 233 PASS, 0 FAIL, 2 SKIP with the fake tokens);
+    [PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32) is open, not merged
+    and not deployed to Railway, and no live cluster was used.** The columns are listed on the
+    platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
+    [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
+    [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
+  - **An admin dashboard. Planned, not built; its form was decided by the user on 2026-12-06.** It
+    is a generated static page: a script reads the plane with the admin kubeconfig. There is no
+    second Railway service, no login and no new credential. The page is grouped by plane
+    namespace, one per user. For each Workload it renders its own pod table, reading each cluster
+    through its kubeconfig Secret on the plane. For depth it links each cluster to its
+    DigitalOcean page (from `status.clusterId`); no Headlamp deployment. A live service is
+    deferred until someone other than the admin needs it, because the credential it would hold
+    reads cluster-admin kubeconfigs. Not decided: per-cluster metrics.
 
 ### Phase 4: more clouds
 
