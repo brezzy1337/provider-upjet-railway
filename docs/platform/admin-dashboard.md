@@ -225,7 +225,8 @@ and for the harness, where the `ProviderConfig` points back at the plane itself.
 cluster, one raw GET of the pod list per target namespace:
 `kubectl get --raw /api/v1/namespaces/<target namespace>/pods`, with the server address passed
 explicitly, the request timeout, and compression disabled. A raw read of one path needs no
-discovery, so kubectl asks a target cluster nothing else and writes no cache for it. Each of these
+discovery, so kubectl is expected to ask a target cluster nothing else and to write no cache for
+it (see [What is proven](#what-is-proven)). Each of these
 reads is bounded by the timeout. The Workloads are walked cluster by cluster, so one target
 kubeconfig exists at a time.
 
@@ -304,11 +305,12 @@ header comment is the summary.
 - **Failure reasons are fixed sentences.** What kubectl prints on stderr is never shown, on the
   page or in the terminal, because it can carry server addresses and request details, and a target
   cluster chooses part of it.
-- **The clusters are only read.** The only request the script makes to a target cluster is one
+- **The clusters are only read.** The only request the script asks of a target cluster is one
   GET of the pod list per target namespace
-  (`kubectl get --raw /api/v1/namespaces/<target namespace>/pods`). It is a raw read of one path:
-  kubectl makes no discovery request for it and keeps no cache about a target cluster. Nothing is
-  written to the plane or to a cluster.
+  (`kubectl get --raw /api/v1/namespaces/<target namespace>/pods`), which starts at the vetted
+  address; a redirect in the answer can add requests (see [Residual risks](#residual-risks)). It
+  is a raw read of one path, for which kubectl is expected to need no discovery request and to
+  keep no cache about a target cluster. Nothing is written to the plane or to a cluster.
 - **The page has no JavaScript and no external asset.** A Content-Security-Policy on the page
   allows inline style only.
 - **The page is private.** It is created with mode 600, and it appears complete or not at all. The
@@ -322,9 +324,13 @@ header comment is the summary.
 - **The server address in a kubeconfig Secret is contacted as written.** It is an `https://`
   address chosen by whoever can write that Secret, and it can be an internal address. The rules
   above narrow the request to that one address and to a kubeconfig that sets no proxy; they do not
-  stop the connection.
+  stop the connection. Proxy and kubectl settings in the environment of whoever runs the script
+  (`HTTPS_PROXY`, `NO_PROXY` and the like) still apply.
 - **Redirects are followed by kubectl.** An answer from that address can lead kubectl to another
-  host or to plain `http`. The script does not prevent it.
+  host or to plain `http`, including an address on the admin's own machine or network. Such a
+  request is a GET that can carry the credential of that target cluster's kubeconfig. The script
+  never adds the admin's plane kubeconfig to it (a target kubeconfig that is itself a plane
+  credential, as on the harness, would be sent). kubectl has no setting to turn redirects off, and the script does not prevent it.
 - **The size cap is on what the script reads, not on what kubectl holds.** The 20 MiB cap counts
   the bytes as received, with compression disabled. kubectl holds a response in memory while it
   reads it; that is bounded by the timeout and by the machine's memory, not by the cap.
@@ -364,6 +370,9 @@ runs and their results are recorded in the
 - **The raw pod read against any other API server.** It is proven against the harness plane's own
   API server only; the self-test's stub answers it from a file.
 - **Redirects and stalled responses.** See [Residual risks](#residual-risks).
+- **No discovery, no cache, bytes as received.** That the raw read makes no discovery request and
+  writes no cache, and that the cap counts the bytes as the server sent them, rests on how kubectl
+  is documented to behave and on the reads above. No test observes the requests kubectl makes.
 - **A row from a running pod.** The one pod row that was read from a plane is `Pending`. The other
   statuses were rendered from canned data only.
 - **The failure reasons against real failures.** The self-test feeds the script the text a stub
