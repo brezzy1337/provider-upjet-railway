@@ -62,6 +62,34 @@ spec:
   - name: v1alpha1
     served: true
     referenceable: true
+    # Extra columns of `kubectl get workloads`. Crossplane copies them into the
+    # generated CRD and appends its own five after them (v2.2.1: the list is
+    # CompositeResourcePrinterColumns in internal/xcrd/schemas.go, appended in
+    # internal/xcrd/crd.go): SYNCED, READY, COMPOSITION, COMPOSITIONREVISION
+    # (priority 1) and AGE. They are not declared here: declaring them would
+    # print them twice. priority 1 columns show with -o wide only.
+    additionalPrinterColumns:
+    - name: PRESET
+      type: string
+      jsonPath: .spec.preset
+    - name: CLUSTER
+      type: string
+      jsonPath: .spec.clusterRef.name
+    - name: ENDPOINT
+      type: string
+      jsonPath: .status.endpoint
+    - name: TARGET-NAMESPACE
+      type: string
+      jsonPath: .status.targetNamespace
+      priority: 1
+    - name: OBJECTS
+      type: integer
+      jsonPath: .status.objects
+      priority: 1
+    - name: PUBLISH
+      type: string
+      jsonPath: .status.publish
+      priority: 1
     schema:
       openAPIV3Schema:
         type: object
