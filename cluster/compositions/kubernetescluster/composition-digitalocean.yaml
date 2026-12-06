@@ -139,8 +139,11 @@ spec:
           # composition-resource-name annotation updates the XR's status and
           # composes nothing (function-go-templating v0.13.3 README, "Updating
           # status"). Emitted on every pass, so kubeconfigSecretName and
-          # providerConfig are set from the first reconcile; clusterId and endpoint
-          # stay "" until the provider fills status.atProvider.
+          # providerConfig are set from the first reconcile; clusterId, endpoint
+          # and version stay "" until the provider fills status.atProvider.
+          # version is the observed slug as the cloud reports it (never the
+          # "latest" fallback of forProvider.version above); it feeds the VERSION
+          # column of `kubectl get kubernetesclusters`.
           apiVersion: platform.railway.crossplane.io/v1alpha1
           kind: KubernetesCluster
           status:
@@ -148,6 +151,7 @@ spec:
             providerConfig: {{ $name | quote }}
             clusterId: {{ dig "status" "atProvider" "id" "" $cluster | quote }}
             endpoint: {{ dig "status" "atProvider" "endpoint" "" $cluster | quote }}
+            version: {{ dig "status" "atProvider" "version" "" $cluster | quote }}
   - step: ready
     functionRef:
       name: function-auto-ready

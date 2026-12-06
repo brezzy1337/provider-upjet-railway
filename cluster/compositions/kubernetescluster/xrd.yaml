@@ -36,6 +36,39 @@ spec:
   - name: v1alpha1
     served: true
     referenceable: true
+    # Extra columns of `kubectl get kubernetesclusters`. Crossplane copies them
+    # into the generated CRD and appends its own five after them (v2.2.1: the
+    # list is CompositeResourcePrinterColumns in internal/xcrd/schemas.go,
+    # appended in internal/xcrd/crd.go): SYNCED, READY, COMPOSITION,
+    # COMPOSITIONREVISION (priority 1) and AGE. They are not declared here:
+    # declaring them would print them twice. priority 1 columns show with
+    # -o wide only. VERSION is the observed status.version, not spec.version,
+    # which is usually the literal "latest".
+    additionalPrinterColumns:
+    - name: PROVIDER
+      type: string
+      jsonPath: .spec.provider
+    - name: REGION
+      type: string
+      jsonPath: .spec.region
+    - name: VERSION
+      type: string
+      jsonPath: .status.version
+    - name: ENDPOINT
+      type: string
+      jsonPath: .status.endpoint
+    - name: NODE-SIZE
+      type: string
+      jsonPath: .spec.nodeSize
+      priority: 1
+    - name: NODES
+      type: integer
+      jsonPath: .spec.nodeCount
+      priority: 1
+    - name: CLUSTER-ID
+      type: string
+      jsonPath: .status.clusterId
+      priority: 1
     schema:
       openAPIV3Schema:
         type: object
@@ -107,6 +140,12 @@ spec:
               endpoint:
                 type: string
                 description: URL of the cluster's Kubernetes API server.
+              version:
+                type: string
+                description: >-
+                  Kubernetes version slug the cloud reports for the cluster (DigitalOcean:
+                  status.atProvider.version of the composed Cluster). Empty until the cloud
+                  reports one. Unlike spec.version, never the literal latest.
               kubeconfigSecretName:
                 type: string
                 description: >-

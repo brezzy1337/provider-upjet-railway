@@ -558,6 +558,26 @@ kubectl get workload -n platform
 kubectl get workload hermes-dev -n platform -o jsonpath='{.status}'
 ```
 
+### kubectl columns
+
+`kubectl get workloads` prints these columns. The first group is declared by the XRD; Crossplane
+2.2.1 appends the second group after it.
+
+| Output | Columns after `NAME` |
+|--------|----------------------|
+| default | `PRESET` (`spec.preset`), `CLUSTER` (`spec.clusterRef.name`), `ENDPOINT` (`status.endpoint`, empty for `helm` and `manifests`), then Crossplane's `SYNCED`, `READY`, `COMPOSITION`, `AGE` |
+| `-o wide` adds | `TARGET-NAMESPACE` (`status.targetNamespace`), `OBJECTS` (`status.objects`), `PUBLISH` (`status.publish`, empty when `spec.publish` is unset), and Crossplane's `COMPOSITIONREVISION` |
+
+A Workload has no region or version of its own. Those are on its cluster, so the table shows
+`CLUSTER`; `kubectl get kubernetesclusters` shows the region and the version
+([KubernetesCluster, kubectl columns](kubernetescluster.md#kubectl-columns)). There is no status
+column of its own: readiness is Crossplane's `READY` and `SYNCED`.
+
+**Proof status.** Built on 2026-12-06 and proven on the native harness only: the generated CRD
+lists the columns in this order, and `kubectl get` on a `manifests` Workload prints the default
+table. It is not in the image deployed to Railway yet, and the columns have not been seen on a
+live cluster. Where kubectl places the wide-only columns relative to each other was not observed.
+
 ## Publishing the endpoint
 
 A `hermes` Workload with `host` and `tlsSecretName` can write its `https://` endpoint to an

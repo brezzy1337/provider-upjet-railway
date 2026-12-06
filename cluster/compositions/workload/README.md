@@ -147,6 +147,17 @@ they derive from the spec and from what was rendered. `publish`, `publishedVaria
 Object's readiness, an existing `Variable`). Crossplane adds `spec.crossplane.*` and `status.conditions` itself; with `spec.publish`
 the Composition adds a `Published` condition to them.
 
+**kubectl columns.** The XRD declares `additionalPrinterColumns`; Crossplane copies them into the
+generated CRD and appends five of its own after them, so the XRD does not declare those: `SYNCED`,
+`READY`, `COMPOSITION`, `COMPOSITIONREVISION` (priority 1, so `-o wide` only) and `AGE` (Crossplane
+v2.2.1: the list is `CompositeResourcePrinterColumns` in `internal/xcrd/schemas.go`, appended in
+`internal/xcrd/crd.go`). `kubectl get workloads` shows, after `NAME`: `PRESET` (`spec.preset`),
+`CLUSTER` (`spec.clusterRef.name`), `ENDPOINT` (`status.endpoint`, empty for `helm` and
+`manifests`), then `SYNCED`, `READY`, `COMPOSITION`, `AGE`. `-o wide` adds `TARGET-NAMESPACE`
+(`status.targetNamespace`), `OBJECTS` (`status.objects`), `PUBLISH` (`status.publish`, empty when
+`spec.publish` is unset) and Crossplane's `COMPOSITIONREVISION`.
+Where kubectl places the wide columns relative to Crossplane's own was not checked on a plane.
+
 ## What each preset renders
 
 `workload-presets` has two pipeline steps. `render` runs one inline Go template through

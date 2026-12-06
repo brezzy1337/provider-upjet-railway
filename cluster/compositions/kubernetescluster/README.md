@@ -37,8 +37,25 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | `providerConfig`       | Name of the two namespaced `ProviderConfig`s (`kubernetes.m.crossplane.io`, `helm.m.crossplane.io`) composed in the XR's namespace; what a `Workload`'s `spec.clusterRef.name` resolves to. Equals `metadata.name`; set from the first reconcile. |
 | `clusterId`            | The cloud's cluster identifier (DigitalOcean cluster UUID); `""` until the Cluster's `status.atProvider` has it. |
 | `endpoint`             | URL of the cluster's Kubernetes API server; `""` until the Cluster's `status.atProvider` has it.               |
+| `version`              | Kubernetes version slug the cloud reports for the cluster (DigitalOcean: the Cluster's `status.atProvider.version`); `""` until the Cluster's `status.atProvider` has it. Unlike `spec.version`, never the literal `latest`. |
 
 Crossplane adds `spec.crossplane.*` (composition selection) and `status.conditions` itself.
+
+### kubectl columns
+
+The XRD declares `additionalPrinterColumns`; Crossplane copies them into the generated CRD and
+appends five of its own after them, so the XRD does not declare those: `SYNCED`, `READY`,
+`COMPOSITION`, `COMPOSITIONREVISION` (priority 1, so `-o wide` only) and `AGE`. In Crossplane
+v2.2.1 the list is `CompositeResourcePrinterColumns` in `internal/xcrd/schemas.go`, appended in
+`internal/xcrd/crd.go`.
+
+| Output                              | Columns after `NAME`                                                                                  |
+|-------------------------------------|-------------------------------------------------------------------------------------------------------|
+| `kubectl get kubernetesclusters`    | `PROVIDER` (`spec.provider`), `REGION` (`spec.region`), `VERSION` (`status.version`), `ENDPOINT` (`status.endpoint`), then `SYNCED`, `READY`, `COMPOSITION`, `AGE`. |
+| `-o wide` adds                      | `NODE-SIZE` (`spec.nodeSize`), `NODES` (`spec.nodeCount`), `CLUSTER-ID` (`status.clusterId`), and Crossplane's `COMPOSITIONREVISION`. |
+
+`VERSION` and `ENDPOINT` are empty until the cloud reports them. Where kubectl places the wide
+columns relative to Crossplane's own was not checked on a plane.
 
 ## What the Composition renders
 
@@ -76,9 +93,9 @@ for a nil map, so no guard is needed) and emits four documents:
    composition-resource-name annotation and only a `status`, which function-go-templating treats as
    a status update rather than a composed resource (it merges the document's `status` into the
    desired composite's, creating it when absent). Emitted on every pass: `kubeconfigSecretName` is
-   the Secret name above, `providerConfig` is the XR's name, `clusterId` is `status.atProvider.id`
-   and `endpoint` is `status.atProvider.endpoint` of the observed Cluster, `""` until the provider
-   fills them.
+   the Secret name above, `providerConfig` is the XR's name, `clusterId` is `status.atProvider.id`,
+   `endpoint` is `status.atProvider.endpoint` and `version` is `status.atProvider.version` of the
+   observed Cluster, `""` until the provider fills them.
 
 ### The version field
 
