@@ -35,8 +35,20 @@ hack/admin-dashboard.sh --kubeconfig .work/kubeconfig-external
 The script prints one line with the path of the page and the totals, in this form:
 
 ```
-admin dashboard: <repo>/.work/admin-dashboard/index.html (1 namespace, 1 cluster, 2 workloads, 3 pods, 0 clusters could not be read)
+admin dashboard: <repo>/.work/admin-dashboard/index.html (1 namespace, 1 cluster, 2 workloads, 3 pods, 0 clusters could not be read, 0 pod lists could not be read)
 ```
+
+The line always ends in two counts:
+
+- **Clusters that could not be read**: target clusters that failed as a whole (the first table
+  under [Pods unavailable](#what-the-page-shows)).
+- **Pod lists that could not be read**: one target namespace of a cluster that did answer. That is
+  a `Forbidden` answer for that namespace, another failure that concerns the namespace alone, an
+  answer that is not a pod list, or a target namespace that is not a valid namespace name (the
+  second table there).
+
+Only `0 clusters could not be read, 0 pod lists could not be read` means every pod list was read.
+A cluster that is still being provisioned ("cluster not ready yet") is in neither count.
 
 Open the file in a browser. The page is a snapshot: run the script again to refresh it.
 
@@ -44,7 +56,7 @@ Open the file in a browser. The page is a snapshot: run the script again to refr
 |------|---------|---------|
 | `--kubeconfig FILE` | `$KUBECONFIG`, then kubectl's default | The plane's admin kubeconfig. |
 | `--output FILE` | `.work/admin-dashboard/index.html` under the repository root | The page, created with mode 600. `.work` is git-ignored. |
-| `--namespace NS` | all namespaces that hold a `KubernetesCluster` or a `Workload` | Only this plane namespace. Repeatable. |
+| `--namespace NS` | all namespaces that hold a `KubernetesCluster` or a `Workload` | Only this plane namespace. Repeatable. A value that is not a DNS label is a usage error. |
 | `--help` | | The usage text. |
 
 Three environment variables:
@@ -57,9 +69,9 @@ Three environment variables:
 
 | Exit status | When |
 |-------------|------|
-| 0 | The page was written. This includes a run in which some target clusters could not be read. |
+| 0 | The page was written. This includes a run in which some target clusters or pod lists could not be read. |
 | 1 | Any other failure: the plane could not be read, the file given with `--kubeconfig` is unreadable, `jq` or `kubectl` is missing, or a write or the rendering failed. No partial page is left under the final name. |
-| 2 | A usage error. |
+| 2 | A usage error: an unknown argument, a flag without its value, or a `--namespace` value that is not a DNS label. |
 | 129, 130, 143 | The run was ended by a hangup, an interrupt or a termination signal. The temporary files are removed and no partial page is left. |
 
 The reads are sequential, and each one is bounded by the timeout. A run over N unreachable
@@ -127,6 +139,17 @@ that has just a `helm.m.crossplane.io` one shows "ProviderConfig not found".
 Its cards say "cluster not ready yet". This is neutral: it is not a "pods unavailable" card and it
 is not counted as a cluster that could not be read.
 
+"Does not exist yet" is decided narrowly: the plane's API server answered NotFound for the
+`ProviderConfig` or for the Secret, or the Secret was read and holds no value under the key. Any
+other failed read of the plane is a failure. The rule is not symmetric, on purpose:
+
+- A cluster that is not Ready and whose kubeconfig Secret already exists is read like any other.
+  When its API does not answer yet, its cards say `pods unavailable:` with the reason, and it is
+  counted as a cluster that could not be read.
+- The neutral text has no time limit. A cluster that never becomes Ready and never gets its
+  Secret shows "cluster not ready yet" on every run; its `Ready` condition in the clusters table
+  is where to look.
+
 **Pods unavailable.** A cluster or a target namespace that cannot be read does not end the run.
 The cards say `pods unavailable:` followed by one of a fixed set of reasons. How far a reason
 reaches depends on its kind.
@@ -147,8 +170,9 @@ read before the failure keeps its pods.
 | `kubeconfig Secret <namespace>/<name> not found` | The Secret does not exist. |
 | `kubeconfig Secret <namespace>/<name> could not be read` | Any other failed read of it. |
 | `kubeconfig Secret <namespace>/<name> has no key <key>` | The key is absent or empty. |
-| `the value of Secret <namespace>/<name> key <key> is not a kubeconfig` | kubectl cannot parse it, or it names no cluster. |
-| `refused: the kubeconfig has a cluster field outside the allow-list (server, certificate-authority-data, tls-server-name)` | See [Security notes](#security-notes). |
+| `the value of Secret <namespace>/<name> key <key> is not a kubeconfig` | kubectl cannot parse it, or it holds no cluster entry. |
+| `refused: the kubeconfig has no current context that names one of its clusters and one of its users` | See [Security notes](#security-notes). |
+| `refused: the kubeconfig has a cluster field outside the allow-list (server, certificate-authority-data, tls-server-name)` | As above. |
 | `refused: the server of the kubeconfig is not an https:// address` | As above. |
 | `refused: the kubeconfig has a user field outside the allow-list (token, client-certificate-data, client-key-data)` | As above. |
 | `refused: the kubeconfig has a context field outside the allow-list (cluster, user, namespace)` | As above. |
@@ -157,10 +181,12 @@ read before the failure keeps its pods.
 | `the TLS certificate of the cluster API was not accepted` | |
 | `the cluster API did not answer within <timeout>` | |
 | `the cluster API could not be reached` | |
-| `response too large` | The pod list is larger than 20 MiB. It is not parsed. |
+| `response too large` | The pod list of one target namespace is larger than 20 MiB. It is not parsed. The whole cluster is marked, on purpose: a cluster that exceeds the cap for one namespace is not asked again in that run, so the cap is not downloaded once per namespace. |
+| `the cluster has no vetted address` | A safeguard inside the script: no pod list is requested without the address that was checked. It is not expected on a page. |
 
 Reasons that affect only the cards of one target namespace. The cluster is not counted as unread,
-and its other target namespaces are still read.
+and its other target namespaces are still read. Each such target namespace counts once in "N pod
+lists could not be read".
 
 | Reason on the page | When |
 |--------------------|------|
@@ -185,17 +211,23 @@ providers use:
 2. That `ProviderConfig`'s `spec.credentials.secretRef` names the Secret and the key that hold the
    target cluster's kubeconfig. The Secret must be in the Workload's own plane namespace; a
    `secretRef` that points anywhere else is refused, and that Secret is not read.
-3. The kubeconfig is checked against the allow-list in the [Security notes](#security-notes).
-4. The script lists the pods of the Workload's target namespace on that cluster with that
-   kubeconfig. The target namespace is `status.targetNamespace`, then `spec.targetNamespace`, then
+3. The kubeconfig is checked against the allow-list and the current-context rule in the
+   [Security notes](#security-notes). The check yields the server address of the one cluster the
+   current context names.
+4. The script reads the pod list of the Workload's target namespace with that kubeconfig, at that
+   address. The target namespace is `status.targetNamespace`, then `spec.targetNamespace`, then
    the Workload's name.
 
 Because it goes through the `ProviderConfig`, the same path works for a cluster the plane created
 and for the harness, where the `ProviderConfig` points back at the plane itself.
 
 **What is read per cluster.** From the plane, the `ProviderConfig` and its Secret. From the
-cluster, one `kubectl get pods` per target namespace. Each of these reads is bounded by the
-timeout. The Workloads are walked cluster by cluster, so one target kubeconfig exists at a time.
+cluster, one raw GET of the pod list per target namespace:
+`kubectl get --raw /api/v1/namespaces/<target namespace>/pods`, with the server address passed
+explicitly, the request timeout, and compression disabled. A raw read of one path needs no
+discovery, so kubectl asks a target cluster nothing else and writes no cache for it. Each of these
+reads is bounded by the timeout. The Workloads are walked cluster by cluster, so one target
+kubeconfig exists at a time.
 
 ### Shared target namespaces
 
@@ -229,22 +261,35 @@ header comment is the summary.
   | Entry | Accepted fields |
   |-------|-----------------|
   | per user | `token`, `client-certificate-data`, `client-key-data` |
-  | per cluster | `server` (must be `https://`), `certificate-authority-data`, `tls-server-name` |
+  | per cluster | `server`, `certificate-authority-data`, `tls-server-name` |
   | per context | `cluster`, `user`, `namespace` |
 
   Nothing else is accepted, at the top level either. A kubeconfig with any other field is refused
   and never used for a request; the reasons shown are the `refused:` rows of the table under
   [What the page shows](#what-the-page-shows). The shape of a DigitalOcean kubeconfig (a token, a
-  server and CA data) is inside the list; that has not been checked against a real one.
+  server and CA data; one cluster, one user, one context, `current-context` set) is inside the
+  rules; that has not been checked against a real one.
+- **Every server address is `https://` followed by printable ASCII without blanks.** This holds
+  for every cluster entry of the kubeconfig, not only the one that is used.
+- **The current context decides which entry is used, and it must be unambiguous.** The allow-list
+  covers every entry; this rule pins the one kubectl uses. `current-context` must name exactly one
+  context of the kubeconfig, and that context exactly one of its clusters and exactly one of its
+  users. A kubeconfig without a `current-context`, with a context that names no cluster or a
+  cluster the kubeconfig does not hold, or with a context without a user is refused.
+- **The pods are read from the vetted address.** The server of the cluster the current context
+  names is passed to kubectl explicitly with the request. The pods are never read from an address
+  kubectl would choose itself.
 - **The target kubeconfig is held in a private temporary file.** kubectl needs a kubeconfig as a
-  file. The script writes it with mode 600 into a directory made with `mktemp -d` (mode 700, under
-  `$XDG_RUNTIME_DIR`, else `/dev/shm`, else `$TMPDIR` or `/tmp`). The file is removed as soon as
+  file. The script writes it with mode 600 into a directory made with `mktemp -d` (mode 700). The
+  directory is made under the first of three places that exists and is writable:
+  `$XDG_RUNTIME_DIR`, then `/dev/shm`, then `$TMPDIR` or `/tmp`. The file is removed as soon as
   its cluster was read, and the directory is removed on exit, also after an interrupt.
 - **The Secret is never shown.** It travels from kubectl to that file through a pipe. It is never
   printed, never an argument of a process and never written to the page.
 - **What a cluster can answer is bounded.**
-  - A pod list larger than 20 MiB is not read: the card says "response too large" and the list is
-    deleted without being parsed.
+  - A pod list larger than 20 MiB is not read: the cards of that cluster say "response too large",
+    the list is deleted without being parsed, and the cluster is not asked again in that run.
+    Compression is disabled for the request, so the bytes counted are the bytes received.
   - At most 500 pods are kept and shown per target namespace.
   - At most 64 container statuses are kept per pod.
   - Every string of a pod is cut to 253 characters.
@@ -259,39 +304,51 @@ header comment is the summary.
 - **Failure reasons are fixed sentences.** What kubectl prints on stderr is never shown, on the
   page or in the terminal, because it can carry server addresses and request details, and a target
   cluster chooses part of it.
-- **The clusters are only read.** The only request the script makes to a target cluster is
-  `kubectl get pods`, one per target namespace. Nothing is written to the plane or to a cluster.
+- **The clusters are only read.** The only request the script makes to a target cluster is one
+  GET of the pod list per target namespace
+  (`kubectl get --raw /api/v1/namespaces/<target namespace>/pods`). It is a raw read of one path:
+  kubectl makes no discovery request for it and keeps no cache about a target cluster. Nothing is
+  written to the plane or to a cluster.
 - **The page has no JavaScript and no external asset.** A Content-Security-Policy on the page
   allows inline style only.
 - **The page is private.** It is created with mode 600, and it appears complete or not at all. The
-  default directory is set to mode 700 on every run; a directory given with `--output` is left as
-  it is.
+  default directory is set to mode 700 on every run. A directory given with `--output` that
+  already exists is left as it is; one the script has to create is set to mode 700.
 
 ### Residual risks
 
 - **The kubeconfigs are cluster-admin credentials.** Whoever runs the script reads the kubeconfig
   of every cluster on the plane. Run it as the admin only.
-- **The server address in a kubeconfig Secret is contacted as written.** A user who can write that
-  Secret chooses the host the admin's machine connects to, and that can be an internal address.
-  kubectl follows redirects. The allow-list narrows this to an `https://` address and to a
-  kubeconfig that sets no proxy; it does not stop the connection.
-- **kubectl's own use of memory is not capped by size.** The 20 MiB cap applies to what the script
-  reads from kubectl. What kubectl holds while it receives a response, and the discovery requests
-  it makes before listing, are bounded by the timeout only.
+- **The server address in a kubeconfig Secret is contacted as written.** It is an `https://`
+  address chosen by whoever can write that Secret, and it can be an internal address. The rules
+  above narrow the request to that one address and to a kubeconfig that sets no proxy; they do not
+  stop the connection.
+- **Redirects are followed by kubectl.** An answer from that address can lead kubectl to another
+  host or to plain `http`. The script does not prevent it.
+- **The size cap is on what the script reads, not on what kubectl holds.** The 20 MiB cap counts
+  the bytes as received, with compression disabled. kubectl holds a response in memory while it
+  reads it; that is bounded by the timeout and by the machine's memory, not by the cap.
+- **A response that stalls was not tested.** The timeout is expected to end a request whose body
+  stops after the headers; no test produces that case.
 - **The page lists cluster endpoints and pod names.** Keep it local and out of git. The default
   location is under the git-ignored `.work/`; a path given with `--output` is the admin's to
   protect.
 - **A SIGKILL can leave the temporary directory behind**, with a kubeconfig in it if one was in
   use. It is named `admin-dashboard.XXXXXXXX` under the first of the three places above that
-  exists. Remove it by hand after a kill.
+  exists and is writable. Remove it by hand after a kill.
 
 ## What is proven
 
 **On the native harness.** `hack/native-cluster.sh verify` has five checks for the script, in its
 Workload probe. Four run the script against the harness plane: they prove the path through the
-`ProviderConfig`, the Secret and the allow-list end to end, and one pod row, of a Pod that stays
-`Pending` because the plane has no scheduler. The fifth runs the script's self-test: 13 cases of
-failure and refusal against a stub kubectl with canned fake answers, not against a real cluster.
+`ProviderConfig`, the Secret, the allow-list and the current-context rule end to end, the raw pod
+read at the vetted address, and one pod row, of a Pod that stays `Pending` because the plane has
+no scheduler. The page check passes only when the summary line ends in
+`0 clusters could not be read, 0 pod lists could not be read`. The fifth runs the script's
+self-test: cases of failure and refusal against a stub kubectl with canned fake answers, not
+against a real cluster. The self-test derives its cases from the files of
+`hack/fixtures/admin-dashboard/cases/` (17 cases on 2026-12-06), and it fails when a case file has
+no expectations or expectations have no case file.
 
 What each check asserts is in step 8 of
 [`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The self-test cases
@@ -304,6 +361,9 @@ runs and their results are recorded in the
 
 - **Nothing live.** The script has never been run against the Railway-hosted plane or a real DOKS
   cluster.
+- **The raw pod read against any other API server.** It is proven against the harness plane's own
+  API server only; the self-test's stub answers it from a file.
+- **Redirects and stalled responses.** See [Residual risks](#residual-risks).
 - **A row from a running pod.** The one pod row that was read from a plane is `Pending`. The other
   statuses were rendered from canned data only.
 - **The failure reasons against real failures.** The self-test feeds the script the text a stub

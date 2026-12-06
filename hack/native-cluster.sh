@@ -2062,7 +2062,8 @@ workload_probe() {
   # all on clusterRef local, which is no KubernetesCluster. Reading "the target
   # cluster" here is the script's whole credential path: ProviderConfig local
   # -> Secret local-kubeconfig, key kubeconfig -> a private temporary file ->
-  # `kubectl get pods` in each target namespace of the plane itself. The plane
+  # one raw read of the pod list (`kubectl get --raw`, at the server the
+  # script vetted) in each target namespace of the plane itself. The plane
   # composes no Pod (no Deployment controller runs), so one bare Pod is put
   # into the manifests Workload's target namespace first: with no scheduler it
   # stays Pending, and the page must show its row. Creating it is not a check
@@ -2088,7 +2089,7 @@ workload_probe() {
       if [ "${dash_ok}" = 1 ]; then
         # Only the data-* attributes (the contract stated in the script's
         # render program) and plain text are asserted, never a tag or a class.
-        check "the dashboard page shows namespace ${ns}, Workloads ${xr_m} (manifests), ${xr_h} (hermes) and ${xr_o} (openclaw) under the cluster group local, marked as not a KubernetesCluster of this plane, read the pods of every card through ProviderConfig local (no 'pods unavailable', 0 clusters unread) and shows Pod ${dash_pod} as Pending (at least 1 pod in the totals)" \
+        check "the dashboard page shows namespace ${ns}, Workloads ${xr_m} (manifests), ${xr_h} (hermes) and ${xr_o} (openclaw) under the cluster group local, marked as not a KubernetesCluster of this plane, read the pods of every card through ProviderConfig local (no 'pods unavailable', 0 clusters and 0 pod lists unread) and shows Pod ${dash_pod} as Pending (at least 1 pod in the totals)" \
           bash -c '
             grep -qF "data-namespace=\"$3\"" "$1" || exit 1
             grep -qF "data-workload=\"$4\" data-preset=\"manifests\"" "$1" || exit 1
@@ -2098,7 +2099,7 @@ workload_probe() {
             grep -qF "not a KubernetesCluster of this plane" "$1" || exit 1
             ! grep -qF "pods unavailable" "$1" || exit 1
             grep -qF "data-pod=\"$7\" data-status=\"Pending\"" "$1" || exit 1
-            grep -qE ", [1-9][0-9]* pods?, 0 clusters could not be read\)\$" "$2"' \
+            grep -qE ", [1-9][0-9]* pods?, 0 clusters could not be read, 0 pod lists could not be read\)\$" "$2"' \
           _ "$dash/index.html" "$dash/out.log" "$ns" "$xr_m" "$xr_h" "$xr_o" "$dash_pod"
         # The Secret the script read is the plane's admin kubeconfig. None of
         # its material may reach the page or the script's output, and the
@@ -2118,15 +2119,16 @@ workload_probe() {
       # section still proves what the Workloads' own deletion removes.
       "${k[@]}" -n "$ns_m" delete pod "$dash_pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
       # The script's failure and refusal paths (an unreadable cluster, a
-      # kubeconfig outside the allow-list, a Secret of another namespace, an
-      # oversized or malformed pod list, ...) cannot be produced on this plane.
+      # kubeconfig outside the allow-list or without a usable current context,
+      # a Secret of another namespace, an oversized or malformed pod list, ...)
+      # cannot be produced on this plane.
       # Its self-test runs them against a stub kubectl; it needs no plane and
       # is run here so that it is counted. The harness's kubectl is handed to
       # it for `config view` alone (a file parse), so the allow-list is tested
       # on what this kubectl version prints. Its cases use canned fake data.
-      check "hack/fixtures/admin-dashboard/selftest.sh passes: the dashboard's failure and refusal paths against a stub kubectl (13 cases, each 'ok'; kubeconfig allow-list read from the harness kubectl's config view)" \
+      check "hack/fixtures/admin-dashboard/selftest.sh passes: the dashboard's failure and refusal paths against a stub kubectl (every case 'ok'; kubeconfig allow-list read from the harness kubectl's config view)" \
         bash -c 'SELFTEST_KUBECTL="$1" TMPDIR="$3" "$2" >"$3/selftest.log" 2>&1' _ "$BIN/kubectl" "$dash_selftest" "$dash"
-      [ "${_check_ok}" = 1 ] || grep '^not ok' "$dash/selftest.log" >&2 || true
+      [ "${_check_ok}" = 1 ] || grep -E '^(not ok|selftest:)' "$dash/selftest.log" >&2 || true
       rm -rf "$dash"
     fi
   else

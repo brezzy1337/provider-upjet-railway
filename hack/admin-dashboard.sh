@@ -27,13 +27,16 @@
 #     directory, one cluster at a time, removed after the cluster and on exit;
 #     it is never echoed, never a process argument, never on the page;
 #   - a kubeconfig is used only when `kubectl config view` shows nothing
-#     outside a short allow-list (KUBECONFIG_VET below), and only when its
-#     Secret is in the Workload's own namespace;
-#   - a pod list is capped in size, reduced to the typed fields the page
-#     shows, and capped in number; kubectl's stderr is never forwarded, a
-#     failure is one of a fixed set of reasons;
+#     outside a short allow-list and a current context that names one of its
+#     clusters and one of its users (KUBECONFIG_VET below), and only when its
+#     Secret is in the Workload's own namespace; the request then goes to the
+#     https:// server that was vetted, passed to kubectl explicitly;
+#   - a pod list is one raw read of one API path (no discovery, nothing
+#     cached), capped in size, reduced to the typed fields the page shows, and
+#     capped in number; kubectl's stderr is never forwarded, a failure is one
+#     of a fixed set of reasons;
 #   - every value on the page is stripped of control and format characters and
-#     HTML-escaped; target clusters are only read (`kubectl get pods`).
+#     HTML-escaped; target clusters are only read (one GET of the pod list).
 # Full statement and residual risks: docs/platform/admin-dashboard.md,
 # "Security notes".
 #
@@ -96,13 +99,19 @@ by the users of the plane, so:
   - the Secret must be in the Workload's own namespace;
   - the kubeconfig may hold only: per user, token, client-certificate-data and
     client-key-data; per cluster, server (https://), certificate-authority-data
-    and tls-server-name. Anything else is refused and never used;
+    and tls-server-name; per context, cluster, user and namespace. Anything
+    else is refused and never used;
+  - its current-context must name one of its contexts, and that context one
+    of its clusters and one of its users; the pods are read from that
+    cluster's server and from nowhere else;
   - a pod list larger than 20 MiB is not read ("response too large"), and at
     most 500 pods per target namespace are shown.
 A cluster or namespace that cannot be read shows "pods unavailable: <reason>"
 on its cards and does not end the run; a cluster that is still being
 provisioned shows "cluster not ready yet". Each (cluster, target namespace) is
-read once; Workloads that share a target namespace show the same pods.
+read once; Workloads that share a target namespace show the same pods. The
+summary line ends with the number of clusters and of pod lists (one target
+namespace of a cluster that did answer) that could not be read.
 
 Exit status: 0 when the page was written, 1 when the plane could not be read,
 2 for a usage error. Needs kubectl and jq (1.6 or later is believed to work;
@@ -158,8 +167,8 @@ PLANE=("${KUBECTL}" "--request-timeout=${TIMEOUT}")
 # JSON read so far, so it goes to memory-backed storage when there is some.
 # WORK and OUT_TMP are set before the trap so that cleanup can always run.
 # REASON and REASON_CLASS are how open_cluster and list_pods say why they
-# returned 1.
-WORK="" OUT_TMP="" KCFILE="" REASON="" REASON_CLASS=""
+# returned 1. TARGET_SERVER is the vetted server of the open cluster.
+WORK="" OUT_TMP="" KCFILE="" REASON="" REASON_CLASS="" TARGET_SERVER=""
 cleanup() {
   [ -z "${WORK}" ]    || rm -rf "${WORK}"
   [ -z "${OUT_TMP}" ] || rm -f "${OUT_TMP}"
@@ -193,7 +202,6 @@ KCFILE="${WORK}/target.kubeconfig"
 #   list_key          "<namespace>/<clusterRef>/<target namespace>": one pod
 #                     list; Workloads with the same key share one read.
 read -r -d '' JQ_COMMON <<'JQ' || true
-def obj: if type == "object" then . else {} end;
 def dnslabel: if type == "string" and length <= 63 and test("\\A[a-z0-9]([-a-z0-9]*[a-z0-9])?\\z") then . else "!" end;
 def target_namespace: .status.targetNamespace // .spec.targetNamespace // .metadata.name;
 def cluster_key: "\(.metadata.namespace | dnslabel)/\(.spec.clusterRef.name | dnslabel)";
@@ -220,24 +228,46 @@ JQ
 # requests through another host or skip verifying the server. A deny-list would
 # have to know every such field of every kubectl version, so only the fields
 # needed to reach a cluster with inline credentials are accepted and anything
-# else is refused. Prints one word: ok, or the category that failed (toplevel,
-# cluster, server, user, context), or nothing for a value that is no kubeconfig.
-# A DigitalOcean kubeconfig (token; server and CA data) and the plane's own
-# (inline client certificate and key; server and CA data) pass.
+# else is refused.
+#
+# The allow-list covers every entry; which entry kubectl uses is settled here
+# too, because a kubeconfig that selects none leaves the address to kubectl's
+# defaults. So current-context must name exactly one context, that context
+# exactly one cluster and exactly one user (a context without a user is refused
+# as well: one shape, and no question of what kubectl sends in its place). An
+# address is https:// followed by printable ASCII without a blank, so that it
+# is also safe as one argument.
+#
+# Prints the word ok and, on a second line, the server of the current
+# context's cluster (open_cluster passes it to kubectl explicitly); or the one
+# word of the category that failed (toplevel, cluster, server, user, context,
+# current); or nothing for a value that is no kubeconfig. A DigitalOcean
+# kubeconfig (token; server and CA data) and the plane's own (inline client
+# certificate and key; server and CA data) pass: each has one cluster, one
+# user, one context and current-context set.
 read -r -d '' KUBECONFIG_VET <<'JQ' || true
 def within($allowed): type == "object" and ((keys - $allowed) | length == 0);
 def list($k): (.[$k] // []) | if type == "array" then . else [null] end;
+def name: type == "string" and . != "";
+def named($k; $n): [list($k)[] | select(.name == $n)];
 if type != "object" or (.clusters | type != "array" or length == 0) then empty
 elif (within(["apiVersion", "kind", "preferences", "clusters", "users", "contexts", "current-context"]) | not)
   or ((.preferences // {}) != {}) then "toplevel"
 elif any(list("clusters")[]; (within(["name", "cluster"]) | not)
        or (.cluster | within(["server", "certificate-authority-data", "tls-server-name"]) | not)) then "cluster"
-elif any(.clusters[]; .cluster.server | (type == "string" and startswith("https://")) | not) then "server"
+elif any(.clusters[]; .cluster.server | (type == "string" and test("\\Ahttps://[!-~]+\\z")) | not) then "server"
 elif any(list("users")[]; (within(["name", "user"]) | not)
        or ((.user // {}) | within(["token", "client-certificate-data", "client-key-data"]) | not)) then "user"
 elif any(list("contexts")[]; (within(["name", "context"]) | not)
        or ((.context // {}) | within(["cluster", "user", "namespace"]) | not)) then "context"
-else "ok" end
+else
+  ."current-context" as $cc
+  | (if ($cc | name) then named("contexts"; $cc) else [] end) as $ctx
+  | (if ($ctx | length) == 1 then ($ctx[0].context // {}) else {} end) as $c
+  | (if ($c.cluster | name) then named("clusters"; $c.cluster) else [] end) as $cl
+  | (if ($c.user | name) then named("users"; $c.user) else [] end) as $u
+  | if ($cl | length) == 1 and ($u | length) == 1 then "ok", $cl[0].cluster.server else "current" end
+end
 JQ
 
 # POD_RECORD: what is kept of a pod list, and the only thing of it that is
@@ -291,11 +321,12 @@ collect_plane() {
   done
 }
 
-# close_cluster: the kubeconfig is gone as soon as its cluster was read, and so
-# is what kubectl cached about that cluster.
+# close_cluster: the kubeconfig is gone as soon as its cluster was read, and
+# with it the address that was vetted for it. (kubectl caches nothing about a
+# target cluster: the one read of it is a raw path, which needs no discovery.)
 close_cluster() {
   rm -f "${KCFILE}" "${WORK}/kubeconfig-view.json" "${WORK}/providerconfig.json"
-  rm -rf "${WORK}/cache"
+  TARGET_SERVER=""
 }
 
 # refuse TEXT [CLASS]: the one way open_cluster gives up. The kubeconfig file
@@ -309,11 +340,13 @@ refuse() { close_cluster; REASON="$1"; REASON_CLASS="${2:-refused}"; }
 # checked to be names; never anything kubectl printed, never a value of the
 # kubeconfig) when there is no usable kubeconfig.
 open_cluster() {
-  local ns="$1" cref="$2" pc="${WORK}/providerconfig.json" err="${WORK}/kubectl.err" pcv=() sns sname skey verdict
-  REASON="" REASON_CLASS=""
+  local ns="$1" cref="$2" pc="${WORK}/providerconfig.json" err="${WORK}/kubectl.err" pcv=() vet=() sns sname skey
+  REASON="" REASON_CLASS="" TARGET_SERVER=""
   [ -z "${FIXTURES}" ] || return 0
+  # "Absent" is the API server's own NotFound and nothing else: any other
+  # failure of a plane read is a failed read.
   if ! "${PLANE[@]}" get providerconfigs.kubernetes.m.crossplane.io "--namespace=${ns}" "${cref}" -o json >"${pc}" 2>"${err}" </dev/null; then
-    if grep -qi 'not found' "${err}"; then refuse "ProviderConfig ${cref} (kubernetes.m.crossplane.io) not found in namespace ${ns}" absent
+    if grep -qF '(NotFound)' "${err}"; then refuse "ProviderConfig ${cref} (kubernetes.m.crossplane.io) not found in namespace ${ns}" absent
     else refuse "ProviderConfig ${cref} could not be read from the plane"; fi
     return 1
   fi
@@ -345,7 +378,7 @@ open_cluster() {
   rm -f "${KCFILE}"
   if ! "${PLANE[@]}" get secret "--namespace=${sns}" "${sname}" -o json 2>"${err}" </dev/null \
       | jq -j --arg k "${skey}" '(.data[$k] // "") | @base64d' >"${KCFILE}" 2>/dev/null; then
-    if grep -qi 'not found' "${err}"; then refuse "kubeconfig Secret ${sns}/${sname} not found" absent
+    if grep -qF '(NotFound)' "${err}"; then refuse "kubeconfig Secret ${sns}/${sname} not found" absent
     else refuse "kubeconfig Secret ${sns}/${sname} could not be read"; fi
     return 1
   fi
@@ -355,13 +388,23 @@ open_cluster() {
   fi
   # The kubeconfig is untrusted and kubectl obeys it: vet its structure against
   # the allow-list before any request is made with it (KUBECONFIG_VET above).
-  # `config view` only parses the file; it contacts nothing.
-  verdict=""
+  # `config view` only parses the file; it contacts nothing. The verdict comes
+  # with the server of the cluster the current context names. list_pods passes
+  # that address to kubectl itself, so the request goes there whatever kubectl
+  # would resolve; it is checked once more here because it becomes an argument.
   if "${KUBECTL}" --kubeconfig "${KCFILE}" config view -o json >"${WORK}/kubeconfig-view.json" 2>/dev/null </dev/null; then
-    verdict="$(jq -r "${KUBECONFIG_VET}" "${WORK}/kubeconfig-view.json" 2>/dev/null)" || verdict=""
+    mapfile -t vet < <(jq -r "${KUBECONFIG_VET}" "${WORK}/kubeconfig-view.json" 2>/dev/null || true)
   fi
-  case "${verdict}" in
-    ok)       return 0 ;;
+  if [ "${vet[0]:-}" = ok ]; then
+    case "${vet[1]:-}" in
+      *[[:space:][:cntrl:]]*) vet=(server) ;;
+      https://?*)             [ "${#vet[@]}" = 2 ] || vet=(server) ;;
+      *)                      vet=(server) ;;
+    esac
+  fi
+  case "${vet[0]:-}" in
+    ok)       TARGET_SERVER="${vet[1]}"; return 0 ;;
+    current)  refuse "refused: the kubeconfig has no current context that names one of its clusters and one of its users" ;;
     cluster)  refuse "refused: the kubeconfig has a cluster field outside the allow-list (server, certificate-authority-data, tls-server-name)" ;;
     server)   refuse "refused: the server of the kubeconfig is not an https:// address" ;;
     user)     refuse "refused: the kubeconfig has a user field outside the allow-list (token, client-certificate-data, client-key-data)" ;;
@@ -392,12 +435,17 @@ kubectl_failure() {
 }
 
 # list_pods KEY TARGETNS OUT: the pod list of TARGETNS on the open cluster into
-# OUT (KEY is the list key, which names the list in fixture mode). Read-only,
-# one request (--chunk-size=0: no follow-up requests the cluster could string
-# out), bounded in time by TIMEOUT and in size by POD_LIST_MAX_BYTES: the
-# output goes through `head -c`, so at most that much plus one byte is ever
-# written, and a list that reached the cap is deleted, never parsed. kubectl's
-# stderr is capped the same way. Returns 1 with REASON and REASON_CLASS set.
+# OUT (KEY is the list key, which names the list in fixture mode). Read-only
+# and one request: a raw GET of the namespace's pod list (a PodList, .items),
+# so kubectl asks the cluster nothing else (no discovery) and writes no cache.
+# TARGETNS is a DNS label (collect_pods passes nothing else), so the path is
+# fixed text around it. The request goes to TARGET_SERVER, the address
+# open_cluster vetted, not to whatever kubectl would resolve. It is bounded in
+# time by TIMEOUT and in size by POD_LIST_MAX_BYTES: compression is off, so
+# the bytes counted are the bytes received, and the output goes through
+# `head -c`, so at most the cap plus one byte is ever written, and a list that
+# reached the cap is deleted, never parsed. kubectl's stderr is capped the
+# same way. Returns 1 with REASON and REASON_CLASS set.
 list_pods() {
   local key="$1" tns="$2" out="$3" err="${WORK}/kubectl.err" rc=0
   REASON="" REASON_CLASS=""
@@ -408,9 +456,15 @@ list_pods() {
     REASON_CLASS=cluster
     return 1
   fi
-  { "${KUBECTL}" --kubeconfig "${KCFILE}" --cache-dir "${WORK}/cache" "--request-timeout=${TIMEOUT}" \
-      get pods "--namespace=${tns}" --chunk-size=0 -o json 2>&3 </dev/null \
+  if [ -z "${TARGET_SERVER}" ]; then
+    REASON="the cluster has no vetted address"; REASON_CLASS=cluster; return 1
+  fi
+  { "${KUBECTL}" --kubeconfig "${KCFILE}" "--server=${TARGET_SERVER}" "--request-timeout=${TIMEOUT}" --disable-compression \
+      get --raw "/api/v1/namespaces/${tns}/pods" 2>&3 </dev/null \
       | head -c "$((POD_LIST_MAX_BYTES + 1))" >"${out}"; } 3>&1 | head -c "${KUBECTL_ERR_MAX_BYTES}" >"${err}" || rc=1
+  # A whole-cluster failure on purpose: a cluster that answers one namespace
+  # with more than the cap is not asked again in this run, so the cap is not
+  # downloaded once per namespace from a cluster that misbehaves.
   if [ "$(wc -c <"${out}")" -gt "${POD_LIST_MAX_BYTES}" ]; then
     rm -f "${out}"; REASON="response too large"; REASON_CLASS=cluster; return 1
   fi
@@ -566,15 +620,20 @@ def pod_class: pod_status as $s
 | ($recs | map(select(.scope == "cluster") | {key: .key, value: .}) | from_entries) as $cluster_recs
 | ($recs | map(select(.scope == "list") | {key: .key, value: .}) | from_entries) as $list_recs
 | ([$cs[], $ws[] | .metadata.namespace] | unique) as $namespaces
-# Pods and unread clusters are counted over what was read, once each, not per
-# card: Workloads that share a target namespace share its pods.
+# Pods, unread clusters and unread pod lists are counted over what was read,
+# once each, not per card: Workloads that share a target namespace share its
+# pods. An unread pod list is one target namespace of a cluster that did
+# answer (Forbidden there, say); it is counted so that "0 clusters could not
+# be read" alone never passes for "everything was read".
 | ([$recs[] | select(.scope == "list" and .pods != null) | (.pods | length) + .more] | add // 0) as $npods
 | ([$recs[] | select(.scope == "cluster" and .state == "error")] | length) as $nunread
+| ([$recs[] | select(.scope == "list" and .pods == null)] | length) as $nlists
 
 | def plural($n; $one; $many): "\($n) \(if $n == 1 then $one else $many end)";
   def totals: "\(plural($namespaces | length; "namespace"; "namespaces")), \(plural($cs | length; "cluster"; "clusters")), "
     + "\(plural($ws | length; "workload"; "workloads")), \(plural($npods; "pod"; "pods")), "
-    + "\(plural($nunread; "cluster"; "clusters")) could not be read";
+    + "\(plural($nunread; "cluster"; "clusters")) could not be read, "
+    + "\(plural($nlists; "pod list"; "pod lists")) could not be read";
   def fixture_mark: "FIXTURE DATA, NOT THE PLANE";
 
   def pod_row: pod_status as $s

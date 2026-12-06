@@ -350,10 +350,14 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       `KubernetesCluster`). It must not hold "pods unavailable": for every card the script
       resolved `ProviderConfig` `local` to the Secret `local-kubeconfig`, key `kubeconfig`
       (same namespace, and a kubeconfig inside the script's allow-list: inline client
-      certificate and key, an `https://` server, inline CA data), wrote it to a private
-      temporary file and listed the pods of the card's target namespace with it, here on the
-      plane itself. It must hold `data-pod="probe-dashboard-pod" data-status="Pending"`, and the
-      script's totals line must end in at least 1 pod and `0 clusters could not be read)`.
+      certificate and key, an `https://` server, inline CA data, and a `current-context` that
+      names its one cluster and its one user), wrote it to a private temporary file and read
+      the pod list of the card's target namespace with it, here on the plane itself: one raw
+      read (`kubectl get --raw /api/v1/namespaces/<target namespace>/pods`) at the server the
+      script vetted. It must hold `data-pod="probe-dashboard-pod" data-status="Pending"`, and
+      the script's totals line must end in at least 1 pod and `0 clusters could not be read, 0
+      pod lists could not be read)`: both counts, so that a namespace that alone could not be
+      read (`Forbidden`, say) fails the check as an unread cluster does.
    3. Neither the page nor what the script printed may contain `client-key-data`,
       `client-certificate-data`, `BEGIN ` or `token:` (the Secret it read is the plane's admin
       kubeconfig), and the `XDG_RUNTIME_DIR` directory must be empty again, so the script
@@ -361,20 +365,27 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    4. The page must have mode 600.
    5. `hack/fixtures/admin-dashboard/selftest.sh` must exit 0, whether or not check 1 passed.
       It needs no plane: it runs the script against a stub kubectl with canned fake answers,
-      once per case (13 cases: `Unauthorized`, a timeout, four kubeconfigs outside the
-      allow-list, a Secret in another namespace, a missing key, an oversized and a malformed pod
-      list, `Forbidden` on one of two namespaces, a shared target namespace, a cluster that is
-      not Ready), and is run inside `verify` so that it is counted. The harness's kubectl is
-      handed to it for `kubectl config view` alone, which only parses a file, so the allow-list
-      is tested on what that kubectl version prints. After a FAIL its `not ok` lines go to
-      stderr. The cases and what each asserts are in `hack/fixtures/admin-dashboard/README.md`.
+      once per case. The cases are the files of `hack/fixtures/admin-dashboard/cases/`, and the
+      check requires every one of them `ok` (its name gives no number; a case file without
+      expectations, or expectations without a file, fails the self-test). They cover
+      `Unauthorized`, a timeout, kubeconfigs outside the allow-list, kubeconfigs whose current
+      context does not name one of their clusters and one of their users, a Secret in another
+      namespace, a missing key, an oversized and a malformed pod list, `Forbidden` on one of two
+      namespaces, a shared target namespace and a cluster that is not Ready. It is run inside
+      `verify` so that it is counted. The harness's kubectl is handed to it for `kubectl config
+      view` alone, which only parses a file, so the allow-list is tested on what that kubectl
+      version prints. After a FAIL its `not ok` lines and its count line go to stderr. The
+      cases and what each asserts are in `hack/fixtures/admin-dashboard/README.md`.
 
    Checks 1 to 4 were added on 2026-12-06 and run on the harness plane that day, with the
    documented fake tokens: all four passed, in a run of 237 PASS, 0 FAIL, 2 SKIP for the whole of
    `verify` (the two skips are the opt-in live round trips). That run was before the Pod, the pod
    row in check 2 and check 5 existed; the self-test alone was run by hand on 2026-12-06 (13 of
    13 `ok`, jq 1.8.2, with kubectl 1.35.8 and 1.37.2 for `config view`). A harness run with all
-   five checks followed the same day: 238 PASS, 0 FAIL, 2 SKIP. The harness's target cluster is the plane itself, which
+   five checks followed the same day: 238 PASS, 0 FAIL, 2 SKIP. Those runs were before the raw
+   pod read, the current-context rule, the pod-list count in check 2 and the four cases added
+   to the self-test (17 cases, all `ok` by hand on 2026-12-06 with the same jq and kubectl
+   versions); a harness run with them followed that day: 238 PASS, 0 FAIL, 2 SKIP. The harness's target cluster is the plane itself, which
    has no scheduler and no kubelet, so a run proves the ProviderConfig, Secret and kubeconfig
    path, an answered pod list and the row of one `Pending` Pod, not a running pod from a real
    cluster.
