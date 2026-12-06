@@ -63,8 +63,8 @@ flowchart LR
    cluster in `spec.clusterRef` and
    a `spec.preset`: `hermes` for an agent with its own tight schema, `openclaw` for an OpenClaw
    Gateway (PR #30, merged on 2026-12-06 as `6260da7` and deployed to Railway the same day;
-   proven live on DOKS on 2026-12-05, without a model call), or `helm` and `manifests` for anything else. One Composition branches on the
-   preset and renders provider-kubernetes `Object`s and provider-helm `Release`s pointed at the
+   proven live on DOKS on 2026-12-05, without a model call), or `helm` and `manifests` for
+   anything else. One Composition branches on the preset and renders provider-kubernetes `Object`s and provider-helm `Release`s pointed at the
    per-cluster `ProviderConfig`s the `KubernetesCluster` composes from that kubeconfig Secret, so
    the Deployment, PersistentVolumeClaim, Service and Ingress, or the chart or manifests, land
    inside the cluster. Nothing in this step goes through
