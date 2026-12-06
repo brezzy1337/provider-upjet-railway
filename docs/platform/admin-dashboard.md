@@ -13,9 +13,12 @@ created. It is not a kind either; it only reads the two product APIs that the
 are the other half of the same monitoring aid, and the cluster and Workload fields on the page
 mirror those columns.
 
-**Proof status.** The script is proven on the native harness and by its own self-test against a
-stub kubectl. It has never been run against the Railway-hosted plane or a real DOKS cluster. See
-[What is proven](#what-is-proven); whether it is merged is on the [roadmap](../roadmap.md).
+**Proof status.** The script was merged on 2026-12-06 as `d0b4f68`
+([PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34)). It is proven on the
+native harness and by its own self-test against a stub kubectl. It was run once against the
+Railway-hosted plane, on 2026-12-06, when that plane held no cluster and no Workload: the result
+was the empty page. It has never been run against a real DOKS cluster. See
+[What is proven](#what-is-proven).
 
 ## Requirements
 
@@ -363,10 +366,19 @@ and what the rendering fixtures must show are in
 runs and their results are recorded in the
 [2026-12-06 report](../reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script).
 
+**On the Railway-hosted plane, once, empty.** On 2026-12-06, after `main` `d0b4f68` was deployed
+(deployment `21e070ea`), the script was run against the live plane with the external admin
+kubeconfig. The plane held no `KubernetesCluster` and no `Workload`. The script exited with
+status 0, wrote the page with mode 600 and printed the summary "0 namespaces, 0 clusters,
+0 workloads, 0 pods, 0 clusters could not be read, 0 pod lists could not be read". This shows
+the script reading the live plane and writing the empty page; it says nothing about target
+clusters. The run is recorded in the
+[2026-12-06 report](../reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back).
+
 **Not proven:**
 
-- **Nothing live.** The script has never been run against the Railway-hosted plane or a real DOKS
-  cluster.
+- **Nothing against a real cluster.** The script has never been run against a real DOKS cluster:
+  no cluster row, no Workload card and no pod was read through the Railway-hosted plane.
 - **The raw pod read against any other API server.** It is proven against the harness plane's own
   API server only; the self-test's stub answers it from a file.
 - **Redirects and stalled responses.** See [Residual risks](#residual-risks).

@@ -575,9 +575,12 @@ column of its own: readiness is Crossplane's `READY` and `SYNCED`.
 
 **Proof status.** Merged on 2026-12-06
 ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and proven on the native
-harness only: the generated CRD lists the columns in this order, and `kubectl get` on a
-`manifests` Workload prints the default table. It is not in the image deployed to Railway yet, and the columns have not been seen on a
-live cluster. Where kubectl places the wide-only columns relative to each other was not observed.
+harness: the generated CRD lists the columns in this order, and `kubectl get` on a
+`manifests` Workload prints the default table. The columns were deployed to Railway on 2026-12-06
+(deployment `21e070ea`), and the live plane was read back: the CRD serves them in this order. The
+live plane held no `Workload` then, so the columns have not been seen there with the values of a
+real cluster. Where kubectl places the wide-only columns relative to each other in a printed table
+was not observed.
 
 ## Publishing the endpoint
 

@@ -128,11 +128,13 @@ column of its own: readiness is Crossplane's `READY` and `SYNCED`.
 
 **Proof status.** The columns and `status.version` were merged on 2026-12-06
 ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and are proven on the
-native harness only, with a fake token and a fake observed version: the generated CRD lists the
+native harness, with a fake token and a fake observed version: the generated CRD lists the
 columns in this order, `kubectl get` prints the default table, and `status.version` follows the
-observed version. This is not in the image deployed to Railway yet, and the columns have not
-been seen on a live cluster. Where kubectl places the wide-only columns relative to each other was
-not observed.
+observed version. They were deployed to Railway on 2026-12-06 (deployment `21e070ea`), and the
+live plane was read back: the CRD serves the columns in this order, and `status.version` is in its
+schema. The live plane held no `KubernetesCluster` then, so the columns have not been seen there
+with the values of a real cluster. Where kubectl places the wide-only columns relative to each
+other in a printed table was not observed.
 
 ## Credentials
 
