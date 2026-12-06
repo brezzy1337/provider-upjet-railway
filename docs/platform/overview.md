@@ -21,12 +21,14 @@ the plane again ([2026-12-05 report](../reports/2026-12-05.md)). What DigitalOce
 after the delete was not checked by the session. The run found two bugs in the Compositions. The
 fixes were applied to the live plane by hand for the proof. They were then merged as `9153a8d`
 (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`), so a plane booted from the
-image has them. No cluster or Workload has been created since that deploy.
+image has them. No hermes Workload has been created since that deploy. The openclaw run that day
+created two clusters through that plane; its `helm` and `openclaw` Workloads used the PR #30
+branch's `Workload` XRD and Composition, loaded by hand.
 Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
 harness only, with fake tokens: nothing has been written to Railway from a `Workload`. The
-`openclaw` preset (in PR #30, open and not merged on 2026-12-05) was proven live on DOKS on
-2026-12-05, from the branch's build: start-up, the endpoint and the Control UI page, with no
-model call ([What is proven for openclaw](workload.md#what-is-proven-for-openclaw)). Not proven
+`openclaw` preset (PR #30, open and not merged on 2026-12-05) was proven live on DOKS on
+2026-12-05 (no model call); see
+[What is proven for openclaw](workload.md#what-is-proven-for-openclaw). Not proven
 live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a real
 model call by an agent. Each page says what was and was not proven for its kind.
 
@@ -35,7 +37,7 @@ model call by an agent. Each page says what was and was not proven for its kind.
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
 | [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset is in PR #30 (open, not merged on 2026-12-05) | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` live on 2026-12-05 from the PR #30 branch: `Ready=True`, the endpoint over HTTPS and the Control UI page, no model call ([what is proven](workload.md#what-is-proven-for-openclaw)) |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset is in PR #30, open and not merged on 2026-12-05 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` proven live on DOKS on 2026-12-05 (no model call); see [what is proven](workload.md#what-is-proven-for-openclaw) |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the

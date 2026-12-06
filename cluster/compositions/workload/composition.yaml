@@ -601,7 +601,8 @@ spec:
           {{- $endpoint = printf "http://%s.%s.svc:18789" $name $ns }}
           {{- end }}
           {{- /* openclaw.json is OpenClaw's own Kubernetes config with three
-                 changes (the third, trustedProxies, is explained above). bind is "lan", not "loopback": the Gateway is reached
+                 changes (the third, trustedProxies, is explained above). bind is
+                 "lan", not "loopback": the Gateway is reached
                  through the Service, not a port-forward. With a host, the
                  endpoint (https://<host>) is the one origin the Control UI may
                  be opened from. Built as a dict and rendered with toPrettyJson,

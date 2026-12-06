@@ -155,7 +155,7 @@ kubectl delete kubernetescluster hermes-dev -n platform
   returns at once while the Workload's objects are still being removed in the background, so a
   finished command is not the signal. Wait until the composed objects are gone
   ([Workload, Deleting](workload.md#deleting) has the commands); on 2026-12-05 that took about 70
-  to 90 seconds for two Workloads. The safe order is: delete the Workloads, wait until no composed
+  to 90 seconds for two Workloads. The order that left nothing behind on 2026-12-05 is: delete the Workloads, wait until no composed
   `Object` or `Release` is left and the cluster shows no Service of type `LoadBalancer` and no
   volume, then delete the cluster. On a second run on 2026-12-05 a cluster deleted right after its
   Workloads outran that cleanup: three `Object`s were left with a deletion timestamp and cleared

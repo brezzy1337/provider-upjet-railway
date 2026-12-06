@@ -338,22 +338,28 @@ spec:
                   trustedProxies:
                     type: array
                     description: >-
-                      Addresses or CIDR ranges of the ingress controller's pods, written to
+                      Address ranges (CIDR) that hold the ingress controller's pods, written to
                       gateway.trustedProxies in openclaw.json. Required when host is set (a CEL
                       rule): requests through an Ingress carry forwarded-client headers, and the
                       Gateway answers 403 "Proxy client attribution is required" to such requests
                       from a proxy it does not trust (seen on DOKS on 2026-12-05). Keep it narrow:
-                      a listed proxy may state who the client is. The cluster's pod range works
-                      (on DigitalOcean, the cluster subnet) and trusts every pod in the cluster; a
-                      range that holds only the ingress controller is better where the cluster
-                      has one. Fixed at creation, like host. Allowed and ignored without host.
+                      a pod in a listed range can forge the client address the Gateway sees, and
+                      the gateway token is then the only gate. Use a range that stays valid when
+                      the ingress controller's pods are replaced (its node pool or pod subnet;
+                      the cluster's pod range works and trusts every pod in the cluster), not a
+                      single pod address, which changes on a restart. Fixed at creation, like
+                      host, also when set without host: a stale list is repaired only by
+                      recreating the Workload, which deletes its state volume claim. The pattern
+                      is a shape check, not an address check; it refuses catch-all ranges (an
+                      IPv4 prefix shorter than /8, an IPv6 prefix shorter than /16). Allowed and
+                      ignored without host.
                     minItems: 1
                     maxItems: 8
                     x-kubernetes-list-type: set
                     items:
                       type: string
                       maxLength: 49
-                      pattern: '^(([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?|[0-9a-fA-F]*:[0-9a-fA-F:]*(/[0-9]{1,3})?)$'
+                      pattern: '^(([0-9]{1,3}\.){3}[0-9]{1,3}(/([89]|[12][0-9]|3[0-2]))?|[0-9a-fA-F]*:[0-9a-fA-F:]*(/(1[6-9]|[2-9][0-9]|1[01][0-9]|12[0-8]))?)$'
                   resources:
                     type: object
                     description: >-

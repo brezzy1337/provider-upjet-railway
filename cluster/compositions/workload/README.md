@@ -61,7 +61,7 @@ verify` applies the same directory.
 | `host`             | string | no       | unset                                        | Ingress host. No Ingress is rendered when unset. Requires `tlsSecretName` and `trustedProxies` (two CEL rules), so the endpoint built from it is always `https://<host>`. Fixed at creation: it cannot be set, changed or removed on an existing `Workload` (the reasons are in [The openclaw preset](#the-openclaw-preset)). Same restriction as `hermes.host`: a DNS-1123 subdomain of at most 253 characters. |
 | `ingressClassName` | string | no       | `nginx`                                      | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                       |
 | `tlsSecretName`    | string | with `host` | unset                                     | As `hermes.tlsSecretName`: a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand. Required when `host` is set (a CEL rule); the Ingress gets `spec.tls` and `status.endpoint` is `https://<host>`. Allowed and ignored without `host`. DNS-1123 label. |
-| `trustedProxies`   | array of strings | with `host` | unset                           | The addresses or CIDR ranges of the ingress controller's pods, written to `gateway.trustedProxies` in `openclaw.json`. 1 to 8 entries, each an IPv4 or IPv6 address or CIDR of at most 49 characters, no duplicates. Required when `host` is set (a CEL rule) and fixed at creation, like `host`. Allowed and ignored without `host`. The cluster's pod range works (on DigitalOcean, the cluster subnet) but trusts every pod in the cluster; a range that holds only the ingress controller is better where the cluster has one (see [The openclaw preset](#the-openclaw-preset)). |
+| `trustedProxies`   | array of strings | with `host` | unset                           | The address ranges that hold the ingress controller's pods, written to `gateway.trustedProxies` in `openclaw.json`. 1 to 8 entries of at most 49 characters, no duplicates. Each is shaped like an IPv4 or IPv6 address or CIDR range; the pattern is a shape check, not an address check. Catch-all ranges are refused (an IPv4 prefix shorter than /8, an IPv6 prefix shorter than /16, so `0.0.0.0/0` and `::/0`). List a range that stays valid when the ingress controller's pods are replaced, not a single pod address. Required when `host` is set (a CEL rule) and fixed at creation, like `host`: a stale list is repaired only by recreating the `Workload`, which deletes the volume claim. Allowed and ignored without `host`. The cluster's pod range works (on DigitalOcean, the cluster subnet) but trusts every pod in the cluster; a range that holds only the ingress controller is better where the cluster has one (see [The openclaw preset](#the-openclaw-preset)). |
 | `resources.cpu`    | string | no       | unset: request `250m`, limit `1`             | CPU of the `gateway` container. A value set here is both request and limit, as in `hermes`. Unset, the Composition takes OpenClaw's own request and limit. The schema has no default for it.              |
 | `resources.memory` | string | no       | unset: request `512Mi`, limit `2Gi`          | Memory of the `gateway` container. Same rule. The node needs about 3 GiB allocatable (see "Sizing" in [The openclaw preset](#the-openclaw-preset)).                                                      |
 
@@ -301,11 +301,22 @@ The Composition differs from OpenClaw's manifest in these points, and in no othe
   carry forwarded-client headers, and the Gateway refuses them from a proxy it does not trust.
   Seen on the live run without the list: `/healthz` answered 200, but `/readyz`, `/` and the
   WebSocket upgrade answered 403 `Proxy client attribution is required. Configure
-  gateway.trustedProxies narrowly ...`. A listed proxy may state who the client is, so keep the
-  list narrow. The run used the cluster's pod range (`10.150.0.0/16`, the DOKS cluster subnet).
-  That works, and it trusts every pod in that cluster; a range that holds only the ingress
-  controller is better where the cluster has one. The template repeats the rule with a `fail`.
-  Without `host` the list is allowed, ignored and not written.
+  gateway.trustedProxies narrowly ...`. Each value is shaped like an IPv4 or IPv6 address or CIDR
+  range. The pattern is a shape check, not an address check: `999.1.1.1` passes, and an
+  IPv4-mapped IPv6 address is refused. Catch-all ranges are refused: an IPv4 prefix shorter than
+  /8 and an IPv6 prefix shorter than /16, so `0.0.0.0/0` and `::/0`. Keep the list narrow. A pod
+  in a trusted range can forge the client address the Gateway sees. That touches rate limits,
+  audit logs and any exception the Gateway makes for local clients. Whether OpenClaw relaxes
+  token or pairing checks for clients it treats as local was not checked. Such a pod can also
+  reach the Service on port 18789 directly. The gateway token is then the only gate. A
+  NetworkPolicy that admits only the ingress controller is recommended; the Composition does not
+  render one. List a range that stays valid when the ingress controller's pods are replaced (its
+  node pool or pod subnet), not a single pod address, which changes on a restart. The list is
+  fixed at creation: a stale list is repaired only by recreating the `Workload`, which deletes
+  the volume claim. The run used the cluster's pod range (`10.150.0.0/16`, the DOKS cluster
+  subnet). That works, and it trusts every pod in that cluster; a range that holds only the
+  ingress controller is better where the cluster has one. The template repeats the rule with a
+  `fail`. Without `host` the list is allowed, ignored and not written.
 - **State directory.** The Gateway gets a child directory of the state volume, not its root. The
   init container mounts the volume at `/state-volume`, creates `/state-volume/home` with mode
   0700, owned by UID 1000, and seeds the two files there. The `gateway` container mounts the
@@ -315,7 +326,9 @@ The Composition differs from OpenClaw's manifest in these points, and in no othe
   root: `No safe OpenClaw temp root is available ... Temp workspace ancestor
   "/home/node/.openclaw" is group/world writable without sticky protection`, and the pod went
   into CrashLoopBackOff. With the child directory it is `drwx------ node node` and the pod
-  started with 0 restarts.
+  started with 0 restarts. A `Workload` created before this fix keeps its files at the volume
+  root, which the Gateway no longer reads. No migration is provided, because no such `Workload`
+  exists outside the harness and the proof of 2026-12-05. Recreate it.
 - **Credentials.** The gateway token and the provider keys come from the copied env Secret with
   `envFrom`. OpenClaw's manifest names five keys one by one with `secretKeyRef`, and its token
   reference is not optional, so there a missing token keeps the pod from starting. Here a Secret
@@ -365,9 +378,12 @@ are set at creation or never: the two transition rules on `spec.openclaw` refuse
 sets, changes or removes either (the messages are with the rules under
 [API contract](#api-contract)). "Fixed at creation" holds while the preset stays `openclaw`.
 Switching the preset away and back is a recreate of the workload's objects, including the volume
-claim, and is not guarded. Recreating the `Workload` deletes the PersistentVolumeClaim with it.
+claim, and is not guarded. After such a switch, `status.endpoint` and the Ingress follow the new
+spec, while a surviving volume would keep the old allowed origin and proxy list (not run).
+Recreating the `Workload` deletes the PersistentVolumeClaim with it.
 On the live run, with the `do-block-storage` class, deleting the `Workload` removed the volume
-from the cluster; another StorageClass's reclaim policy may keep it (not run). `tlsSecretName`
+from the cluster (DigitalOcean's side was not read); another StorageClass's reclaim policy may
+keep it (not run). `tlsSecretName`
 can change while `host` is set (the
 origin stays `https://<host>`) but cannot be removed. As background: OpenClaw's own reseed is to
 delete `openclaw.json` on the volume and restart the pod, which drops what OpenClaw wrote to the
@@ -386,7 +402,8 @@ The probes use `/readyz` and `/healthz` as OpenClaw's manifest does. The JSON an
 `nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and
 `nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"`. The need comes from a third-party guide
 and is unverified: on the live run a WebSocket upgrade through ingress-nginx returned 101 with
-the annotations in place, and nothing was tried without them or over a long connection. An
+the annotations in place, and nothing was tried without them or over a long connection. The
+upgrade returned 101 with and without a bearer header, so it says nothing about the token. An
 ingress controller of another class ignores both annotations.
 
 **Resources.** Unset, the `gateway` container requests 250m CPU and 512Mi memory under a limit of
@@ -404,8 +421,10 @@ DigitalOcean size is too small. Seen on the live run:
   used of 2 GiB).
 
 The defaults are unchanged: request 512Mi and limit 2Gi, as OpenClaw's manifest has them. The
-request is well under what the Gateway used, so the scheduler can place the pod on a node that
-cannot hold it. Whether to raise the defaults is an open question.
+request is well under what the Gateway used, so the scheduler is expected to accept a node that
+cannot hold the pod. That is expected behaviour, not something the run showed: only the eviction
+above was observed. Raising the default memory request to 1Gi (limit kept at 2Gi) is recommended
+by the review of PR #30 and left to the user.
 
 **Publishing.** `spec.publish` is not allowed with `openclaw`. The CEL rule admits it only with
 `spec.hermes`, and the Composition refuses any other preset as well.
@@ -772,7 +791,7 @@ spec:
     host: openclaw.example.com
     tlsSecretName: openclaw-dev-tls   # required with host; endpoint: https://openclaw.example.com
     trustedProxies:                   # required with host
-    - 10.244.0.0/16                   # example: your ingress controller's pod addresses or range
+    - 10.244.0.0/16                   # example: a range that holds your ingress controller's pods
     # image, volumeSize, ingressClassName and resources take their defaults;
     # targetNamespace defaults to openclaw-dev. host and trustedProxies are fixed
     # at creation: they cannot be set, changed or removed later (see "The
@@ -860,6 +879,9 @@ OpenClaw's own Kubernetes manifests and install pages.
   fixes of the live run are covered as well: the rule that requires `trustedProxies` with `host`,
   the transition rule that fixes the list, an empty `image` refused, `gateway.trustedProxies` in
   `openclaw.json`, and the state volume's two mounts with the init script's `home` preparation.
+  The refusal of catch-all ranges by the `trustedProxies` pattern is not an automated harness
+  case: it was tried by hand on the harness plane on 2026-12-05 (a `/0` refused, a `/16`
+  admitted).
   Not asserted: the probes, the whole init script, the template's three `fail`s (not reachable
   through an admitted Workload) and most explicit-field overrides (listed in the
   [fixtures README](../../../hack/fixtures/workload/README.md)). The harness result for this
@@ -868,8 +890,9 @@ OpenClaw's own Kubernetes manifests and install pages.
   Kubernetes 1.37.2, one `s-2vcpu-4gb` node, the default image
   `ghcr.io/openclaw/openclaw:2026.11.10-slim`, ingress-nginx chart 4.13.0 installed through a
   `helm` Workload, a self-signed certificate, a generated gateway token and a placeholder
-  provider key. It ran on a branch build loaded onto the plane by hand, before PR #30 merged, so
-  not on an image built from `main`. The run produced three fixes (the state subdirectory,
+  provider key. It ran on a branch build loaded onto the plane by hand (PR #30, open and not
+  merged on 2026-12-05), so not on an image built from `main`.
+  The run produced three fixes (the state subdirectory,
   `trustedProxies`, `minLength` on `image`; see [The openclaw preset](#the-openclaw-preset)).
   With the final template, the `Workload` was created fresh through the plane with no hand edits,
   and this was seen:
@@ -880,12 +903,14 @@ OpenClaw's own Kubernetes manifests and install pages.
     filesystem and 0 restarts.
   - `https://<host>/healthz` and `/readyz` returned 200, and `/` served the Control UI page
     ("OpenClaw Control").
-  - A WebSocket upgrade through ingress-nginx returned 101.
+  - A WebSocket upgrade through ingress-nginx returned 101, with and without a bearer header, so
+    it says nothing about the token.
   - Plain HTTP redirected to HTTPS (308, ingress-nginx's default).
   - The seeded `openclaw.json` held `bind: lan`, the allowed origin and the trusted proxies.
   - After the pod was deleted, the new pod was ready in 50 seconds and a file written to the
     workspace was still there.
-  - Deleting the `Workload` removed its objects, the namespace and the volume from the cluster.
+  - Deleting the `Workload` removed its objects, the namespace and the volume from the cluster
+    (DigitalOcean's side was not read).
 - **The openclaw preset, live, not proven**: a model call (the provider key was a placeholder);
   that the gateway token is enforced on the WebSocket protocol (only the upgrade was tried); the
   Control UI in a browser; the variant without `host` on a real cluster; a second ingress
@@ -942,7 +967,9 @@ timings and error strings in the report of
   answered 308 to the `https` URL. No model call was made (the model key was a placeholder). The
   fix has since been merged as `9153a8d` (PR #28) and deployed on 2026-12-05 (deployment
   `b90be3d3`); the Composition the plane loaded from the image was read back with the five
-  capabilities, and no Workload has been created from it.
+  capabilities. No hermes `Workload` has been created from the image-loaded Composition since
+  that deploy. The `helm` and `openclaw` Workloads of the openclaw run of 2026-12-05 used the
+  branch's Composition, loaded by hand.
 - **Live, deletion, proven as far as the plane can see**: the behaviour and order described under
   [Tenancy and ordering](#tenancy-and-ordering) (the cluster's own deletion is in
   [`../kubernetescluster/README.md`](../kubernetescluster/README.md)). DigitalOcean's side was not
