@@ -1,0 +1,41 @@
+{
+  "user-alice/demo-cluster/agent": {
+    "apiVersion": "v1",
+    "kind": "List",
+    "items": [
+      {
+        "metadata": {"name": "agent-5d9f7c6b8-fake1", "namespace": "agent", "creationTimestamp": "2026-12-02T10:16:00Z"},
+        "spec": {"nodeName": "fake-node-1", "containers": [{"name": "hermes"}]},
+        "status": {
+          "phase": "Running",
+          "containerStatuses": [{"name": "hermes", "ready": true, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-02T10:16:30Z"}}}]
+        }
+      },
+      {
+        "metadata": {"name": "sidecar-7c4d5b9f6-fake2", "namespace": "agent", "creationTimestamp": "2026-12-05T22:40:00Z"},
+        "spec": {"nodeName": "fake-node-2", "containers": [{"name": "main"}, {"name": "helper"}]},
+        "status": {
+          "phase": "Running",
+          "containerStatuses": [
+            {"name": "main", "ready": false, "restartCount": 17, "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off restarting <b>fake</b> container"}}},
+            {"name": "helper", "ready": true, "restartCount": 1, "state": {"running": {"startedAt": "2026-12-05T22:41:00Z"}}}
+          ]
+        }
+      }
+    ]
+  },
+  "user-alice/demo-cluster/tools-ns": {
+    "apiVersion": "v1",
+    "kind": "List",
+    "items": [
+      {
+        "metadata": {"name": "tools-6b8c9d7f5-fake3", "namespace": "tools-ns", "creationTimestamp": "2026-12-06T07:01:00Z"},
+        "spec": {"containers": [{"name": "tools"}]},
+        "status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}
+      }
+    ]
+  },
+  "user-alice/demo-cluster/charts": {"apiVersion": "v1", "kind": "List", "items": []},
+  "user-bob/gone-cluster/gateway": {"error": "ProviderConfig gone-cluster (kubernetes.m.crossplane.io) not found in namespace user-bob"},
+  "user-bob/pending-cluster/hostile": {"error": "the cluster API could not be reached <script>alert('fake-reason')</script>"}
+}

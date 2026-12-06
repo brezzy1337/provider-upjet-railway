@@ -258,7 +258,8 @@ templates follow this phase (see Phase 2). Item 1 was kicked off from the handof
 
 Decided by the user on 2026-12-05, with the shape of the second part decided on 2026-12-06. It is
 not one of the four Phase 3 items above and does not change the phase's done-when. The first part
-was merged on 2026-12-06 and is not deployed yet; the second part is the next feature to build:
+was merged on 2026-12-06 and is not deployed yet; the second part was built on 2026-12-06 and is
+in review, not merged:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
@@ -273,14 +274,17 @@ was merged on 2026-12-06 and is not deployed yet; the second part is the next fe
     platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
     [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
     [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
-  - **An admin dashboard. Planned, not built; its form was decided by the user on 2026-12-06.** It
-    is a generated static page: a script reads the plane with the admin kubeconfig. There is no
-    second Railway service, no login and no new credential. The page is grouped by plane
-    namespace, one per user. For each Workload it renders its own pod table, reading each cluster
-    through its kubeconfig Secret on the plane. For depth it links each cluster to its
-    DigitalOcean page (from `status.clusterId`); no Headlamp deployment. A live service is
-    deferred until someone other than the admin needs it, because the credential it would hold
-    reads cluster-admin kubeconfigs. Not decided: per-cluster metrics.
+  - **An admin dashboard. Built on 2026-12-06 on the branch `phase-3/admin-dashboard`, in review
+    as [PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34), not merged;
+    harness-proven only, never run against the Railway-hosted plane or a real cluster.** Its form
+    was decided by the user on 2026-12-06: a generated static page, written by the script
+    `hack/admin-dashboard.sh` from the plane's admin kubeconfig, with no second Railway service,
+    no login, no new credential and no deploy of its own. A live service is deferred until someone
+    other than the admin needs it, because the credential it would hold reads cluster-admin
+    kubeconfigs. Not decided: per-cluster metrics. How to run it, what the page shows, the
+    security notes and what is and is not proven are on the
+    [Admin dashboard](platform/admin-dashboard.md) page; the record of the session is in the
+    [2026-12-06 report](reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script).
 
 ### Phase 4: more clouds
 

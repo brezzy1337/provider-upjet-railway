@@ -1,0 +1,40 @@
+{
+  "kubernetesclusters": [],
+  "workloads": [
+    {"apiVersion": "platform.railway.crossplane.io/v1alpha1", "kind": "Workload",
+     "metadata": {"name": "fake-one", "namespace": "tenant-a", "creationTimestamp": "2026-12-06T00:00:00Z"},
+     "spec": {"clusterRef": {"name": "cluster-a"}, "preset": "manifests"},
+     "status": {"targetNamespace": "target-a"}}
+  ],
+  "providerconfigs": {
+    "tenant-a/cluster-a": {"spec": {"credentials": {"source": "Secret", "secretRef": {"namespace": "tenant-a", "name": "fake-kubeconfig", "key": "kubeconfig"}}}}
+  },
+  "secrets": {
+    "tenant-a/fake-kubeconfig": {"kubeconfig": {
+      "apiVersion": "v1", "kind": "Config", "current-context": "fake",
+      "clusters": [{"name": "fake", "cluster": {"server": "https://cluster-a.invalid:6443", "certificate-authority-data": "FAKE"}}],
+      "contexts": [{"name": "fake", "context": {"cluster": "fake", "user": "fake"}}],
+      "users": [{"name": "fake", "user": {"token": "FAKE-token"}}]}}
+  },
+  "pods": {
+    "cluster-a.invalid/target-a": {"apiVersion": "v1", "kind": "List", "items": [
+      7,
+      "fake-string-item",
+      null,
+      ["fake-array-item"],
+      {"metadata": "fake-metadata-as-a-string", "spec": 3, "status": "Running"},
+      {"metadata": {"name": 12, "creationTimestamp": {"fake": true}, "deletionTimestamp": 0},
+       "spec": {"nodeName": ["fake"], "containers": "none"},
+       "status": {"phase": 5, "reason": [], "initContainerStatuses": "none", "containerStatuses": {"fake": 1}}},
+      {"metadata": {"name": "fake-pod-ok", "creationTimestamp": "not-a-date",
+                    "annotations": {"fake-annotation": "must-not-be-kept"}, "managedFields": [{"manager": "must-not-be-kept"}]},
+       "spec": {"nodeName": "fake-node", "containers": [{"name": "fake", "env": [{"name": "FAKE_ENV", "value": "must-not-be-kept"}]}]},
+       "status": {"phase": "Running", "containerStatuses": [
+         {"name": "fake", "ready": "yes", "restartCount": "seven", "state": "running"},
+         9,
+         {"name": "fake-two", "ready": true, "restartCount": -4, "state": {"waiting": "fake-waiting-as-a-string", "terminated": {"reason": 1, "exitCode": "x"}}}
+       ]}},
+      {"metadata": {"name": "fake-‮pod-\u0007bidi​"}, "spec": {"containers": [{"name": "fake"}]}, "status": {"phase": "Pending"}}
+    ]}
+  }
+}

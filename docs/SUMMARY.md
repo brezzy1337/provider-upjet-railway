@@ -25,6 +25,7 @@
 * [KubernetesCluster](platform/kubernetescluster.md)
 * [Workload](platform/workload.md)
 * [Publish an endpoint to Railway](platform/publish-to-railway.md)
+* [Admin dashboard](platform/admin-dashboard.md)
 
 ## Upstream
 

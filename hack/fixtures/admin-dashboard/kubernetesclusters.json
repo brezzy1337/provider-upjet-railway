@@ -1,0 +1,40 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "KubernetesCluster",
+      "metadata": {"name": "demo-cluster", "namespace": "user-alice", "creationTimestamp": "2026-12-01T08:00:00Z"},
+      "spec": {"provider": "digitalocean", "region": "sfo3", "nodeSize": "s-2vcpu-4gb", "nodeCount": 2, "version": "latest"},
+      "status": {
+        "clusterId": "00000000-0000-4000-8000-0000000000aa",
+        "endpoint": "https://demo-cluster.k8s.invalid",
+        "version": "1.35.0-fake.1",
+        "kubeconfigSecretName": "demo-cluster-kubeconfig",
+        "providerConfig": "demo-cluster",
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "True", "reason": "Available"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "KubernetesCluster",
+      "metadata": {"name": "pending-cluster", "namespace": "user-bob", "creationTimestamp": "2026-12-06T09:30:00Z"},
+      "spec": {"provider": "digitalocean", "region": "nyc1", "nodeSize": "s-1vcpu-2gb", "nodeCount": 1, "version": "latest"},
+      "status": {
+        "clusterId": "not-a-uuid\"><script>alert('fake-cluster-id')</script>",
+        "endpoint": "",
+        "version": "",
+        "kubeconfigSecretName": "pending-cluster-kubeconfig",
+        "providerConfig": "pending-cluster",
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "False", "reason": "Creating", "message": "Unready resources: cluster"}
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+# Harness fixture for hack/native-cluster.sh verify (admin dashboard, step 8 of
+# README.md). One bare Pod, applied into the manifests Workload's target
+# namespace (workload-target; the namespace is given on the command line) right
+# before hack/admin-dashboard.sh runs, so the page has a pod row to assert.
+#
+# Nothing runs it: the harness plane has no scheduler and no kubelet, so it is
+# never bound to a node, stays Pending, and its image is never pulled
+# (registry.invalid resolves nowhere on purpose). The securityContext fields
+# are there because the Workload Composition labels every target namespace
+# pod-security.kubernetes.io/enforce: baseline; they also satisfy `restricted`,
+# so a later tightening of that label does not break this fixture. No
+# finalizer: deleting the Pod, or its namespace, removes it at once.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe-dashboard-pod
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: none
+      image: registry.invalid/none:0
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]

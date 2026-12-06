@@ -1,0 +1,20 @@
+{
+  "kubernetesclusters": [
+    {"apiVersion": "platform.railway.crossplane.io/v1alpha1", "kind": "KubernetesCluster",
+     "metadata": {"name": "cluster-a", "namespace": "tenant-a", "creationTimestamp": "2026-12-06T00:00:00Z"},
+     "spec": {"provider": "digitalocean", "region": "sfo3", "nodeCount": 1, "nodeSize": "s-1vcpu-2gb"},
+     "status": {"conditions": [
+       {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+       {"type": "Ready", "status": "False", "reason": "Creating"}
+     ]}}
+  ],
+  "workloads": [
+    {"apiVersion": "platform.railway.crossplane.io/v1alpha1", "kind": "Workload",
+     "metadata": {"name": "fake-one", "namespace": "tenant-a", "creationTimestamp": "2026-12-06T00:00:00Z"},
+     "spec": {"clusterRef": {"name": "cluster-a"}, "preset": "manifests"},
+     "status": {}}
+  ],
+  "providerconfigs": {},
+  "secrets": {},
+  "pods": {}
+}

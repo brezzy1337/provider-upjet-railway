@@ -92,6 +92,14 @@ From a client:
 kubectl api-resources --api-group=platform.railway.crossplane.io
 ```
 
+## Seeing what runs
+
+For the admin there are two aids, neither of them a kind. `kubectl get` prints extra columns for
+`KubernetesCluster` and `Workload` ([KubernetesCluster](kubernetescluster.md#kubectl-columns),
+[Workload](workload.md#kubectl-columns)). The [Admin dashboard](admin-dashboard.md) is a script the
+admin runs locally with the plane's admin kubeconfig: it writes one static HTML page with the
+clusters, the Workloads and their pods, grouped by plane namespace.
+
 ## Where the contract lives
 
 These pages are the guide: what each kind is for, a working example, the fields and what the status

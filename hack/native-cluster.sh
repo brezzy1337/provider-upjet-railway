@@ -168,6 +168,12 @@
 # hack/fixtures/workload/README.md ("What `verify` does with it", steps 6 and
 # 7); it is not repeated here.
 #
+# Admin dashboard: before the Workload probe tears down, `verify` runs
+# hack/admin-dashboard.sh against the plane for namespace workload-probe, and
+# the script's own self-test (five checks, or one SKIP line without jq on the
+# host). What each one asserts is in hack/fixtures/workload/README.md ("What
+# `verify` does with it", step 8); it is not repeated here.
+#
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
 set -euo pipefail
@@ -1563,8 +1569,12 @@ workload_publish_probe() {
 # the publish checks (section 5): the admission rules of spec.publish.railway
 # and of RailwayPublishTarget by server-side dry run, always; and, only on a
 # plane that holds the documented fake RAILWAY_TOKEN (workload_publish_gate), the
-# round trip of workload_publish_probe. Runs inside verify (it uses `check` and
-# `fails`); setup failures are failures, as in functions_probe.
+# round trip of workload_publish_probe. Before the teardown (section 6) the
+# admin dashboard script is run against the Workloads still standing: it must
+# write a page that shows them and one pod, and must leak nothing of the
+# kubeconfig Secret it reads the pods with; its self-test is run there too
+# (one SKIP line for all of it without jq). Runs inside verify (it
+# uses `check` and `fails`); setup failures are failures, as in functions_probe.
 workload_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/workload"
   local ns=workload-probe comp=workload-presets
@@ -1602,6 +1612,15 @@ workload_probe() {
   local pub_host=hermes.probe.invalid pub_host2=hermes2.probe.invalid
   local xr_p2=probe-publish-second ns_p2=workload-publish-second
   local image=nousresearch/hermes-agent:v0.23.4 tmp x msg desc
+  # The admin dashboard (section 6): dash is its scratch directory under the
+  # harness's work area, dash_ok whether the script ran (the checks on its page
+  # run only then). dash_pod is the bare Pod put into the manifests Workload's
+  # target namespace so that the page has a pod row to assert. dash_marks is
+  # what kubeconfig material looks like, for the check that none of it reaches
+  # the page or the output and for the guard on printing that output.
+  local dash="" dash_ok=0 dash_pod=probe-dashboard-pod
+  local dash_marks='client-key-data|client-certificate-data|BEGIN |token:'
+  local dash_selftest="${REPO}/hack/fixtures/admin-dashboard/selftest.sh"
   product_api_ready "$xrd" "$comp" || return 0
   # As in kubernetescluster_probe: the XRD's six columns, then the five
   # Crossplane appends to the CRD it generates (COMPOSITIONREVISION among
@@ -2038,7 +2057,85 @@ workload_probe() {
     printf 'SKIP  publish.railway round trip: refusals, publish of Secret and Variable %s, status.endpoint tampering, freeze with a hand-edited Secret, one writer, removal (%s; its Variable is reconciled against the real Railway API, so it runs only on a plane booted with the documented fake RAILWAY_TOKEN, with the same value given to verify)\n' "$pub" "$WORKLOAD_PUBLISH_GATE_REASON"
   fi
 
-  # 6. Deletion must cascade on its own: XRs -> Objects and Releases -> the
+  # 6. The admin dashboard (hack/admin-dashboard.sh), against the Workloads
+  # still standing: probe-manifests, probe-hermes and the two openclaw ones,
+  # all on clusterRef local, which is no KubernetesCluster. Reading "the target
+  # cluster" here is the script's whole credential path: ProviderConfig local
+  # -> Secret local-kubeconfig, key kubeconfig -> a private temporary file ->
+  # one raw read of the pod list (`kubectl get --raw`, at the server the
+  # script vetted) in each target namespace of the plane itself. The plane
+  # composes no Pod (no Deployment controller runs), so one bare Pod is put
+  # into the manifests Workload's target namespace first: with no scheduler it
+  # stays Pending, and the page must show its row. Creating it is not a check
+  # of its own; if it fails, the page check fails on the missing row and the
+  # cause is printed. XDG_RUNTIME_DIR is pointed at an empty directory of the
+  # scratch area, the first place the script puts its kubeconfig directory, so
+  # "nothing left behind" can be read off that directory afterwards. The
+  # script needs jq, which nothing else in verify does: one SKIP line without
+  # it. The three page checks run only when the script ran (one cause, one
+  # FAIL).
+  if command -v jq >/dev/null 2>&1; then
+    dash="$(mktemp -d "${NATIVE_WORK}/admin-dashboard.XXXXXX")" && mkdir -m 700 "$dash/run" || dash=""
+    if [ -z "$dash" ]; then
+      printf 'FAIL  hack/admin-dashboard.sh could not be run: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
+    else
+      "${k[@]}" -n "$ns_m" apply -f "$fx/probe-dashboard-pod.yaml" >/dev/null 2>"$dash/pod.err" \
+        || printf 'Pod %s could not be created in namespace %s (%s); the dashboard page check will miss its row\n' \
+             "$dash_pod" "$ns_m" "$(head -n 1 "$dash/pod.err" 2>/dev/null | cut -c1-300)" >&2
+      check "hack/admin-dashboard.sh runs against the plane (KUBECTL from the harness, --kubeconfig the plane's admin kubeconfig, --namespace ${ns}) and exits 0" \
+        bash -c 'XDG_RUNTIME_DIR="$5" KUBECTL="$1" "$3" --kubeconfig "$2" --namespace "$4" --output "$6" >"$7" 2>&1' \
+        _ "$BIN/kubectl" "$KC" "${REPO}/hack/admin-dashboard.sh" "$ns" "$dash/run" "$dash/index.html" "$dash/out.log"
+      dash_ok="${_check_ok}"
+      if [ "${dash_ok}" = 1 ]; then
+        # Only the data-* attributes (the contract stated in the script's
+        # render program) and plain text are asserted, never a tag or a class.
+        check "the dashboard page shows namespace ${ns}, Workloads ${xr_m} (manifests), ${xr_h} (hermes) and ${xr_o} (openclaw) under the cluster group local, marked as not a KubernetesCluster of this plane, read the pods of every card through ProviderConfig local (no 'pods unavailable', 0 clusters and 0 pod lists unread) and shows Pod ${dash_pod} as Pending (at least 1 pod in the totals)" \
+          bash -c '
+            grep -qF "data-namespace=\"$3\"" "$1" || exit 1
+            grep -qF "data-workload=\"$4\" data-preset=\"manifests\"" "$1" || exit 1
+            grep -qF "data-workload=\"$5\" data-preset=\"hermes\"" "$1" || exit 1
+            grep -qF "data-workload=\"$6\" data-preset=\"openclaw\"" "$1" || exit 1
+            grep -qF "data-cluster=\"local\"" "$1" || exit 1
+            grep -qF "not a KubernetesCluster of this plane" "$1" || exit 1
+            ! grep -qF "pods unavailable" "$1" || exit 1
+            grep -qF "data-pod=\"$7\" data-status=\"Pending\"" "$1" || exit 1
+            grep -qE ", [1-9][0-9]* pods?, 0 clusters could not be read, 0 pod lists could not be read\)\$" "$2"' \
+          _ "$dash/index.html" "$dash/out.log" "$ns" "$xr_m" "$xr_h" "$xr_o" "$dash_pod"
+        # The Secret the script read is the plane's admin kubeconfig. None of
+        # its material may reach the page or the script's output, and the
+        # directory the kubeconfig file was written in must be gone.
+        check "the dashboard page and the script's output hold no kubeconfig material (client-key-data, client-certificate-data, 'BEGIN ', 'token:') and the script left no temporary kubeconfig directory behind" \
+          bash -c '! grep -qE "$4" "$1" "$2" && [ -z "$(ls -A "$3")" ]' \
+          _ "$dash/index.html" "$dash/out.log" "$dash/run" "$dash_marks"
+        check "the dashboard page is created with mode 600 (it lists cluster endpoints and pod names)" \
+          bash -c '[ "$(stat -c %a "$1")" = 600 ]' _ "$dash/index.html"
+      elif ! grep -qE "$dash_marks" "$dash/out.log" 2>/dev/null; then
+        # What the script said, unless it looks like credentials (it never
+        # should: the script forwards nothing kubectl prints).
+        printf 'hack/admin-dashboard.sh output: %s\n' "$(tail -n 5 "$dash/out.log" 2>/dev/null | tr '\n' ' ')" >&2
+      fi
+      # The Pod has no finalizer and no node, so the namespace cascade of
+      # section 7 would take it at once; it is deleted here anyway, so that
+      # section still proves what the Workloads' own deletion removes.
+      "${k[@]}" -n "$ns_m" delete pod "$dash_pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+      # The script's failure and refusal paths (an unreadable cluster, a
+      # kubeconfig outside the allow-list or without a usable current context,
+      # a Secret of another namespace, an oversized or malformed pod list, ...)
+      # cannot be produced on this plane.
+      # Its self-test runs them against a stub kubectl; it needs no plane and
+      # is run here so that it is counted. The harness's kubectl is handed to
+      # it for `config view` alone (a file parse), so the allow-list is tested
+      # on what this kubectl version prints. Its cases use canned fake data.
+      check "hack/fixtures/admin-dashboard/selftest.sh passes: the dashboard's failure and refusal paths against a stub kubectl (every case 'ok'; kubeconfig allow-list read from the harness kubectl's config view)" \
+        bash -c 'SELFTEST_KUBECTL="$1" TMPDIR="$3" "$2" >"$3/selftest.log" 2>&1' _ "$BIN/kubectl" "$dash_selftest" "$dash"
+      [ "${_check_ok}" = 1 ] || grep -E '^(not ok|selftest:)' "$dash/selftest.log" >&2 || true
+      rm -rf "$dash"
+    fi
+  else
+    printf 'SKIP  admin dashboard page of namespace %s: run, content with a pod row, no kubeconfig material, mode 600, and the self-test of its failure paths (jq is not installed on this host; hack/admin-dashboard.sh needs it)\n' "$ns"
+  fi
+
+  # 7. Deletion must cascade on its own: XRs -> Objects and Releases -> the
   # objects they applied, the target namespaces included (the plane's
   # namespace controller runs, so they do go). No finalizer fallback here;
   # workload_teardown's is used for the leftovers of an interrupted run and by
