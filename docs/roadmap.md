@@ -257,34 +257,39 @@ templates follow this phase (see Phase 2). Item 1 was kicked off from the handof
 `.claude/handoff/phase-3-digitalocean.md`.
 
 Decided by the user on 2026-12-05, with the shape of the second part decided on 2026-12-06. It is
-not one of the four Phase 3 items above and does not change the phase's done-when. The first part
-was merged on 2026-12-06 and is not deployed yet; the second part was built on 2026-12-06 and is
-in review, not merged:
+not one of the four Phase 3 items above and does not change the phase's done-when. Both parts were
+merged on 2026-12-06, and `main` `d0b4f68`, which carries both, was deployed to Railway the same
+day (deployment `21e070ea`). Neither part has been used with a real cluster on the live plane:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
   - **Printer columns on `kubectl get` for `KubernetesCluster` and `Workload`. Merged on
     2026-12-06 as `666efd6`
-    ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)); harness-proven only
-    (`verify` 233 PASS, 0 FAIL, 2 SKIP with the fake tokens); not deployed to Railway, and no live
-    cluster was used.** The Railway service `control-plane` still runs deployment `a654c8c5` from
-    `main` `6260da7`, so the live plane does not print the new columns. Decided by the user on
-    2026-12-06: `main` is deployed after the admin dashboard script below is merged. The order of
-    the wide-only columns has not been observed. The columns are listed on the
+    ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and deployed to
+    Railway the same day (deployment `21e070ea`, from `main` `d0b4f68`); harness-proven (`verify`
+    233 PASS, 0 FAIL, 2 SKIP with the fake tokens), and the column lists read back from the two
+    CRDs of the live plane; no live cluster was used.** The live plane held no `KubernetesCluster`
+    and no `Workload` at the read-back, so the columns have not been seen there filled with the
+    values of a real cluster. The columns are listed on the
     platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
-    [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
-    [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
-  - **An admin dashboard. Built on 2026-12-06 on the branch `phase-3/admin-dashboard`, in review
-    as [PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34), not merged;
-    harness-proven only, never run against the Railway-hosted plane or a real cluster.** Its form
+    [Workload](platform/workload.md#kubectl-columns)); the records are in the 2026-12-06 report
+    ([Session 2](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns),
+    [Session 4](reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back)).
+  - **An admin dashboard. Merged on 2026-12-06 as `d0b4f68`
+    ([PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34)); harness-proven, and
+    run once against the live Railway-hosted plane on 2026-12-06, which was empty (an empty page);
+    never run against a real cluster.** Its form
     was decided by the user on 2026-12-06: a generated static page, written by the script
     `hack/admin-dashboard.sh` from the plane's admin kubeconfig, with no second Railway service,
     no login, no new credential and no deploy of its own. A live service is deferred until someone
     other than the admin needs it, because the credential it would hold reads cluster-admin
     kubeconfigs. Not decided: per-cluster metrics. How to run it, what the page shows, the
     security notes and what is and is not proven are on the
-    [Admin dashboard](platform/admin-dashboard.md) page; the record of the session is in the
-    [2026-12-06 report](reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script).
+    [Admin dashboard](platform/admin-dashboard.md) page; the records are in the 2026-12-06 report
+    ([Session 3](reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script),
+    [Session 4](reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back)).
+  - **Next: a live check on one DigitalOcean test cluster** in `sfo3`, under the $1 ceiling: the
+    columns and the page with a real cluster and real pods. The user decides when.
 
 ### Phase 4: more clouds
 

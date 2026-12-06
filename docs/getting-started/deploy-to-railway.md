@@ -185,6 +185,11 @@ plane read a replaced `DIGITALOCEAN_TOKEN` ([2026-12-05 report](../reports/2026-
 `main` `9153a8d` (PR #28, the two Composition fixes from the live run) was deployed later that day
 as deployment `b90be3d3`: uploaded at 20:13:09 UTC, `control plane UP` at 20:15:02, no warnings in
 the boot log.
+Read the plane back only after the supervisor logs `control plane UP`: it applies the XRDs and the
+Compositions at the end of boot, after Railway already reports the deployment SUCCESS. On the
+deploy of `main` `d0b4f68` on 2026-12-06 (deployment `21e070ea`: uploaded at 20:29:53 UTC, SUCCESS
+by 20:31:35, `control plane UP` at 20:31:52), a read made about 15 s before `control plane UP`
+still showed the old CRD columns ([2026-12-06 report](../reports/2026-12-06.md)).
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at
