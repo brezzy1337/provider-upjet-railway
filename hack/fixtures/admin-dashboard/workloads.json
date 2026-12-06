@@ -1,0 +1,87 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "agent", "namespace": "user-alice", "creationTimestamp": "2026-12-02T10:15:00Z"},
+      "spec": {"clusterRef": {"name": "demo-cluster"}, "preset": "hermes", "hermes": {"secretRef": {"name": "fake-env"}, "host": "agent.demo.invalid", "tlsSecretName": "fake-tls"}},
+      "status": {
+        "targetNamespace": "agent", "providerConfig": "demo-cluster", "endpoint": "https://agent.demo.invalid",
+        "publish": "published", "objects": 6,
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "True", "reason": "Available"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "tools", "namespace": "user-alice", "creationTimestamp": "2026-12-06T07:00:00Z"},
+      "spec": {"clusterRef": {"name": "demo-cluster"}, "preset": "manifests", "targetNamespace": "tools-ns", "manifests": {"items": [{"apiVersion": "v1", "kind": "ConfigMap"}]}},
+      "status": {
+        "targetNamespace": "tools-ns", "providerConfig": "demo-cluster", "endpoint": "", "objects": 2,
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "True", "reason": "Available"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "charts", "namespace": "user-alice", "creationTimestamp": "2026-12-06T07:05:00Z"},
+      "spec": {"clusterRef": {"name": "demo-cluster"}, "preset": "helm", "helm": {"chart": {"url": "https://charts.invalid/fake-0.0.1.tgz", "version": "0.0.1"}}},
+      "status": {
+        "targetNamespace": "charts", "providerConfig": "demo-cluster", "endpoint": "", "objects": 2,
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "False", "reason": "Creating", "message": "Unready resources: release"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "gateway", "namespace": "user-bob", "creationTimestamp": "2026-12-05T12:00:00Z"},
+      "spec": {"clusterRef": {"name": "gone-cluster"}, "preset": "openclaw", "openclaw": {"secretRef": {"name": "fake-env"}}},
+      "status": {
+        "targetNamespace": "gateway", "providerConfig": "gone-cluster", "endpoint": "http://gateway.gateway.svc:18789", "objects": 6,
+        "conditions": [
+          {"type": "Synced", "status": "False", "reason": "ReconcileError", "message": "cannot get referenced ProviderConfig"},
+          {"type": "Ready", "status": "False", "reason": "Creating"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "hostile", "namespace": "user-bob", "creationTimestamp": "2026-12-06T09:45:00Z"},
+      "spec": {"clusterRef": {"name": "pending-cluster"}, "preset": "manifests", "manifests": {"items": [{"apiVersion": "v1", "kind": "ConfigMap"}]}},
+      "status": {
+        "targetNamespace": "hostile", "providerConfig": "pending-cluster",
+        "endpoint": "javascript:alert('fake-endpoint')",
+        "publish": "refused: <script>alert('fake-publish')</script> & \"quotes\"",
+        "objects": 2,
+        "conditions": [
+          {"type": "Synced", "status": "True", "reason": "ReconcileSuccess"},
+          {"type": "Ready", "status": "False", "reason": "Creating", "message": "<img src=x onerror=alert('fake-message')>"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "platform.railway.crossplane.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"name": "two-lines", "namespace": "user-alice", "creationTimestamp": "2026-12-06T09:50:00Z"},
+      "spec": {"clusterRef": {"name": "demo-cluster"}, "preset": "manifests", "manifests": {"items": [{"apiVersion": "v1", "kind": "ConfigMap"}]}},
+      "status": {
+        "targetNamespace": "Not A Namespace",
+        "providerConfig": "demo-cluster",
+        "endpoint": "javascript:alert('fake-first-line')\nhttps://second-line.invalid",
+        "objects": 2
+      }
+    }
+  ]
+}

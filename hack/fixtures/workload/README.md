@@ -323,7 +323,38 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
      deletes both XRs and requires their composed resources and target namespaces to be gone
      (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
      cluster-scoped targets by name and requires them gone. Nothing else would remove them.
-8. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
+8. **Admin dashboard** (four check lines, or one SKIP line when `jq` is not installed on the host:
+   `hack/admin-dashboard.sh` needs it and nothing else in `verify` does). The XRs of steps 1, 3
+   and 4 still stand. `verify` makes a scratch directory under `.work/native`, runs
+   `hack/admin-dashboard.sh --kubeconfig <the plane's admin kubeconfig> --namespace workload-probe
+   --output <scratch>/index.html` with `KUBECTL` set to the harness's kubectl and
+   `XDG_RUNTIME_DIR` set to an empty directory of the scratch area (the first place the script
+   puts its private kubeconfig directory), and removes the scratch directory afterwards.
+   1. The script must exit 0. The three checks below run only then (no SKIP line, nothing
+      counted: this FAIL already reports the cause); after a FAIL the last lines the script
+      printed go to stderr, unless they look like credentials.
+   2. The page must hold the namespace `workload-probe`; the cards of `probe-manifests` with
+      preset `manifests`, `probe-hermes` with `hermes` and `probe-openclaw` with `openclaw`; and
+      the cluster group `local` with the mark "not a KubernetesCluster of this plane" (the
+      fixtures' `clusterRef.name: local` matches no `KubernetesCluster`). It must not hold "pods
+      unavailable", and the script's totals line must end in `0 clusters could not be read)`: for
+      every card the script resolved `ProviderConfig` `local` to the Secret `local-kubeconfig`,
+      key `kubeconfig`, wrote that kubeconfig to a private temporary file and listed the pods of
+      the card's target namespace with it, here on the plane itself. No pod row is asserted:
+      the earlier steps stop at the Deployments, so nothing proves that a Pod object exists on
+      the nodeless plane, and a card that says "No pods" passes like one with a pod table.
+   3. Neither the page nor what the script printed may contain `client-key-data`,
+      `client-certificate-data`, `BEGIN ` or `token:` (the Secret it read is the plane's admin
+      kubeconfig), and the `XDG_RUNTIME_DIR` directory must be empty again, so the script
+      removed its kubeconfig directory.
+   4. The page must have mode 600.
+
+   Added on 2026-12-06 and run on the harness plane that day, with the documented fake tokens:
+   all four checks passed, in a run of 237 PASS, 0 FAIL, 2 SKIP for the whole of `verify` (the
+   two skips are the opt-in live round trips). The harness's target cluster is the plane itself,
+   which has no scheduler and no kubelet, so the run proves the ProviderConfig, Secret and
+   kubeconfig path and an answered pod list, not a pod row from a real cluster.
+9. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
    `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
    here, it was first asked for in step 5) and waits up to 300 s, for those five and for
    `probe-hostpath`, deleted in step 2: no Object or Release labelled with any of the six composite

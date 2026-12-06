@@ -258,7 +258,8 @@ templates follow this phase (see Phase 2). Item 1 was kicked off from the handof
 
 Decided by the user on 2026-12-05, with the shape of the second part decided on 2026-12-06. It is
 not one of the four Phase 3 items above and does not change the phase's done-when. The first part
-was merged on 2026-12-06 and is not deployed yet; the second part is the next feature to build:
+was merged on 2026-12-06 and is not deployed yet; the second part was built on 2026-12-06 on a
+branch and is not merged:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
@@ -273,14 +274,23 @@ was merged on 2026-12-06 and is not deployed yet; the second part is the next fe
     platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
     [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
     [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
-  - **An admin dashboard. Planned, not built; its form was decided by the user on 2026-12-06.** It
-    is a generated static page: a script reads the plane with the admin kubeconfig. There is no
-    second Railway service, no login and no new credential. The page is grouped by plane
+  - **An admin dashboard. Built on 2026-12-06 on the branch `phase-3/admin-dashboard`;
+    harness-proven only (`verify` 237 PASS, 0 FAIL, 2 SKIP with the fake tokens; 233 before); not
+    merged; never run against the Railway-hosted plane or a real cluster.** Its form was decided
+    by the user on 2026-12-06. It is a generated static page: the script `hack/admin-dashboard.sh`
+    reads the plane with the admin kubeconfig. There is no second Railway service, no login and no
+    new credential, and the script needs no deploy of its own. The page is grouped by plane
     namespace, one per user. For each Workload it renders its own pod table, reading each cluster
-    through its kubeconfig Secret on the plane. For depth it links each cluster to its
-    DigitalOcean page (from `status.clusterId`); no Headlamp deployment. A live service is
-    deferred until someone other than the admin needs it, because the credential it would hold
-    reads cluster-admin kubeconfigs. Not decided: per-cluster metrics.
+    through the kubeconfig Secret that the Workload's `ProviderConfig` names on the plane. For
+    depth it links each cluster to its DigitalOcean page (from `status.clusterId`); no Headlamp
+    deployment. Not proven: a real cluster row with its pods (the live plane holds no cluster and
+    no Workload), a pod row read from a plane (the harness plane has no scheduler and no kubelet,
+    and no check requires one), and the sorting of kubectl failures into the page's fixed reasons
+    against real failures. A live service is deferred until someone other than the admin needs
+    it, because the credential it would hold reads cluster-admin kubeconfigs. Not decided:
+    per-cluster metrics. How to run it, what the page shows and the security notes are on the
+    [Admin dashboard](platform/admin-dashboard.md) page; the record of the session is in the
+    [2026-12-06 report](reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script).
 
 ### Phase 4: more clouds
 
