@@ -890,8 +890,9 @@ OpenClaw's own Kubernetes manifests and install pages.
   Kubernetes 1.37.2, one `s-2vcpu-4gb` node, the default image
   `ghcr.io/openclaw/openclaw:2026.11.10-slim`, ingress-nginx chart 4.13.0 installed through a
   `helm` Workload, a self-signed certificate, a generated gateway token and a placeholder
-  provider key. It ran on a branch build loaded onto the plane by hand (PR #30, open and not
-  merged on 2026-12-05), so not on an image built from `main`.
+  provider key. It ran on a branch build loaded onto the plane by hand, so not on an image built
+  from `main`. PR #30 was merged on 2026-12-06 as `6260da7` and `main` was deployed to Railway
+  the same day (deployment `a654c8c5`); no `Workload` has been created from that image yet.
   The run produced three fixes (the state subdirectory,
   `trustedProxies`, `minLength` on `image`; see [The openclaw preset](#the-openclaw-preset)).
   With the final template, the `Workload` was created fresh through the plane with no hand edits,
