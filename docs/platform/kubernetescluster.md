@@ -61,7 +61,7 @@ Secret lands in the same namespace (see [Credentials](#credentials)).
 |-------|------|----------|---------|---------|
 | `spec.provider` | string | yes | | Cloud that hosts the cluster. Only `digitalocean` so far. |
 | `spec.region` | string | yes | | The cloud's region slug. DigitalOcean: a datacenter slug such as `sfo3`. |
-| `spec.nodeSize` | string | yes | | The cloud's node size slug for the default node pool. DigitalOcean: a Droplet size such as `s-1vcpu-2gb`. |
+| `spec.nodeSize` | string | yes | | The cloud's node size slug for the default node pool. DigitalOcean: a Droplet size such as `s-1vcpu-2gb`. An [`openclaw`](workload.md#openclaw) Workload needs more memory: `s-2vcpu-4gb` worked on 2026-12-05, `s-1vcpu-2gb` did not. |
 | `spec.nodeCount` | integer | no | `1` | Nodes in the default node pool, minimum 1. |
 | `spec.version` | string | no | `latest` | Kubernetes version slug the cloud accepts (`doctl kubernetes options versions` on DigitalOcean), or `latest`. With `latest` the cloud picks the version at create and the Composition asks for no upgrade afterwards (see [The version field](#the-version-field)). A lower version than the running one recreates the cluster. |
 | `spec.connectionSecretName` | string | no | `<metadata.name>-kubeconfig` | Name of the Secret, in the object's namespace, that receives the kubeconfig. |
@@ -155,7 +155,11 @@ kubectl delete kubernetescluster hermes-dev -n platform
   returns at once while the Workload's objects are still being removed in the background, so a
   finished command is not the signal. Wait until the composed objects are gone
   ([Workload, Deleting](workload.md#deleting) has the commands); on 2026-12-05 that took about 70
-  to 90 seconds for two Workloads.
+  to 90 seconds for two Workloads. The order that left nothing behind on 2026-12-05 is: delete the Workloads, wait until no composed
+  `Object` or `Release` is left and the cluster shows no Service of type `LoadBalancer` and no
+  volume, then delete the cluster. On a second run on 2026-12-05 a cluster deleted right after its
+  Workloads outran that cleanup: three `Object`s were left with a deletion timestamp and cleared
+  only once a cluster with the same name existed again.
 - **What the delete did live.** On 2026-12-05, 11 seconds after the delete the composed `Cluster`
   was gone from the plane, with the kubeconfig Secret and both `ProviderConfig`s, and the cluster's
   API endpoint had stopped answering. That is what was observed; DigitalOcean's side was not

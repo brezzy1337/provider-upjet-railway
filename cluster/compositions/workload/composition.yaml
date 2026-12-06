@@ -38,9 +38,10 @@
 # which is right for everything here but the Deployment, so only the Deployment
 # sets a readiness block (DeriveFromCelQuery on its Available condition).
 #
-# Nothing sensitive passes through this template: the hermes Secret is copied
-# by provider-kubernetes at reconcile time (spec.references[].patchesFrom from
-# the Secret in the composite's namespace into the Object's manifest data), so
+# Nothing sensitive passes through this template: the env Secret of a hermes
+# or openclaw workload is copied by provider-kubernetes at reconcile time
+# (spec.references[].patchesFrom from the Secret in the composite's namespace
+# into the Object's manifest data), so
 # the Object's spec on the plane holds no data. The copy is visible in the
 # Object's status.atProvider.manifest, in the same namespace as the source.
 # The one value the template itself writes is the endpoint URL of
@@ -551,6 +552,477 @@ spec:
                               number: 8642
           {{- $objects = add1 $objects }}
           {{- end }}
+          {{- else if eq $spec.preset "openclaw" }}
+          {{- $oc := $spec.openclaw }}
+          {{- /* The image is the field itself: the XRD's default always fills it,
+                 so the pinned tag is written once, in xrd.yaml. An empty value
+                 (the default removed from the XRD, or image set to "") fails
+                 here instead of rendering a Deployment without an image. */}}
+          {{- $image := $oc.image }}
+          {{- if not $image }}
+          {{- fail "spec.openclaw.image is empty; the XRD defaults it to the pinned OpenClaw release, so set spec.openclaw.image or restore the default in xrd.yaml" }}
+          {{- end }}
+          {{- $volumeSize := dig "volumeSize" "10Gi" $oc }}
+          {{- $storageClass := dig "storageClassName" "" $oc }}
+          {{- $host := dig "host" "" $oc }}
+          {{- $tls := dig "tlsSecretName" "" $oc }}
+          {{- $ingressClass := dig "ingressClassName" "nginx" $oc }}
+          {{- /* A value set in spec.openclaw.resources is both request and limit,
+                 as in hermes; an unset one takes OpenClaw's own request and
+                 limit, which differ. */}}
+          {{- $res := dig "resources" (dict) $oc }}
+          {{- $cpu := dig "cpu" "" $res }}
+          {{- $memory := dig "memory" "" $res }}
+          {{- $secretSource := $oc.secretRef.name }}
+          {{- $envSecret := printf "%s-env" $name }}
+          {{- $configMap := printf "%s-config" $name }}
+          {{- $labels := dict "app.kubernetes.io/name" "openclaw" "app.kubernetes.io/instance" $name }}
+          {{- /* The endpoint is what the rendered Ingress serves, https://<host>,
+                 or the in-cluster Service URL without an Ingress. There is no
+                 http://<host> form: the XRD's CEL rule requires tlsSecretName
+                 with host, because the Control UI is opened on the endpoint and
+                 asks for the gateway token. The fail repeats that rule, so an
+                 http origin is never rendered silently if the rule were absent. */}}
+          {{- if and $host (not $tls) }}
+          {{- fail "spec.openclaw.host is set without spec.openclaw.tlsSecretName; the gateway token and the Control UI would travel over plain HTTP, so set tlsSecretName or leave host unset" }}
+          {{- end }}
+          {{- /* With a host the Gateway sits behind an ingress controller, which
+                 adds forwarded-client headers. The Gateway answers 403 to such
+                 requests unless the proxy is in gateway.trustedProxies (seen on
+                 DOKS on 2026-12-05), so the XRD requires the list with host; the
+                 fail repeats that rule. Without a host the list is not written. */}}
+          {{- $proxies := dig "trustedProxies" (list) $oc }}
+          {{- if and $host (not $proxies) }}
+          {{- fail "spec.openclaw.host is set without spec.openclaw.trustedProxies; the Gateway would refuse every request through the Ingress, so list the ingress controller's addresses or leave host unset" }}
+          {{- end }}
+          {{- if $host }}
+          {{- $endpoint = printf "https://%s" $host }}
+          {{- else }}
+          {{- $endpoint = printf "http://%s.%s.svc:18789" $name $ns }}
+          {{- end }}
+          {{- /* openclaw.json is OpenClaw's own Kubernetes config with three
+                 changes (the third, trustedProxies, is explained above). bind is
+                 "lan", not "loopback": the Gateway is reached
+                 through the Service, not a port-forward. With a host, the
+                 endpoint (https://<host>) is the one origin the Control UI may
+                 be opened from. Built as a dict and rendered with toPrettyJson,
+                 so no value is pasted into JSON text. */}}
+          {{- $controlUi := dict "enabled" true }}
+          {{- if $host }}
+          {{- $_ := set $controlUi "allowedOrigins" (list $endpoint) }}
+          {{- end }}
+          {{- $gateway := dict "mode" "local" "bind" "lan" "port" 18789 "auth" (dict "mode" "token") "controlUi" $controlUi }}
+          {{- if $host }}
+          {{- $_ := set $gateway "trustedProxies" $proxies }}
+          {{- end }}
+          {{- $workspace := "~/.openclaw/workspace" }}
+          {{- $agents := dict "defaults" (dict "workspace" $workspace) "entries" (dict "default" (dict "name" "OpenClaw Assistant" "workspace" $workspace)) }}
+          {{- $config := dict "gateway" $gateway "agents" $agents "cron" (dict "enabled" false) }}
+          {{- template "workload.namespace" $common }}
+          ---
+          # The Gateway's environment. No data in this template: patchesFrom makes
+          # provider-kubernetes read the Secret spec.openclaw.secretRef names, in
+          # the composite's namespace on the plane, and set the manifest's data
+          # from it at reconcile time (fieldPath data -> toFieldPath data). The
+          # source Secret gets a finalizer while this Object exists.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-secret
+            annotations:
+              {{ setResourceNameAnnotation "secret" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            - patchesFrom:
+                apiVersion: v1
+                kind: Secret
+                name: {{ $secretSource | quote }}
+                namespace: {{ $xrns | quote }}
+                fieldPath: data
+              toFieldPath: data
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Secret
+                metadata:
+                  name: {{ $envSecret | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                type: Opaque
+          ---
+          # The seed of the state volume: the init container copies each file
+          # only when the volume has none, so a change here does not reach a
+          # volume that already booted. That is why the XRD fixes
+          # spec.openclaw.host at creation: the allowed origin in openclaw.json
+          # is the only value here that comes from the spec.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-config
+            annotations:
+              {{ setResourceNameAnnotation "config" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: {{ $configMap | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                data:
+                  openclaw.json: |
+                    {{- toPrettyJson $config | nindent 10 }}
+                  AGENTS.md: |
+                    # OpenClaw Assistant
+
+                    You are a helpful AI assistant running in Kubernetes.
+
+                    Before proposing or building a custom system, feature, workflow, tool, integration, or automation, do a brief check for open-source projects, maintained libraries, existing OpenClaw plugins, or free platforms that already solve it well enough. Prefer those when adequate. Build custom only when existing options are unsuitable, too expensive, unmaintained, unsafe, non-compliant, or the user explicitly asks for custom. Avoid paid-service recommendations unless the user explicitly approves spend. Keep this lightweight: a preflight gate, not a broad research assignment.
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-pvc
+            annotations:
+              {{ setResourceNameAnnotation "pvc" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: PersistentVolumeClaim
+                metadata:
+                  name: {{ $name }}-data
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  accessModes:
+                  - ReadWriteOnce
+                  {{- with $storageClass }}
+                  storageClassName: {{ . | quote }}
+                  {{- end }}
+                  resources:
+                    requests:
+                      storage: {{ $volumeSize | quote }}
+          ---
+          # Ready once the Deployment reports Available=True, as for hermes. The
+          # pod spec is OpenClaw's own Kubernetes manifest, with the image from
+          # the spec and the token and provider keys taken from the env Secret
+          # with envFrom.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-deployment
+            annotations:
+              {{ setResourceNameAnnotation "deployment" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            - dependsOn:
+                name: {{ $name }}-secret
+                namespace: {{ $xrns | quote }}
+            - dependsOn:
+                name: {{ $name }}-config
+                namespace: {{ $xrns | quote }}
+            - dependsOn:
+                name: {{ $name }}-pvc
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  # Always one replica, replaced with Recreate: two Gateways must
+                  # never share the state volume, which is ReadWriteOnce.
+                  replicas: 1
+                  strategy:
+                    type: Recreate
+                  selector:
+                    matchLabels:
+                      {{- toYaml $labels | trimSuffix "\n" | nindent 14 }}
+                  template:
+                    metadata:
+                      labels:
+                        {{- toYaml $labels | trimSuffix "\n" | nindent 16 }}
+                    spec:
+                      # The Gateway calls no Kubernetes API, so no service-account
+                      # token is mounted. The image runs as uid 1000 on a read-only
+                      # root filesystem with every capability dropped and none
+                      # added; fsGroup makes the state volume writable for it.
+                      automountServiceAccountToken: false
+                      securityContext:
+                        fsGroup: 1000
+                        fsGroupChangePolicy: OnRootMismatch
+                        seccompProfile:
+                          type: RuntimeDefault
+                      initContainers:
+                      - name: init-config
+                        image: busybox:1.38
+                        imagePullPolicy: IfNotPresent
+                        command:
+                        - sh
+                        - -c
+                        - |
+                          set -eu
+                          # Not in OpenClaw's manifest: the Gateway gets a child directory of
+                          # the volume, not its root. With fsGroup a block volume's root is
+                          # root-owned and group-writable, and the Gateway refuses to start
+                          # under such a directory ("group/world writable without sticky
+                          # protection", seen on DOKS on 2026-12-05). The child is owned by
+                          # UID 1000 and closed to group and others.
+                          mkdir -p /state-volume/home && chmod 0700 /state-volume/home || { echo "init-config: cannot prepare the state directory; ensure the state volume is writable by UID 1000" >&2; exit 1; }
+                          # Seed-if-missing: the PVC copy owns config after first boot so edits made
+                          # through OpenClaw (onboard, channels add, doctor --fix, Control UI) survive
+                          # restarts. ConfigMap edits need an explicit reseed (see docs/install/kubernetes.md).
+                          [ -f /state-volume/home/openclaw.json ] || cp /config/openclaw.json /state-volume/home/openclaw.json
+                          mkdir -p /state-volume/home/workspace
+                          [ -f /state-volume/home/workspace/AGENTS.md ] || cp /config/AGENTS.md /state-volume/home/workspace/AGENTS.md
+                          # fsGroup leaves the root-owned emptyDir non-sticky. Mount an owned
+                          # sticky child at /tmp so the unsafe volume root is not an ancestor.
+                          mkdir -p /tmp-volume/gateway-tmp && chmod 1777 /tmp-volume/gateway-tmp || { echo "init-config: cannot prepare sticky-protected /tmp; ensure tmp-volume is writable by UID 1000" >&2; exit 1; }
+                        # OpenClaw's manifest sets runAsUser and runAsGroup only.
+                        # The other four fields go beyond it: the script writes
+                        # to the two mounted volumes and nowhere else, so it
+                        # needs no writable root filesystem, no capability and no
+                        # privilege escalation. Unproven live: busybox:1.38 has
+                        # not been run under this securityContext.
+                        securityContext:
+                          runAsNonRoot: true
+                          runAsUser: 1000
+                          runAsGroup: 1000
+                          allowPrivilegeEscalation: false
+                          readOnlyRootFilesystem: true
+                          capabilities:
+                            drop:
+                            - ALL
+                        resources:
+                          requests:
+                            memory: 32Mi
+                            cpu: 50m
+                          limits:
+                            memory: 64Mi
+                            cpu: 100m
+                        volumeMounts:
+                        - name: openclaw-home
+                          mountPath: /state-volume
+                        - name: config
+                          mountPath: /config
+                        - name: tmp-volume
+                          mountPath: /tmp-volume
+                      containers:
+                      - name: gateway
+                        image: {{ $image | quote }}
+                        imagePullPolicy: IfNotPresent
+                        command:
+                        - node
+                        - /app/dist/index.js
+                        - gateway
+                        - run
+                        ports:
+                        - name: gateway
+                          containerPort: 18789
+                          protocol: TCP
+                        env:
+                        - name: HOME
+                          value: /home/node
+                        - name: OPENCLAW_CONFIG_DIR
+                          value: /home/node/.openclaw
+                        # Private SQLite snapshots need a writable cache on the
+                        # read-only root filesystem.
+                        - name: XDG_CACHE_HOME
+                          value: /home/node/.openclaw/.cache
+                        - name: NODE_ENV
+                          value: production
+                        # OPENCLAW_GATEWAY_TOKEN and the model provider keys.
+                        envFrom:
+                        - secretRef:
+                            name: {{ $envSecret | quote }}
+                        resources:
+                          requests:
+                            cpu: {{ $cpu | default "250m" | quote }}
+                            memory: {{ $memory | default "512Mi" | quote }}
+                          limits:
+                            cpu: {{ $cpu | default "1" | quote }}
+                            memory: {{ $memory | default "2Gi" | quote }}
+                        # The probes assert the JSON contract, not only the status
+                        # code: the Control UI answers 200 on unknown paths, so a
+                        # status-only check would pass against an image without
+                        # the probe route.
+                        startupProbe:
+                          exec:
+                            command:
+                            - node
+                            - -e
+                            - "require('http').get('http://127.0.0.1:18789/readyz', r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { process.exit(r.statusCode < 400 && JSON.parse(b).ready === true ? 0 : 1); } catch { process.exit(1); } }); }).on('error', () => process.exit(1))"
+                          periodSeconds: 10
+                          timeoutSeconds: 5
+                          failureThreshold: 30
+                        livenessProbe:
+                          exec:
+                            command:
+                            - node
+                            - -e
+                            - "require('http').get('http://127.0.0.1:18789/healthz', r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { process.exit(r.statusCode < 400 && JSON.parse(b).ok === true ? 0 : 1); } catch { process.exit(1); } }); }).on('error', () => process.exit(1))"
+                          initialDelaySeconds: 60
+                          periodSeconds: 30
+                          timeoutSeconds: 10
+                        readinessProbe:
+                          exec:
+                            command:
+                            - node
+                            - -e
+                            - "require('http').get('http://127.0.0.1:18789/readyz', r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { process.exit(r.statusCode < 400 && JSON.parse(b).ready === true ? 0 : 1); } catch { process.exit(1); } }); }).on('error', () => process.exit(1))"
+                          initialDelaySeconds: 15
+                          periodSeconds: 10
+                          timeoutSeconds: 5
+                        volumeMounts:
+                        - name: openclaw-home
+                          mountPath: /home/node/.openclaw
+                          subPath: home
+                        - name: tmp-volume
+                          mountPath: /tmp
+                          subPath: gateway-tmp
+                        securityContext:
+                          runAsNonRoot: true
+                          runAsUser: 1000
+                          runAsGroup: 1000
+                          allowPrivilegeEscalation: false
+                          readOnlyRootFilesystem: true
+                          capabilities:
+                            drop:
+                            - ALL
+                      volumes:
+                      - name: openclaw-home
+                        persistentVolumeClaim:
+                          claimName: {{ $name }}-data
+                      - name: config
+                        configMap:
+                          name: {{ $configMap | quote }}
+                      - name: tmp-volume
+                        emptyDir: {}
+            readiness:
+              policy: DeriveFromCelQuery
+              celQuery: object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')
+          ---
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-service
+            annotations:
+              {{ setResourceNameAnnotation "service" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                spec:
+                  type: ClusterIP
+                  selector:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                  ports:
+                  - name: gateway
+                    port: 18789
+                    targetPort: 18789
+                    protocol: TCP
+          {{- $objects = 6 }}
+          {{- if $host }}
+          ---
+          # The Gateway speaks WebSocket, so ingress-nginx's 60 s read and send
+          # timeouts are raised to an hour. The need is taken from a third-party
+          # guide and is unverified; another ingress class ignores both.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-ingress
+            annotations:
+              {{ setResourceNameAnnotation "ingress" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            forProvider:
+              manifest:
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: {{ $name | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                  annotations:
+                    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+                    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+                spec:
+                  ingressClassName: {{ $ingressClass | quote }}
+                  # The TLS Secret is the user's (or cert-manager's), in the
+                  # target namespace; the Composition never sees it. Always
+                  # rendered: a host without tlsSecretName is refused above.
+                  tls:
+                  - hosts:
+                    - {{ $host | quote }}
+                    secretName: {{ $tls | quote }}
+                  rules:
+                  - host: {{ $host | quote }}
+                    http:
+                      paths:
+                      - path: /
+                        pathType: Prefix
+                        backend:
+                          service:
+                            name: {{ $name | quote }}
+                            port:
+                              number: 18789
+          {{- $objects = add1 $objects }}
+          {{- end }}
           {{- end }}
           {{- /* Publishing (spec.publish.railway): write the endpoint to an
                  existing Railway service as a Variable, if the operator's
@@ -617,9 +1089,9 @@ spec:
                  first run of a reconcile (the target has not been fetched yet),
                  which is not the same as a target that does not exist: then the
                  key is there and its items are empty. The preset and prefix
-                 check repeats what the XRD's CEL rule already guarantees, so a
-                 helm or manifests workload and an in-cluster or plain-http
-                 endpoint are never published. */}}
+                 check repeats what the XRD's CEL rule already guarantees, so an
+                 openclaw, helm or manifests workload and an in-cluster or
+                 plain-http endpoint are never published. */}}
           {{- $target := dict }}
           {{- if not (and (eq $spec.preset "hermes") (hasPrefix "https://" $endpoint)) }}
           {{- $verdict = "refused: only the https endpoint of a hermes workload is published" }}

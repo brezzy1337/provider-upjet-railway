@@ -37,7 +37,7 @@ and `Workload` were proven live on a DigitalOcean cluster on 2026-12-05; `Railwa
 | Kind                   | What it does                                                             |
 |------------------------|--------------------------------------------------------------------------|
 | `KubernetesCluster`    | Provisions a DigitalOcean Kubernetes cluster                             |
-| `Workload`             | Runs a Hermes agent, a Helm chart or plain manifests on such a cluster   |
+| `Workload`             | Runs Hermes, OpenClaw, a Helm chart or plain manifests on such a cluster |
 | `RailwayPublishTarget` | Lets a `Workload` write its HTTPS endpoint to a Railway service variable |
 
 [Platform APIs overview](platform/overview.md) has the flow from a cluster to an endpoint published

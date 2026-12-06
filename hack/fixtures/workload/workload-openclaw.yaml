@@ -1,0 +1,43 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). The
+# openclaw preset applied onto the plane itself through ProviderConfig local:
+# the Composition renders the Namespace, the env Secret (copied from
+# openclaw-probe-env, secret-openclaw-env.yaml, by provider-kubernetes
+# references.patchesFrom), the ConfigMap that seeds openclaw.json and
+# AGENTS.md, the PVC, the Deployment, the Service and, because host is set,
+# the Ingress: seven Objects. host and tlsSecretName together make
+# status.endpoint https://openclaw.probe.invalid, which is also the one origin
+# openclaw.json allows the Control UI from. The Composition never reads the TLS
+# Secret, it only renders its name into the Ingress, and no probe-tls exists.
+# A host needs trustedProxies (the XRD refuses one without the other): the
+# list is written to gateway.trustedProxies in openclaw.json, and verify reads
+# it back from there.
+# The plane has no nodes, so the Deployment never gets an available replica:
+# verify expects its Object to stay Ready=False (Synced=True) and the Workload
+# never to reach Ready here. The host is in the reserved .invalid TLD, so
+# nothing resolves it.
+#
+# verify derives its admission cases and its refused updates from this file
+# with sed, so keep the layout: the `  preset: openclaw` line, the
+# `  openclaw:` line with the block last in the file, and its `    host:`,
+# `    tlsSecretName:` and `    trustedProxies:` lines, the last with its
+# list on that one line. No `image` line: verify adds one, and reads the
+# XRD's default through this file.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-openclaw
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: openclaw
+  targetNamespace: workload-openclaw
+  openclaw:
+    secretRef:
+      name: openclaw-probe-env
+    host: openclaw.probe.invalid
+    tlsSecretName: probe-tls
+    # An example range that stands for the target cluster's pod range (where
+    # the ingress controller's pods get their addresses). Nothing runs on the
+    # plane, so no proxy is behind it.
+    trustedProxies: [10.244.0.0/16]

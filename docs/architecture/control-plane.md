@@ -13,7 +13,10 @@ expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), r
 `Workload` XRD, with a `hermes` preset and the custom `helm` and `manifests` presets beside it,
 composes them onto a provisioned cluster through provider-kubernetes and provider-helm (built and
 proven on the harness 2026-11-29; see [The Workload API](#the-workload-api) and the
-[roadmap](../roadmap.md), Phase 3).
+[roadmap](../roadmap.md), Phase 3). A second agent preset, `openclaw`, for an
+[OpenClaw](https://github.com/openclaw/openclaw) Gateway, is in PR #30, open and not merged on
+2026-12-05; it was proven live on DOKS on 2026-12-05 (start-up, endpoint, Control UI page; no
+model call).
 
 The control plane lives in this repository, under `cluster/images/control-plane/` (Dockerfile,
 Makefile, the `control-plane.sh` supervisor) with `hack/native-cluster.sh` as its Docker-less test
@@ -110,8 +113,10 @@ cluster ([report](../reports/2026-12-05.md)); its third item, the `Workload` API
 `helm` and `manifests` presets, is
 built and proven on the harness against the plane itself (2026-11-29, [report](../reports/2026-11-29.md);
 see [The Workload API](#the-workload-api)), and its `helm` and `hermes` presets were proven live on
-that cluster the same day; its fourth item, publishing the endpoint to Railway, is proven on the
-harness only; EKS and GKE follow in Phase 4.
+that cluster the same day (a fourth preset, `openclaw`, is in PR #30, open and not merged on
+2026-12-05, and was proven live on a second DOKS cluster that day, without a model call); its
+fourth item, publishing
+the endpoint to Railway, is proven on the harness only; EKS and GKE follow in Phase 4.
 
 ## The state root
 
@@ -692,14 +697,19 @@ both with `gotemplating.fn.crossplane.io/ready: "True"` (a ProviderConfig is rea
 argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026-12-05 the live
 composite, with both ProviderConfigs composed, reached Ready.
 
-**Three presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
-XRD carries eleven CEL rules. Eight sit on `spec`: seven require exactly the block of the same name
-(`hermes`, `helm` or `manifests`), `apiVersion` and `kind` on every manifest item,
-`allowClusterScoped` for a cluster-scoped kind, `url` or `repository` plus `name` for a chart, and
-`version` on a chart, and the eighth allows `publish` only with the `hermes` preset and its `host`
-and `tlsSecretName`. Two sit at the schema root and one on `spec.publish.railway.variableName`; they
-belong to publishing, below. A new preset is a new branch and a new schema block, and the XR needs
-no selector. `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
+**Four presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
+XRD carries sixteen CEL rules (with PR #30, open and not merged on 2026-12-05). Eleven sit on
+`spec`: eight require exactly the block of the same name (`hermes`, `openclaw`, `helm` or
+`manifests`),
+`apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a cluster-scoped kind,
+`url` or `repository` plus `name` for a chart, and `version` on a chart; the ninth allows
+`publish` only with the `hermes` preset and its `host` and `tlsSecretName`; the tenth and the
+eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
+`openclaw.trustedProxies`. Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
+they were at creation. Two sit at the schema root and one on
+`spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
+branch and a new schema block, and the XR needs no selector.
+`manifests` renders a Namespace `Object` plus one `Object` per item with the item's
 `metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
 Deployment of `nousresearch/hermes-agent:v0.23.4` running `gateway run` with
@@ -729,6 +739,48 @@ never passes through the Composition: the `secret` Object has no `data`, and pro
 copies it at reconcile time from the Secret `spec.hermes.secretRef` names in the XR's namespace
 (`spec.references[].patchesFrom`). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
+
+**The `openclaw` preset** (PR #30, open and not merged on 2026-12-05; decided by the user on
+2026-12-05; proven live on DOKS on 2026-12-05 (start-up, endpoint, Control UI page; no model
+call)).
+[OpenClaw](https://github.com/openclaw/openclaw) is a self-hosted AI agent gateway. The branch
+follows the Kubernetes manifests OpenClaw publishes
+([docs.openclaw.ai/install/kubernetes](https://docs.openclaw.ai/install/kubernetes)) and renders
+the same kinds as `hermes` plus a ConfigMap: Objects for a Namespace, a Secret copied from
+`spec.openclaw.secretRef` by the same mechanism, a ConfigMap that seeds `openclaw.json`, a
+PersistentVolumeClaim (default 10Gi) whose `home` directory is mounted at `/home/node/.openclaw`,
+a Deployment of
+`ghcr.io/openclaw/openclaw:2026.11.10-slim` with one replica, strategy `Recreate` and an init
+container, a Service on 18789 and, when `host` is set, an Ingress with TLS. `status.endpoint` is
+`https://<host>` with a host and `http://<name>.<targetNamespace>.svc:18789` without one. It is a
+preset of its own, not a generalised `hermes`, because the two pods share little beyond their
+kinds; the argument is under Decided in
+[Session 4 of the 2026-12-05 report](../reports/2026-12-05.md#session-4-2026-12-05-duplicate-test-and-the-openclaw-preset).
+The design points, one clause each. The design is owned by
+[The openclaw preset](../../cluster/compositions/workload/README.md#the-openclaw-preset) of the
+Composition README, the user guidance by the [Workload](../platform/workload.md#openclaw) page:
+
+- **TLS is required with `host`**, by a CEL rule, so that the gateway token and the Control UI
+  never travel over plain HTTP.
+- **`host` is fixed at creation**, by a transition rule, because the allowed origin is seeded to
+  the state volume on first boot only. The rule holds while the preset stays `openclaw`; whether
+  `spec.preset` should be immutable is open ([roadmap](../roadmap.md)).
+- **Trusted proxies are required with `host` and fixed at creation** (from the live run of
+  2026-12-05), as a field the user fills and not a broad default; catch-all ranges are refused.
+- **The state directory is a `home` child of the volume** (from the same run), because the
+  Gateway refuses a group-writable volume root.
+- **Both containers are hardened**: the init container gets the Gateway's restrictions, which
+  goes beyond OpenClaw's manifest
+  ([The openclaw container's security
+  context](../../cluster/compositions/workload/README.md#the-openclaw-containers-security-context)).
+- **Other deliberate differences from OpenClaw's manifest** (the `lan` bind, the credentials
+  from the Workload's Secret, a newer image pin) are listed in the Composition README.
+
+**Sizing and publishing.** The default requests are OpenClaw's own and did not fit one
+`s-1vcpu-2gb` node on the live run; whether to raise the default memory request is open (see
+"Sizing" on the [Workload](../platform/workload.md#openclaw) page). `spec.publish` stays
+`hermes`-only: an openclaw Workload that sets it is refused at admission, and extending it is a
+possible follow-up, not decided.
 
 **Publishing the endpoint to Railway** (Phase 3 item 4; PR #26, redesigned in its fix round and
 merged on 2026-12-04; harness-proven only). The optional `spec.publish.railway` writes the `hermes`
@@ -818,6 +870,11 @@ available, its Object stays `Ready=False` and the `probe-hermes` Workload never 
 expected, and asserted); and the probe proves the wiring, not Hermes itself, which was a question
 for the live cluster.
 
+The `openclaw` preset was rendered the same way on 2026-12-05: the seven objects of an openclaw
+Workload with `host` and `tlsSecretName` were applied to the harness plane, and the two `host`
+rules were tried by hand there and refused their cases. The same limit holds: no pod runs there,
+so the render says nothing about OpenClaw itself; that was the question for the live run below.
+
 **What the live run proved** (2026-12-05, on the DOKS cluster of the previous section; the
 [2026-12-05 report](../reports/2026-12-05.md) has the times). The `helm` preset: a Workload
 installing ingress-nginx 4.13.0 was Ready 42 s after it was applied, and DigitalOcean assigned the
@@ -836,11 +893,29 @@ Workloads are deleted, and their composed objects awaited, before the `Kubernete
 logs at start that its API server is network-accessible and its terminal backend is `local`
 (unsandboxed); recorded on the [Workload](../platform/workload.md) page, not acted on.
 
-Still to prove live: the `manifests` preset on DOKS, a real model call (the model key was a
-placeholder), `readOnlyRootFilesystem`, and publishing. Publishing needs a real Railway service and environment named
-on a `RailwayPublishTarget`: no `Variable` has been written to Railway from a `Workload` yet, and
-the takeover by upsert and the redeploy on every variable write have only been read in the
-upstream provider's source.
+**The `openclaw` live run** (2026-12-05, on a second DOKS cluster, `claw-dev` in `sfo3`; the plane
+ran deployment `b90be3d3` with the `Workload` XRD and Composition of the PR #30 branch loaded by
+hand, so a restart returns it to `main`'s copies until the PR is merged and deployed). A Workload
+created fresh with the final template was Ready 126 s after creation with 7 objects; the init
+container completed under its hardened security context, the volume was bound on
+`do-block-storage`, and the pod ran as UID 1000 on a read-only root filesystem with no restart.
+Through ingress-nginx over HTTPS, `/healthz` and `/readyz` answered 200, `/` served the Control UI
+page, a WebSocket upgrade answered 101 (with and without a bearer header, so it says nothing
+about the token) and plain HTTP 308. After the pod was deleted it was ready again in 50 s with
+its workspace file present, and deleting the Workload removed its objects, namespace and volume
+from the cluster (DigitalOcean's side was not read). The run produced the two design points
+above and the sizing finding; the
+[2026-12-05 report](../reports/2026-12-05.md#session-5-2026-12-05-openclaw-live-proof-on-doks)
+has the account.
+
+Still to prove live: the `manifests` preset on DOKS, a real model call (the model keys were
+placeholders), `readOnlyRootFilesystem` on the hermes container, for `openclaw` the gateway token
+on the WebSocket protocol, the Control UI in a browser, the variant without `host` and memory
+over a long run, and publishing. Publishing needs a
+real Railway service and environment named on a `RailwayPublishTarget`:
+no `Variable` has been written to Railway from a
+`Workload` yet, and the takeover by upsert and the redeploy on every variable write have only been
+read in the upstream provider's source.
 
 ## Capacity: etcd quota, snapshots and memory
 

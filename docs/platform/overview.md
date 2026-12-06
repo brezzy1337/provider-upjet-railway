@@ -21,18 +21,23 @@ the plane again ([2026-12-05 report](../reports/2026-12-05.md)). What DigitalOce
 after the delete was not checked by the session. The run found two bugs in the Compositions. The
 fixes were applied to the live plane by hand for the proof. They were then merged as `9153a8d`
 (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`), so a plane booted from the
-image has them. No cluster or Workload has been created since that deploy.
+image has them. No hermes Workload has been created since that deploy. The openclaw run that day
+created two clusters through that plane; its `helm` and `openclaw` Workloads used the PR #30
+branch's `Workload` XRD and Composition, loaded by hand.
 Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
-harness only, with fake tokens: nothing has been written to Railway from a `Workload`. Also not
-proven live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a
-real model call by the agent. Each page says what was and was not proven for its kind.
+harness only, with fake tokens: nothing has been written to Railway from a `Workload`. The
+`openclaw` preset (PR #30, open and not merged on 2026-12-05) was proven live on DOKS on
+2026-12-05 (no model call); see
+[What is proven for openclaw](workload.md#what-is-proven-for-openclaw). Not proven
+live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a real
+model call by an agent. Each page says what was and was not proven for its kind.
 
 ## The three kinds
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
 | [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of three presets: `hermes`, `helm`, `manifests` | PR #25 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset is in PR #30, open and not merged on 2026-12-05 | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` proven live on DOKS on 2026-12-05 (no model call); see [what is proven](workload.md#what-is-proven-for-openclaw) |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the
@@ -56,7 +61,10 @@ flow with the components behind it.
    example an ingress controller ([Workload](workload.md#helm)).
 4. **A `Workload` with `preset: hermes`** runs the agent, and with `host` and `tlsSecretName` set
    serves it on `https://<host>`, which it reports in `status.endpoint`
-   ([Workload](workload.md#hermes)).
+   ([Workload](workload.md#hermes)). `preset: openclaw` runs an OpenClaw Gateway in the same way
+   ([Workload](workload.md#openclaw)); there `host` requires `tlsSecretName` and
+   `trustedProxies`, the node needs about 3 GiB of memory allocatable, and its endpoint cannot be
+   published in steps 5 and 6.
 5. **The operator creates a `RailwayPublishTarget`** that names the application's Railway service
    and environment, the variable names that may be written there, and the namespaces allowed to
    write them ([Publish an endpoint to Railway](publish-to-railway.md)).
@@ -68,6 +76,7 @@ Deletion runs the other way: remove the Workloads before their `KubernetesCluste
 Workload needs the cluster's `ProviderConfig`s to clean up what it applied. Deleting a Workload
 returns at once and the cleanup runs in the background (about 70 to 90 seconds on 2026-12-05), so
 wait for it to finish before deleting the cluster ([Workload, Deleting](workload.md#deleting)).
+On 2026-12-05 a cluster deleted right after its Workloads left three composed objects stuck.
 
 ## Checking that the plane serves them
 
