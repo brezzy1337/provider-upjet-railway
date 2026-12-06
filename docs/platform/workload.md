@@ -37,9 +37,11 @@ against the control plane's own API server), a real model call (the model key wa
 `readOnlyRootFilesystem` on the hermes container, and
 [publishing the endpoint](#publishing-the-endpoint) to Railway.
 
-The `openclaw` preset is in PR #30, open and not merged on 2026-12-05. It was proven live on a
-DOKS cluster that day, once, from the branch's build: the Gateway started, the endpoint answered
-over HTTPS through the Ingress and served the Control UI page. No model call was made.
+The `openclaw` preset was merged on 2026-12-06 as `6260da7` (PR #30) and deployed to Railway the
+same day (deployment `a654c8c5`). It was proven live on a DOKS cluster on 2026-12-05, once, from
+the branch's build: the Gateway started, the endpoint answered over HTTPS through the Ingress and
+served the Control UI page. No model call was made. No Workload has been created from the merged
+image yet.
 What is proven and what is not is listed under
 [What is proven for openclaw](#what-is-proven-for-openclaw).
 
@@ -404,11 +406,14 @@ kubeconfig.
 ### What is proven for openclaw
 
 **Proven live, once, on 2026-12-05**, on a DOKS cluster (`sfo3`, Kubernetes 1.37.2-do.0, one
-`s-2vcpu-4gb` node) with ingress-nginx 4.13.0 and a self-signed certificate. The preset is in
-PR #30, open and not merged on 2026-12-05: the plane ran `main`'s image (deployment `b90be3d3`)
-with the `Workload` XRD and Composition of the PR #30 branch loaded by hand with `kubectl`. A
-restart of the plane returns it to `main`'s copies until PR #30 is merged and `main` is
-deployed. The Workload was created fresh through the plane with the final template and no hand
+`s-2vcpu-4gb` node) with ingress-nginx 4.13.0 and a self-signed certificate. The proof ran on
+the branch build, before the merge: the plane ran `main`'s image of that day (deployment
+`b90be3d3`) with the `Workload` XRD and Composition of the PR #30 branch loaded by hand with
+`kubectl`. PR #30 was merged on 2026-12-06 as `6260da7` and `main` was deployed to Railway the
+same day (deployment `a654c8c5`), so the image now carries the preset and the copies loaded by
+hand are replaced. The last commit of the branch, made after the proof, changed only the
+`trustedProxies` pattern and docs. No Workload has been created from the merged image yet. On
+the run, the Workload was created fresh through the plane with the final template and no hand
 edits:
 
 - **Ready.** `Ready=True` 126 seconds after creation, with 7 objects and `status.endpoint`
@@ -698,8 +703,8 @@ the Composition README has the contract.
   See "The rules for `host`" under [openclaw](#openclaw).
 - **`openclaw` needs a node with about 3 GiB of memory allocatable.** `s-1vcpu-2gb` is too small.
   See "Sizing" under [openclaw](#openclaw).
-- **`openclaw` is proven live once, without a model call, and is in PR #30, open and not merged
-  on 2026-12-05.** See [What is proven](#what-is-proven-for-openclaw).
+- **`openclaw` is proven live once, without a model call, on the branch build of 2026-12-05;
+  nothing has been created from the merged image (PR #30, `6260da7`, deployed 2026-12-06).** See [What is proven](#what-is-proven-for-openclaw).
 - **Only `hermes` can publish its endpoint to Railway.** See
   [Publishing the endpoint](#publishing-the-endpoint).
 - **Creation is eventual.** All composed resources are created in one pass, so an object whose

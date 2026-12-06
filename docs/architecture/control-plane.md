@@ -14,9 +14,9 @@ expected to need roughly 4 GB and 2 CPUs each per the Hermes Docker guidance), r
 composes them onto a provisioned cluster through provider-kubernetes and provider-helm (built and
 proven on the harness 2026-11-29; see [The Workload API](#the-workload-api) and the
 [roadmap](../roadmap.md), Phase 3). A second agent preset, `openclaw`, for an
-[OpenClaw](https://github.com/openclaw/openclaw) Gateway, is in PR #30, open and not merged on
-2026-12-05; it was proven live on DOKS on 2026-12-05 (start-up, endpoint, Control UI page; no
-model call).
+[OpenClaw](https://github.com/openclaw/openclaw) Gateway, was merged on 2026-12-06 as `6260da7`
+(PR #30) and deployed to Railway the same day (deployment `a654c8c5`); it was proven live on
+DOKS on 2026-12-05 (start-up, endpoint, Control UI page; no model call).
 
 The control plane lives in this repository, under `cluster/images/control-plane/` (Dockerfile,
 Makefile, the `control-plane.sh` supervisor) with `hack/native-cluster.sh` as its Docker-less test
@@ -113,8 +113,8 @@ cluster ([report](../reports/2026-12-05.md)); its third item, the `Workload` API
 `helm` and `manifests` presets, is
 built and proven on the harness against the plane itself (2026-11-29, [report](../reports/2026-11-29.md);
 see [The Workload API](#the-workload-api)), and its `helm` and `hermes` presets were proven live on
-that cluster the same day (a fourth preset, `openclaw`, is in PR #30, open and not merged on
-2026-12-05, and was proven live on a second DOKS cluster that day, without a model call); its
+that cluster the same day (a fourth preset, `openclaw`, was proven live on a second DOKS cluster that
+day, without a model call, and was merged on 2026-12-06 as `6260da7`, PR #30, and deployed); its
 fourth item, publishing
 the endpoint to Railway, is proven on the harness only; EKS and GKE follow in Phase 4.
 
@@ -698,7 +698,7 @@ argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026
 composite, with both ProviderConfigs composed, reached Ready.
 
 **Four presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
-XRD carries sixteen CEL rules (with PR #30, open and not merged on 2026-12-05). Eleven sit on
+XRD carries sixteen CEL rules (since PR #30, merged on 2026-12-06 as `6260da7`). Eleven sit on
 `spec`: eight require exactly the block of the same name (`hermes`, `openclaw`, `helm` or
 `manifests`),
 `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a cluster-scoped kind,
@@ -740,9 +740,9 @@ copies it at reconcile time from the Secret `spec.hermes.secretRef` names in the
 (`spec.references[].patchesFrom`). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
 
-**The `openclaw` preset** (PR #30, open and not merged on 2026-12-05; decided by the user on
-2026-12-05; proven live on DOKS on 2026-12-05 (start-up, endpoint, Control UI page; no model
-call)).
+**The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
+`6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on
+2026-12-05 on the branch build (start-up, endpoint, Control UI page; no model call)).
 [OpenClaw](https://github.com/openclaw/openclaw) is a self-hosted AI agent gateway. The branch
 follows the Kubernetes manifests OpenClaw publishes
 ([docs.openclaw.ai/install/kubernetes](https://docs.openclaw.ai/install/kubernetes)) and renders
@@ -895,7 +895,8 @@ logs at start that its API server is network-accessible and its terminal backend
 
 **The `openclaw` live run** (2026-12-05, on a second DOKS cluster, `claw-dev` in `sfo3`; the plane
 ran deployment `b90be3d3` with the `Workload` XRD and Composition of the PR #30 branch loaded by
-hand, so a restart returns it to `main`'s copies until the PR is merged and deployed). A Workload
+hand; since the merge and the deploy of 2026-12-06, deployment `a654c8c5`, the image carries
+them, and no Workload has been created from it yet). A Workload
 created fresh with the final template was Ready 126 s after creation with 7 objects; the init
 container completed under its hardened security context, the volume was bound on
 `do-block-storage`, and the pod ran as UID 1000 on a read-only root filesystem with no restart.
