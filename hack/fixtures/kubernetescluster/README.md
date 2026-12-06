@@ -19,7 +19,10 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    same name to list, for `v1alpha1`, exactly the printer columns `PROVIDER REGION VERSION ENDPOINT
    NODE-SIZE NODES CLUSTER-ID` (declared by the XRD) followed by `SYNCED READY COMPOSITION
    COMPOSITIONREVISION AGE` (the five Crossplane appends; `COMPOSITIONREVISION` is priority 1, so
-   it shows with `-o wide` only), in that order.
+   it shows with `-o wide` only), in that order. A mismatch is one FAIL and does not end the probe;
+   the `kubectl get` table check of step 3 is then not run (no SKIP line, nothing counted: the
+   CRD FAIL already reports the cause). The exact list is tied to the Crossplane pin
+   (`CROSSPLANE_VERSION` in the `Makefile`).
 2. Creates the namespace and removes a leftover `probe` XR from an interrupted run (with the
    finalizer cleanup below), so "rendered" cannot be trivially true.
 3. Applies `xr.yaml` and waits (90 s each) for a `cluster.kubernetes.digitalocean.m.crossplane.io`
@@ -41,8 +44,8 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    `status.providerConfig` to read `probe`, both of which the Composition sets from the spec on
    its first pass. The Composition composes no Secret: the DigitalOcean provider writes the
    kubeconfig Secret itself, under the `writeConnectionSecretToRef` name, once a cluster exists,
-   and the ProviderConfigs read it from there. Last in this step, `kubectl get` on the XR (default
-   output, not `-o wide`) must print a table whose header starts `NAME PROVIDER REGION VERSION
+   and the ProviderConfigs read it from there. Last in this step, and only when the CRD column-list
+   check of step 1 passed, `kubectl get` on the XR (default output, not `-o wide`) must print a table whose header starts `NAME PROVIDER REGION VERSION
    ENDPOINT` and whose row starts `probe digitalocean sfo3`: the API server serves the columns, not
    only the CRD lists them. Whitespace is normalised with `awk`, and the row is compared no
    further than `REGION` because `VERSION` and `ENDPOINT` are empty at this point.

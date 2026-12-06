@@ -262,21 +262,13 @@ is built on a branch; the second part is the next feature to build:
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
-  - **Printer columns on `kubectl get`. Built on the branch `chore/printer-columns` and
-    harness-proven on 2026-12-06; not merged, not deployed to Railway, and no live cluster was
-    used.** `kubectl get kubernetesclusters` shows `NAME`, `PROVIDER`, `REGION`, `VERSION` and
-    `ENDPOINT`, and `-o wide` adds `NODE-SIZE`, `NODES` and `CLUSTER-ID`. `kubectl get workloads`
-    shows `NAME`, `PRESET`, `CLUSTER` and `ENDPOINT`, and `-o wide` adds `TARGET-NAMESPACE`,
-    `OBJECTS` and `PUBLISH`. Crossplane 2.2.1 appends its own columns after these: `SYNCED`,
-    `READY`, `COMPOSITION` and `AGE`, and `COMPOSITIONREVISION` with `-o wide`. Readiness is
-    Crossplane's `READY` and `SYNCED`, not a declared column. `VERSION` prints a new status field,
-    `status.version`: the version slug the cloud reports, empty until it is reported. A `Workload`
-    has no region or version of its own; those are on its cluster, so it shows `CLUSTER` instead.
-    On the harness with the fake tokens, `verify` passes 233 checks, 0 FAIL, 2 SKIP (228 before
-    the change). Where kubectl places the wide-only columns relative to each other was not
-    observed ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
-    [Workload](platform/workload.md#kubectl-columns),
-    [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns)).
+  - **Printer columns on `kubectl get` for `KubernetesCluster` and `Workload`. Built and
+    harness-proven on 2026-12-06 (`verify` 233 PASS, 0 FAIL, 2 SKIP with the fake tokens);
+    [PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32) is open, not merged
+    and not deployed to Railway, and no live cluster was used.** The columns are listed on the
+    platform pages ([KubernetesCluster](platform/kubernetescluster.md#kubectl-columns),
+    [Workload](platform/workload.md#kubectl-columns)); the record of the session is in the
+    [2026-12-06 report](reports/2026-12-06.md#session-2-2026-12-06-kubectl-printer-columns).
   - **An admin dashboard. Planned, not built; its form was decided by the user on 2026-12-06.** It
     is a generated static page: a script reads the plane with the admin kubeconfig. There is no
     second Railway service, no login and no new credential. The page is grouped by plane

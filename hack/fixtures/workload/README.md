@@ -99,8 +99,11 @@ Setup (a failure at any step ends the probe instead of cascading):
    for the generated CRD of the same name to list, for `v1alpha1`, exactly the printer columns
    `PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH` (declared by the XRD) followed by
    `SYNCED READY COMPOSITION COMPOSITIONREVISION AGE` (the five Crossplane appends;
-   `COMPOSITIONREVISION` is priority 1, so it shows with `-o wide` only), in that order; a mismatch is one FAIL
-   and does not end the probe.
+   `COMPOSITIONREVISION` is priority 1, so it shows with `-o wide` only), in that order. A mismatch
+   is one FAIL and does not end the probe; the `kubectl get` table check of the manifests preset
+   (check 1 below) is then not run (no SKIP line, nothing counted: the CRD FAIL already reports
+   the cause). The exact list is tied to the Crossplane pin (`CROSSPLANE_VERSION` in the
+   `Makefile`).
 2. Creates `workload-probe`, builds `local-kubeconfig` as above, applies `providerconfig-local.yaml`
    `secret-hermes-env.yaml` and `secret-openclaw-env.yaml`.
 3. Removes leftovers of an interrupted run: the eight XRs (`probe-manifests`, `probe-hermes`,
@@ -120,8 +123,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `namespace` and `manifest-0`; for `kubectl -n workload-target get configmap probe-cm` to show
    `data.hello: world` (so the Composition overwrote `should-be-overwritten`); for the XR to be
    `Ready=True`; and for `status.targetNamespace workload-target`, `status.providerConfig local`
-   and `status.objects 2` (an integer: the namespace plus one per item); then `kubectl get` on the
-   XR (default output) must print a table whose header starts `NAME PRESET CLUSTER ENDPOINT` and
+   and `status.objects 2` (an integer: the namespace plus one per item); then, only when the
+   CRD column-list check of setup step 1 passed, `kubectl get` on the XR (default output) must print a table whose header starts `NAME PRESET CLUSTER ENDPOINT` and
    whose row starts `probe-manifests manifests local` (compared no further: `ENDPOINT` is empty
    for this preset).
 2. **Guardrails.** `kubectl apply --dry-run=server` of `workload-manifests-denied.yaml` must fail

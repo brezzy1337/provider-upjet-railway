@@ -549,8 +549,11 @@ whose `render` step (function-go-templating) emits one
 `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster` with `destroyAllAssociatedResources:
 true` and `writeConnectionSecretToRef.name` set to the XR's `spec.connectionSecretName`, since
 2026-11-29 the two per-cluster `ProviderConfig`s for the `Workload` API (next section), plus a
-status document (`kubeconfigSecretName`, `providerConfig`, `clusterId`, `endpoint`), and whose
-`ready` step is function-auto-ready. The namespaced group (`kubernetes.digitalocean.m.crossplane.io`)
+status document (`kubeconfigSecretName`, `providerConfig`, `clusterId`, `endpoint`, and `version`,
+the observed version, empty until the cloud reports one), and whose
+`ready` step is function-auto-ready. The XRD also declares printer columns for `kubectl get`; they
+are listed under
+[KubernetesCluster, kubectl columns](../platform/kubernetescluster.md#kubectl-columns). The namespaced group (`kubernetes.digitalocean.m.crossplane.io`)
 is what a Composition composes in Crossplane 2.x, as for the Railway `Project`. The second is
 `cluster/compositions/workload/`, [The Workload API](#the-workload-api). For usage rather than
 design, read [KubernetesCluster](../platform/kubernetescluster.md).

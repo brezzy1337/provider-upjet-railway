@@ -54,8 +54,8 @@ v2.2.1 the list is `CompositeResourcePrinterColumns` in `internal/xcrd/schemas.g
 | `kubectl get kubernetesclusters`    | `PROVIDER` (`spec.provider`), `REGION` (`spec.region`), `VERSION` (`status.version`), `ENDPOINT` (`status.endpoint`), then `SYNCED`, `READY`, `COMPOSITION`, `AGE`. |
 | `-o wide` adds                      | `NODE-SIZE` (`spec.nodeSize`), `NODES` (`spec.nodeCount`), `CLUSTER-ID` (`status.clusterId`), and Crossplane's `COMPOSITIONREVISION`. |
 
-`VERSION` and `ENDPOINT` are empty until the cloud reports them. Where kubectl places the wide
-columns relative to Crossplane's own was not checked on a plane.
+`VERSION` and `ENDPOINT` are empty until the cloud reports them. What is proven about the columns
+is on the [KubernetesCluster page](../../../docs/platform/kubernetescluster.md#kubectl-columns).
 
 ## What the Composition renders
 
@@ -270,7 +270,7 @@ error strings in the report of [2026-12-05](../../../docs/reports/2026-12-05.md)
 - **Live, proven**: a `KubernetesCluster` (`sfo3`, `s-1vcpu-2gb`, 1 node, default version) reached
   Cluster and composite `Ready` about 7 minutes after the create was accepted, with both
   ProviderConfigs composed, so the composite does become Ready with them. The four status fields
-  were set, the Secret's key names were confirmed, a kubeconfig read from `raw_config` listed the
+  that existed then were set (`status.version` did not exist yet), the Secret's key names were confirmed, a kubeconfig read from `raw_config` listed the
   node, and a helm-preset and a hermes-preset `Workload` ran through the two ProviderConfigs (see
   [`../workload/README.md`](../workload/README.md)).
 - **Live, the version fix, proven on the running cluster only**: the final template was applied to

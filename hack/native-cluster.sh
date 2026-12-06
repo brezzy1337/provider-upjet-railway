@@ -874,10 +874,17 @@ kubernetescluster_probe() {
   # is compared, in order, so a column declared twice or dropped is a FAIL.
   # Waited for: Established can still be True from before an XRD change while
   # the CRD has yet to be rewritten.
+  # The full-list comparison is deliberately tied to the Crossplane pin
+  # (CROSSPLANE_VERSION in the Makefile, 2.2.1): a Crossplane bump that adds,
+  # removes or reorders its own appended columns must update the expected
+  # lists in both probes (here and in workload_probe). It is kept exact
+  # because the exact comparison is also what catches a column declared twice.
   check "CRD ${xrd} v1alpha1 serves the printer columns PROVIDER REGION VERSION ENDPOINT NODE-SIZE NODES CLUSTER-ID (from the XRD) followed by SYNCED READY COMPOSITION COMPOSITIONREVISION AGE (appended by Crossplane), in that order" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" get "customresourcedefinition.apiextensions.k8s.io/$3" \
       -o jsonpath="{.spec.versions[?(@.name==\"v1alpha1\")].additionalPrinterColumns[*].name}" 2>/dev/null)" = "$4" ]' \
     _ "$BIN/kubectl" "$KC" "$xrd" "PROVIDER REGION VERSION ENDPOINT NODE-SIZE NODES CLUSTER-ID SYNCED READY COMPOSITION COMPOSITIONREVISION AGE"
+  # Remembered for the table check below, which runs only when this passed.
+  local cols_ok="${_check_ok}"
   "${k[@]}" create ns "$ns" --dry-run=client -o yaml | "${k[@]}" apply -f - >/dev/null 2>&1
   # A leftover XR from an interrupted run would make "rendered" trivially true.
   kubernetescluster_teardown "$ns" "$xr" "$secret" \
@@ -921,12 +928,19 @@ kubernetescluster_probe() {
   # widths do not matter. The header has no empty cell and is compared over its
   # first five names; of the row only NAME, PROVIDER and REGION are compared,
   # because VERSION and ENDPOINT are empty here (no cloud reports them) and an
-  # empty cell would shift every field after it.
-  check "kubectl get of XR ${xr} prints a table whose header starts NAME PROVIDER REGION VERSION ENDPOINT and whose row starts ${xr} digitalocean sfo3 (the API server serves the XRD's printer columns)" \
-    bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" 2>/dev/null) || exit 1
-      [ "$(printf "%s\n" "$out" | awk "NR==1{print \$1,\$2,\$3,\$4,\$5}")" = "NAME PROVIDER REGION VERSION ENDPOINT" ] || exit 1
-      [ "$(printf "%s\n" "$out" | awk "NR==2{print \$1,\$2,\$3}")" = "$4 digitalocean sfo3" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk"
+  # empty cell would shift every field after it. The check relies on the
+  # single-object form `kubectl get <kind> <name> -n <ns>`; with `-A` a
+  # NAMESPACE column would come first and shift every field.
+  # Run only when the CRD column-list check above passed: a wrong list would
+  # fail here too, from the same cause. When it is skipped nothing is printed
+  # (no SKIP line) and nothing is counted; the CRD FAIL already reports it.
+  if [ "${cols_ok}" = 1 ]; then
+    check "kubectl get of XR ${xr} prints a table whose header starts NAME PROVIDER REGION VERSION ENDPOINT and whose row starts ${xr} digitalocean sfo3 (the API server serves the XRD's printer columns)" \
+      bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" 2>/dev/null) || exit 1
+        [ "$(printf "%s\n" "$out" | awk "NR==1{print \$1,\$2,\$3,\$4,\$5}")" = "NAME PROVIDER REGION VERSION ENDPOINT" ] || exit 1
+        [ "$(printf "%s\n" "$out" | awk "NR==2{print \$1,\$2,\$3}")" = "$4 digitalocean sfo3" ]' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk"
+  fi
   # The provider must have run Terraform (init from the mirror, then a refresh
   # against the API) and been refused: Synced=False with a message that is not
   # one of the init-stage failures (refused_by_api, top level).
@@ -1591,11 +1605,14 @@ workload_probe() {
   product_api_ready "$xrd" "$comp" || return 0
   # As in kubernetescluster_probe: the XRD's six columns, then the five
   # Crossplane appends to the CRD it generates (COMPOSITIONREVISION among
-  # them, wide-only), the whole list in order.
+  # them, wide-only), the whole list in order. The exact list is tied to the
+  # Crossplane pin; see the comment there before changing it.
   check "CRD ${xrd} v1alpha1 serves the printer columns PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH (from the XRD) followed by SYNCED READY COMPOSITION COMPOSITIONREVISION AGE (appended by Crossplane), in that order" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" get "customresourcedefinition.apiextensions.k8s.io/$3" \
       -o jsonpath="{.spec.versions[?(@.name==\"v1alpha1\")].additionalPrinterColumns[*].name}" 2>/dev/null)" = "$4" ]' \
     _ "$BIN/kubectl" "$KC" "$xrd" "PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH SYNCED READY COMPOSITION COMPOSITIONREVISION AGE"
+  # Remembered for the table check below, which runs only when this passed.
+  local cols_ok="${_check_ok}"
   # A probe namespace still Terminating from an earlier run cannot take new
   # objects, and it never finishes when that run's cascade was slower than its
   # wait: the namespace deletion then removed ProviderConfig local and its
@@ -1647,12 +1664,16 @@ workload_probe() {
   # The table the API server prints for the namespaced XR (default output, as
   # in kubernetescluster_probe). The header has no empty cell; of the row only
   # NAME, PRESET and CLUSTER are compared, because ENDPOINT is empty for the
-  # manifests preset and an empty cell would shift every field after it.
-  check "kubectl get of Workload ${xr_m} prints a table whose header starts NAME PRESET CLUSTER ENDPOINT and whose row starts ${xr_m} manifests local (the API server serves the XRD's printer columns)" \
-    bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" 2>/dev/null) || exit 1
-      [ "$(printf "%s\n" "$out" | awk "NR==1{print \$1,\$2,\$3,\$4}")" = "NAME PRESET CLUSTER ENDPOINT" ] || exit 1
-      [ "$(printf "%s\n" "$out" | awk "NR==2{print \$1,\$2,\$3}")" = "$4 manifests local" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk"
+  # manifests preset and an empty cell would shift every field after it. As
+  # there, it relies on the single-object form of `kubectl get` and runs only
+  # when the CRD column-list check passed (otherwise silent and uncounted).
+  if [ "${cols_ok}" = 1 ]; then
+    check "kubectl get of Workload ${xr_m} prints a table whose header starts NAME PRESET CLUSTER ENDPOINT and whose row starts ${xr_m} manifests local (the API server serves the XRD's printer columns)" \
+      bash -c 'out=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" 2>/dev/null) || exit 1
+        [ "$(printf "%s\n" "$out" | awk "NR==1{print \$1,\$2,\$3,\$4}")" = "NAME PRESET CLUSTER ENDPOINT" ] || exit 1
+        [ "$(printf "%s\n" "$out" | awk "NR==2{print \$1,\$2,\$3}")" = "$4 manifests local" ]' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$xr_m" "$xrk"
+  fi
 
   # 2. Admission and template guardrails. The CEL refusals use a server-side
   # dry run: the apply must FAIL (an apply that goes through is the failure),
