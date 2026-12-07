@@ -599,7 +599,10 @@ The record is in the
   there. The restart is proven on the harness only, with the 2 s delay. The image's `pkill` was
   read to accept `-s`; a session kill by the supervisor has not been seen in the image.
 - **The line about stopped leftover processes.** The supervisor's log line for a sweep that
-  stopped leftover processes has not been seen, on the harness or on Railway.
+  stopped leftover processes has not been seen on Railway, and it was not logged in the one
+  harness run made since the line exists (2026-12-07). The harness asserts it only when its kill
+  catches a `sleep` the generator had just started. In the image the count behind the line comes
+  from the session match alone, because BusyBox `pgrep` has no `-g`.
 - **`/dev/shm` filling up.** It is about 61 MB on Railway, and the script may hold a pod list of
   up to 20 MiB per cluster there while it reads it. If it fills, runs fail, a `WARNING` is
   logged and the page goes stale. This was not tried.

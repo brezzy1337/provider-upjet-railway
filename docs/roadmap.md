@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-06._
+_Last updated 2026-12-07._
 
 ## End goal
 

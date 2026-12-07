@@ -974,7 +974,9 @@ coreutils the image already had.
   a restart in the same slot, after `CP_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
   3600 s while the process keeps dying within ten minutes of its start. `dashboard_revive` runs
   on the 5 s supervise tick. On the tick that finds the death it kills the process group and the
-  session of the dead process (`dashboard_sweep`; the session with `pkill`, when present) and, for
+  session of the dead process (`dashboard_sweep`; the session with `pkill`, when present; in the
+  image the count it logs comes from the session match alone, because BusyBox `pgrep` has no
+  `-g`) and, for
   the generator, empties the work directory. On the first tick after the delay it clears the
   leftover temporary files and starts the process again.
 - **They are not in the component count.** Both are stopped at shutdown, first, because they
