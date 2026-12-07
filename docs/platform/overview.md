@@ -30,8 +30,11 @@ harness only, with fake tokens: nothing has been written to Railway from a `Work
 same day (deployment `a654c8c5`), so the image carries it. It was proven live on DOKS on
 2026-12-05 (no model call), on the branch build; no Workload has been created from the merged
 image yet. See
-[What is proven for openclaw](workload.md#what-is-proven-for-openclaw). Not proven
-live: the `manifests` preset on DOKS, the refresh of a cluster's 7-day credentials, and a real
+[What is proven for openclaw](workload.md#what-is-proven-for-openclaw). On 2026-12-06 the plane
+created one more DOKS cluster, the first from scratch with the merged fixes, and a `manifests`
+Workload on it ran two pods; both were deleted again
+([2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+Not proven live: the refresh of a cluster's 7-day credentials, and a real
 model call by an agent. Each page says what was and was not proven for its kind.
 
 ## The three kinds

@@ -992,8 +992,9 @@ timings and error strings in the report of
   checked by the session: leftover load balancers and volumes are to be checked in the
   DigitalOcean dashboard.
 - **Live, not proven**: whether `DAC_OVERRIDE` and `FOWNER` are both required,
-  `readOnlyRootFilesystem`, a real model call, the `manifests` preset on DOKS, and an Ingress
-  without `tlsSecretName` (the run used TLS). Publishing is not proven live either: it needs a
+  `readOnlyRootFilesystem`, a real model call, and an Ingress
+  without `tlsSecretName` (the run used TLS). The `manifests` preset ran on DOKS once, on
+  2026-12-06 (one Deployment of two pods, both `Running`, then deleted). Publishing is not proven live either: it needs a
   real Railway service and environment (and an account token covering their project), so no
   `Variable` has been written to Railway from a `Workload` yet; the harness can only show the
   composition path (the composed Secret and `Variable` objects), not the write to Railway.

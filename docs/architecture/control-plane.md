@@ -49,6 +49,14 @@ processes:
 Four providers and two functions: every provider is a binary plus its CRDs applied at boot, pinned
 by tag and commit, built from source in the image and by the harness.
 
+Two more processes are an extra, not components (built on 2026-12-06 on the branch
+`phase-3/dashboard-endpoint`; not merged, not deployed): `dashboard`, a web server on
+`127.0.0.1:8096` for the admin dashboard page, and `dashboard-generator`, a loop that rewrites
+that page. The exit of any supervised component tears the plane down: the supervisor stops the
+rest and exits, and Railway restarts the container. These two are the one exception. They are
+restartable and non-critical: when one exits, the supervisor logs a `WARNING`, starts it again in
+place and keeps running (see [The admin dashboard endpoint](#the-admin-dashboard-endpoint)).
+
 There are no kubelets and no scheduler because nothing here runs pods: providers reconcile objects
 straight into cloud APIs. That is also why providers and composition functions run as processes
 rather than Crossplane packages. The package manager would create Deployments that could never
@@ -59,7 +67,9 @@ TCP proxy on 6443 with the proxy hostname in its serving certificate; the superv
 hostname and the proxy port from Railway's own variables at boot, for the certificate and for the
 exported kubeconfig (see [Deploy the control plane to
 Railway](../getting-started/deploy-to-railway.md)). Authentication is a static
-bearer token or client certificates. Anonymous access is off.
+bearer token or client certificates. Anonymous access is off. The TCP proxy carries the Kubernetes
+API only; the admin dashboard endpoint has no public address and is reached through an SSH port
+forward.
 
 **Secrets.** Cloud credentials arrive as Railway environment variables and are written into
 `ProviderConfig` Secrets by the boot script, which removes them from the environment before any
@@ -222,7 +232,7 @@ variable is fixed, the same trade as `CP_ENCRYPTION_KEY`. The credentials Secret
 built from the value by a builtin `printf` piped into `kubectl create secret
 --from-file=credentials=/dev/stdin` and written with server-side apply, so the token is on no
 command line, in no file, and not duplicated into a last-applied-configuration annotation; the
-character check is what makes the hand-built JSON safe (the image has no `jq`); the set is
+character check is what makes the hand-built JSON safe (the supervisor does not depend on `jq`; the image carries it only for the dashboard script); the set is
 deliberately wider than any one token format (see
 [Authentication](../getting-started/authentication.md)). From the Secret the supervisor writes a
 legacy `ProviderConfig/default` and a namespaced `ClusterProviderConfig/default` for each provider
@@ -378,9 +388,10 @@ message.
 **Order and drain.** The boot order is etcd (1), kube-apiserver (2), kube-controller-manager (3),
 CRDs (4, the four providers' directories), `crossplane core start` (5), the functions (6), the
 Railway credentials and provider (7), the DigitalOcean credentials and provider (8),
-provider-kubernetes (9), provider-helm (10), and last the plane's own XRDs and Compositions (11; a
+provider-kubernetes (9), provider-helm (10), and then the plane's own XRDs and Compositions (11; a
 failure there is a warning, not a fatal, see [Cloud and target-cluster
-providers](#cloud-and-target-cluster-providers)): the functions are step 6, after
+providers](#cloud-and-target-cluster-providers)), with the optional admin dashboard (12) after
+them: the functions are step 6, after
 Crossplane core (step 5), and deliberately not before it. function-sdk-go v0.7.1 (`Serve` in `sdk.go`) starts a
 Prometheus metrics server on `DefaultMetricsAddress = ":8080"` in every function, on all interfaces,
 with no flag or environment variable in either function's CLI to move or disable it, and it ignores
@@ -527,7 +538,7 @@ the result of the strip: `objects.kubernetes.crossplane.io CRD has no webhook co
 stripped by the supervisor; strategy None or empty)`. Crossplane's own CRDs go through `crossplane
 core init` and are not touched.
 
-**Step 11, the plane's own API.** Last of all, once every provider is up, the supervisor applies,
+**Step 11, the plane's own API.** Last of the components, once every provider is up, the supervisor applies,
 with server-side apply so a reboot re-asserts the same objects, every file under
 `CP_COMPOSITIONS_DIR` (default `${CP_HOME}/compositions`, filled in the image from the repository's
 `cluster/compositions/`; the harness points it at the checkout; set empty, the step is skipped and
@@ -664,7 +675,12 @@ it. The contract is in
 [The version field](../../cluster/compositions/kubernetescluster/README.md#the-version-field) of
 the Composition README, the full account in the [2026-12-05 report](../reports/2026-12-05.md).
 
-Still to prove live: a create from scratch with that template and an explicit version slug, the
+A create from scratch with that template was run on 2026-12-06 from deployment `21e070ea`: the
+version resolved to `1.37.2-do.0`, and no upgrade loop was observed in the about 20 minutes the
+cluster existed
+([2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+
+Still to prove live: an explicit version slug, the
 refresh of the 7-day credentials, and, from DigitalOcean's side, that a delete leaves no load
 balancer or volume behind (the plane's token has no scope to list them).
 
@@ -912,7 +928,11 @@ above and the sizing finding; the
 [2026-12-05 report](../reports/2026-12-05.md#session-5-2026-12-05-openclaw-live-proof-on-doks)
 has the account.
 
-Still to prove live: the `manifests` preset on DOKS, a real model call (the model keys were
+The `manifests` preset ran on DOKS once, on 2026-12-06: one Deployment of two pods of a pause
+image, Ready and then deleted
+([2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+
+Still to prove live: a real model call (the model keys were
 placeholders), `readOnlyRootFilesystem` on the hermes container, for `openclaw` the gateway token
 on the WebSocket protocol, the Control UI in a browser, the variant without `host` and memory
 over a long run, and publishing. Publishing needs a
@@ -920,6 +940,77 @@ real Railway service and environment named on a `RailwayPublishTarget`:
 no `Variable` has been written to Railway from a
 `Workload` yet, and the takeover by upsert and the redeploy on every variable write have only been
 read in the upstream provider's source.
+
+## The admin dashboard endpoint
+
+Built on 2026-12-06 on the branch `phase-3/dashboard-endpoint`; not merged, not deployed. The
+operator's page, with the settings, the way to reach it, the security notes and what is proven, is
+[Admin dashboard](../platform/admin-dashboard.md#from-the-control-plane-over-ssh). This section
+only places it in the supervisor.
+
+**Step 12, last and optional.** After the Compositions (step 11), `start_dashboard` starts two
+processes through the same `start_bg` as every component, each with its own process group and its
+log under `CP_LOG_DIR`:
+
+| Process | Command | Listens on |
+|---------|---------|------------|
+| `dashboard` | `CP_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CP_DASHBOARD_PORT}` and `--file` | `127.0.0.1:8096` (harness 18096), loopback only, not in the image's `EXPOSE` list |
+| `dashboard-generator` | a bash loop that runs `CP_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CP_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CP_DASHBOARD_RUN_TIMEOUT` | nothing |
+
+The page is `${CP_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
+ephemeral run directory and never on the volume. The image gains `jq`, which the script needs; the
+supervisor itself still does not depend on it. GNU `timeout`, which bounds one run, comes with the
+coreutils the image already had.
+
+**It differs from a component in three ways.**
+
+- **Nothing in the step is fatal.** A missing binary, script, `jq` or `timeout`, a port, interval,
+  run timeout or restart delay that cannot be used, or a port that is also one of the plane's, is a `WARNING`, and the
+  `control plane UP` banner's `dashboard:` line says `unavailable (...)`. Unlike the function port
+  range, a clash costs the dashboard, not the boot.
+- **A death is not a teardown.** The supervise loop treats the two slots differently: where any
+  other component's exit takes the container down, an exit of one of these two is a `WARNING` and
+  a restart in the same slot, after `CP_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
+  3600 s while the process keeps dying within ten minutes of its start. `dashboard_revive` runs
+  on the 5 s supervise tick. On the tick that finds the death it kills the process group and the
+  session of the dead process (`dashboard_sweep`; the session with `pkill`, when present) and, for
+  the generator, empties the work directory. On the first tick after the delay it clears the
+  leftover temporary files and starts the process again.
+- **They are not in the component count.** Both are stopped at shutdown, first, because they
+  started last. They are not in the count behind the recommended drain window and not in the
+  GOMEMLIMIT table. That they stop at once is by construction (a web server with nothing to
+  flush, a bash loop); it was not measured.
+
+**No credential on a command line, and an emptied environment.** The generator's arguments are
+paths (the script, the internal admin kubeconfig, the page, the work directory) and numbers of
+seconds. It starts under `env -i` with only `PATH`, `HOME`, `KUBECTL`, `XDG_RUNTIME_DIR` and, when
+they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It still reads the plane with
+the internal admin kubeconfig, because the script has to read Secrets.
+
+**A work directory the supervisor owns.** `XDG_RUNTIME_DIR` points the script's private directory
+at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:
+`/dev/shm/control-plane-dashboard.XXXXXXXX` on tmpfs, or `${CP_RUN_DIR}/dashboard/work` when
+`/dev/shm` is not writable, with one log line that says so. A run that is killed cannot remove
+its own directory, so the loop and `dashboard_work_sweep` do it: the loop after every run, the
+supervisor when the generator is found dead, before its restart, and the whole directory at
+shutdown. A relative `CP_RUN_DIR` that would give a work directory the supervisor cannot clean
+makes the dashboard unavailable, with a `WARNING`, not the plane.
+
+**One run under GNU `timeout`.** The loop runs the script as `timeout -k 10` with
+`CP_DASHBOARD_RUN_TIMEOUT`. `timeout` puts the run in a process group of its own, so the TERM the
+supervisor sends to the generator's group at shutdown does not reach it: the loop traps TERM,
+passes it on to the run in flight and exits. At shutdown the supervisor also kills what is left of
+each dashboard process's group and session, so a run under `timeout` does not outlive it, and it
+logs one line when such a sweep stopped leftover processes.
+
+**What the harness proves** is in step 9 of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 18 checks, 14 that
+always run (two of them only when the killed generator was replaced) and 4 that read the
+supervisor's log. Eight are the endpoint as it stands, the last of
+which kills the server and requires the supervisor, `provider-helm` and the API server to be
+unaffected. Six, added in the fix round of PR #36, are the restart path, with a restart delay of
+2 s on the harness. What is and is not proven is listed once, under
+[What is proven for the endpoint](../platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
 
 ## Capacity: etcd quota, snapshots and memory
 

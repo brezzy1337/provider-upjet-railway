@@ -20,8 +20,12 @@
 #   9. provider-kubernetes         (Objects in the clusters the plane provisions)
 #  10. provider-helm               (Releases in those clusters)
 #  11. compositions                (the plane's own product API: XRDs and
-#                                   Compositions from CP_COMPOSITIONS_DIR; last,
-#                                   and a failure warns instead of stopping the boot)
+#                                   Compositions from CP_COMPOSITIONS_DIR; last of
+#                                   the components, and a failure warns instead of
+#                                   stopping the boot)
+#  12. admin dashboard             (optional: a page regenerated on a timer and a
+#                                   web server for it on loopback only; neither
+#                                   its absence nor its death stops the plane)
 #
 # There is no kubelet and no scheduler: nothing in this control plane runs Pods.
 # Providers and composition functions are supervised processes, not Crossplane
@@ -194,17 +198,56 @@ unset _f
 _dup="$(printf '%s\n' ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"} | sort | uniq -d | head -1 || true)"
 [ -z "${_dup}" ] || { printf '%s [control-plane] FATAL: CP_FUNCTIONS lists "%s" more than once (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_dup}" "${CP_FUNCTIONS}" >&2; exit 1; }
 unset _dup
+# ---- admin dashboard (step 12) -----------------------------------------------
+# One static HTML page of the plane's clusters, workloads and their pods,
+# rewritten every CP_DASHBOARD_INTERVAL seconds by CP_DASHBOARD_SCRIPT
+# (hack/admin-dashboard.sh in the repository) and served by CP_DASHBOARD_BIN
+# (cmd/dashboard) on 127.0.0.1:CP_DASHBOARD_PORT. Loopback only, always: the
+# page has no login of its own, so it is reached with a port forward into the
+# container and never through a public domain; the address is not configurable
+# and the binary refuses anything that is not loopback. true turns it on, false
+# off; any other value also leaves it off, with a WARNING. It is an extra, not a component: a missing binary,
+# script, jq or timeout, a bad value below, or the death of either process
+# leaves the control plane running (start_dashboard).
+CP_DASHBOARD="${CP_DASHBOARD:-true}"
+CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-8096}"
+# Seconds between two runs of the script, 10 at least: one run reads the plane
+# and every target cluster, each read bounded by the script's own timeout.
+CP_DASHBOARD_INTERVAL="${CP_DASHBOARD_INTERVAL:-60}"
+# Seconds one run of the script may take, 30 at least. The per-read timeout
+# bounds each kubectl call, not their sum over many clusters, and not a read
+# that hangs outside it; a run past this deadline is stopped (TERM, KILL 10 s
+# later), the previous page stays and the loop goes on.
+CP_DASHBOARD_RUN_TIMEOUT="${CP_DASHBOARD_RUN_TIMEOUT:-300}"
+# Seconds, 1 to 3600: first restart delay of a dashboard process that died;
+# doubles while the process keeps dying within ten minutes of its start,
+# capped at 3600 (dashboard_revive). The native harness sets it low.
+CP_DASHBOARD_RESTART_DELAY="${CP_DASHBOARD_RESTART_DELAY:-60}"
+# Both live beside the other binaries in the image. The native harness points
+# CP_BIN_DIR at its own directory: it either puts `dashboard` and
+# `admin-dashboard.sh` there or sets these two, and without them (or without
+# jq or GNU timeout on the host) the plane boots with the dashboard reported
+# unavailable.
+CP_DASHBOARD_BIN="${CP_DASHBOARD_BIN:-${CP_BIN_DIR}/dashboard}"
+CP_DASHBOARD_SCRIPT="${CP_DASHBOARD_SCRIPT:-${CP_BIN_DIR}/admin-dashboard.sh}"
+
+# Every port the plane itself listens on, by variable name: what the function
+# port range below and the dashboard port (dashboard_config_problem) must stay
+# clear of. A new CP_*_PORT goes in here.
+PLANE_PORT_VARS="CP_APISERVER_PORT CP_ETCD_CLIENT_PORT CP_ETCD_PEER_PORT CP_KCM_PORT CP_CROSSPLANE_METRICS_PORT CP_CROSSPLANE_HEALTH_PORT CP_CROSSPLANE_WEBHOOK_PORT CP_PROVIDER_METRICS_PORT CP_PROVIDER_DIGITALOCEAN_METRICS_PORT CP_PROVIDER_KUBERNETES_METRICS_PORT CP_PROVIDER_KUBERNETES_HEALTH_PORT CP_PROVIDER_HELM_METRICS_PORT CP_PROVIDER_HELM_HEALTH_PORT CP_PROVIDER_HELM_WEBHOOK_PORT"
+
 [[ "${CP_FUNCTION_PORT_BASE}" =~ ^[1-9][0-9]*$ ]] && [ "${CP_FUNCTION_PORT_BASE}" -ge 1024 ] \
   && [ $(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} )) -le 65536 ] \
   || { printf '%s [control-plane] FATAL: CP_FUNCTION_PORT_BASE must be a port from 1024 with room for %s function(s) below 65536 (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${#FUNCTION_NAMES[@]}" "${CP_FUNCTION_PORT_BASE}" >&2; exit 1; }
 # The function range must not include a port the plane itself listens on: a
 # function that lost the race for, say, 8080 would die before readiness and
 # fail the boot with a less direct message. Every CP_*_PORT above is defined
-# by this point, which is why this block sits below them.
+# by this point, which is why this block sits below them. The dashboard port
+# is not in this list on purpose: a clash with it costs the dashboard, not the
+# boot (dashboard_config_problem checks it against this range and the list).
 if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
   _lo="${CP_FUNCTION_PORT_BASE}"; _hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
-  for _v in CP_APISERVER_PORT CP_ETCD_CLIENT_PORT CP_ETCD_PEER_PORT CP_KCM_PORT CP_CROSSPLANE_METRICS_PORT CP_CROSSPLANE_HEALTH_PORT CP_CROSSPLANE_WEBHOOK_PORT CP_PROVIDER_METRICS_PORT \
-              CP_PROVIDER_DIGITALOCEAN_METRICS_PORT CP_PROVIDER_KUBERNETES_METRICS_PORT CP_PROVIDER_KUBERNETES_HEALTH_PORT CP_PROVIDER_HELM_METRICS_PORT CP_PROVIDER_HELM_HEALTH_PORT CP_PROVIDER_HELM_WEBHOOK_PORT; do
+  for _v in ${PLANE_PORT_VARS}; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || continue   # a non-numeric port fails where it is used
     if [ "${!_v}" -ge "${_lo}" ] && [ "${!_v}" -le "${_hi}" ]; then
       printf '%s [control-plane] FATAL: the function port range 127.0.0.1:%s-%s (CP_FUNCTION_PORT_BASE=%s, one port per CP_FUNCTIONS entry) overlaps %s=%s; move CP_FUNCTION_PORT_BASE\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_lo}" "${_hi}" "${CP_FUNCTION_PORT_BASE}" "${_v}" "${!_v}" >&2; exit 1
@@ -221,8 +264,8 @@ CP_CROSSPLANE_CRDS_DIR="${CP_CROSSPLANE_CRDS_DIR:-${CP_HOME}/crds/crossplane}"
 CP_WEBHOOK_CONFIGS_DIR="${CP_WEBHOOK_CONFIGS_DIR:-${CP_HOME}/crds/webhookconfigurations}"
 # The plane's own product API (group platform.railway.crossplane.io): XRDs and
 # Compositions applied recursively from this dir once every provider is up
-# (step 11, the last boot step; a failure there warns and does not stop the
-# boot). Same idiom as CP_FUNCTIONS: unset means the default, the empty string
+# (step 11, the last of the components, before the optional step 12, the admin
+# dashboard; a failure there warns and does not stop the boot). Same idiom as CP_FUNCTIONS: unset means the default, the empty string
 # disables the step.
 CP_COMPOSITIONS_DIR="${CP_COMPOSITIONS_DIR-${CP_HOME}/compositions}"
 
@@ -331,7 +374,15 @@ start_bg() {
 # RAILWAY_DEPLOYMENT_DRAINING_SECONDS) above that; apply_railway_defaults warns
 # when it is not. A clean stop of the original five core processes took 7 s in
 # testing; a function stops at once; the three Phase 3 providers are not yet
-# measured.
+# measured. The two admin dashboard processes (step 12) are stopped here like
+# the rest, first because they started last, but are not in COMPONENT_COUNT:
+# a web server with nothing to flush and a bash loop whose TERM trap only
+# passes the signal to the run in flight and exits; neither lingers. That
+# they stop at once is by construction, not yet measured. What the TERM did
+# not reach of either is KILLed right after, without waiting (dashboard_sweep,
+# see the loop below). The generator's work
+# directory is removed after the last component has stopped
+# (dashboard_work_sweep all): one guarded rm -rf whose result is ignored.
 CP_SHUTDOWN_TIMEOUT="${CP_SHUTDOWN_TIMEOUT:-10}"
 [[ "${CP_SHUTDOWN_TIMEOUT}" =~ ^[0-9]+$ ]] || CP_SHUTDOWN_TIMEOUT=10
 COMPONENT_COUNT=$(( 8 + ${#FUNCTION_NAMES[@]} ))
@@ -339,7 +390,7 @@ shutdown() {
   local rc=$?
   trap - EXIT TERM INT
   log "shutting down"
-  local i pid t
+  local i pid t dash
   # A maintenance pass in flight (background subshell plus its etcdctl) goes
   # first; etcd is about to stop under it anyway.
   if [ -n "${MAINT_PID:-}" ] && kill -0 "${MAINT_PID}" 2>/dev/null; then
@@ -348,7 +399,21 @@ shutdown() {
   fi
   for (( i=${#PIDS[@]}-1; i>=0; i-- )); do
     pid="${PIDS[$i]}"
-    kill -0 "$pid" 2>/dev/null || continue
+    # A dashboard slot (step 12) gets one more thing than a component: once
+    # its process is gone, whatever is left of its group and session is KILLed
+    # (dashboard_sweep). The generator's run sits under `timeout`, in a group
+    # of its own that the TERM below does not reach when the generator was
+    # KILLed (found dead here, before dashboard_revive saw it) or was between
+    # starting the run and noting its pid. No waiting is added and every
+    # failure is ignored; the functions exist only once the script has been
+    # read that far, and an emptied slot is refused by dashboard_sweep itself.
+    dash=0
+    if declare -F dashboard_kind >/dev/null 2>&1 && declare -F dashboard_sweep >/dev/null 2>&1 \
+       && dashboard_kind "$i" >/dev/null 2>&1; then dash=1; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [ "${dash}" -eq 0 ] || dashboard_sweep "$pid" "${NAMES[$i]:-}" || true
+      continue
+    fi
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     for (( t=0; t<CP_SHUTDOWN_TIMEOUT; t++ )); do
       kill -0 "$pid" 2>/dev/null || break
@@ -359,7 +424,12 @@ shutdown() {
       kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
+    [ "${dash}" -eq 0 ] || dashboard_sweep "$pid" "${NAMES[$i]:-}" || true
   done
+  # The dashboard generator's work directory (step 12), once nothing of ours
+  # runs any more. The function exists only once the script has been read that
+  # far, and it checks the path itself; its result is ignored.
+  if declare -F dashboard_work_sweep >/dev/null 2>&1; then dashboard_work_sweep all || true; fi
   exit "$rc"
 }
 
@@ -1527,7 +1597,7 @@ apply_crd_dir() {
 # CP_CRD_DIRS: railway, digitalocean, kubernetes and helm, each in its legacy
 # and its .m. namespaced form; Crossplane's own groups are not matched) and
 # fail if any still routes conversions to a webhook. One kubectl call prints
-# "name strategy" per CRD (the image has no jq); a CRD without a conversion
+# "name strategy" per CRD (the supervisor does not depend on jq); a CRD without a conversion
 # block reads as None, which is also what the API server defaults it to.
 assert_no_conversion_webhooks() {
   local listing checked webhooks n
@@ -1986,6 +2056,487 @@ apply_compositions() {
 }
 
 # ------------------------------------------------------------------------------
+# Step 12: admin dashboard
+#
+# Two supervised processes, started after everything else:
+#   dashboard            CP_DASHBOARD_BIN, a web server for one file on
+#                        127.0.0.1:CP_DASHBOARD_PORT (GET / and GET /healthz;
+#                        503 until the page exists);
+#   dashboard-generator  a bash loop that runs CP_DASHBOARD_SCRIPT every
+#                        CP_DASHBOARD_INTERVAL seconds with the in-container
+#                        kubeconfig; the script replaces the page atomically.
+# The page is derived data, so it lives under the ephemeral run dir, never on
+# the volume: CP_RUN_DIR/dashboard (mode 700), index.html (mode 600, set by the
+# script). The page of an earlier boot is removed first, so the server answers
+# 503 rather than something stale until the first run has finished.
+#
+# The dashboard must never take the control plane down, and this is how:
+#   * nothing in here calls fail or wait_ready (which calls fail): whatever is
+#     missing or wrong is one WARNING that names it, DASHBOARD_STATUS carries
+#     the outcome to the UP banner, and main calls this as `start_dashboard ||
+#     ...`, which also turns errexit off inside it;
+#   * a bad CP_DASHBOARD_PORT, CP_DASHBOARD_INTERVAL, CP_DASHBOARD_RUN_TIMEOUT
+#     or CP_DASHBOARD_RESTART_DELAY, or a port the plane already uses, is
+#     found by dashboard_config_problem and costs the dashboard, not the boot
+#     (unlike the function port range, which is fatal because Crossplane needs
+#     the functions);
+#   * both processes are started through start_bg, so they have their own
+#     session and process group, their log under CP_LOG_DIR and their place in
+#     shutdown, but the supervise loop treats their slots differently
+#     (DASHBOARD_SLOTS): where any other component's exit tears the container
+#     down, an exit of one of these two is a WARNING and a restart in the same
+#     slot (dashboard_revive), CP_DASHBOARD_RESTART_DELAY seconds later at
+#     first (60), doubling up to an hour while it keeps dying within ten
+#     minutes of its start;
+#   * one run of the script has a deadline (CP_DASHBOARD_RUN_TIMEOUT, GNU
+#     timeout), so a read that hangs costs one run, not the page for good.
+#
+# No credential is on a command line: the generator's arguments are the paths
+# of the script, the kubeconfig and the page, the interval, the run timeout
+# and the path of the work directory. Its environment is not the supervisor's:
+# it is started with `env -i` and holds exactly PATH, HOME, KUBECTL (the
+# plane's kubectl), XDG_RUNTIME_DIR (the work directory, below), GOMEMLIMIT
+# when the operator gave dashboard-generator a share (start_bg would set it,
+# and env -i would drop it again), and ADMIN_DASHBOARD_REQUEST_TIMEOUT when it
+# is set. Nothing else is inherited, because the supervisor's environment can
+# hold credentials at this point (CP_ADMIN_TOKEN when the bearer token is on,
+# and whatever the platform injected) and the script, kubectl and jq need none
+# of them: the script reads the plane through the kubeconfig file it is given.
+# TZ and LANG are left out too: the script formats its times with `date -u`.
+# The loop is a fixed string run by `bash -c` with those six positional
+# arguments, with no eval and no interpolation into the program text. It is
+# not the supervisor re-invoked with a sub-command, because this script's
+# configuration block would run again in the child against whatever part of
+# the configuration happens to be exported.
+#
+# The work directory. Each run of the script makes a private directory,
+# admin-dashboard.XXXXXXXX (mode 700), which can hold the kubeconfig of a
+# target cluster (mode 600), and removes it in its exit trap. A run that is
+# KILLed (10 s after the deadline's TERM, or by dashboard_sweep) runs no trap,
+# so that directory must be somewhere the supervisor knows and cleans. The
+# script looks in XDG_RUNTIME_DIR first, and the supervisor points that at
+# DASHBOARD_WORK, a mode 700 directory it creates in start_dashboard
+# (dashboard_work_prepare):
+#   /dev/shm/control-plane-dashboard.XXXXXXXX   tmpfs, so nothing reaches a
+#                                               disk; the usual case;
+#   CP_RUN_DIR/dashboard/work                   when /dev/shm is not a writable
+#                                               directory: the container's
+#                                               ephemeral disk, never the
+#                                               volume, said in one log line.
+# What is removed when (dashboard_work_sweep and the loop; always
+# DASHBOARD_WORK/admin-dashboard.*, never the directory itself while the
+# generator may run):
+#   * by the loop after every run, whatever its status, next to the page's
+#     temporary files;
+#   * by dashboard_revive when it finds the generator dead (right after the
+#     sweep of its processes) and again just before it starts the next one;
+#   * at boot in the fallback directory, which keeps its name across a
+#     supervisor restart in the same container;
+#   * at shutdown the whole DASHBOARD_WORK, after every component has been
+#     stopped and waited for: one rm -rf of a small directory whose result is
+#     ignored, so it cannot fail the shutdown. A supervisor that is KILLed
+#     leaves it behind: in a container the tmpfs and the run dir die with it;
+#     on a host (the native harness) an empty control-plane-dashboard.*
+#     directory can stay in /dev/shm, with content only if a run was in
+#     flight at that moment.
+# ------------------------------------------------------------------------------
+DASHBOARD_DIR="${CP_RUN_DIR}/dashboard"
+DASHBOARD_PAGE="${DASHBOARD_DIR}/index.html"
+DASHBOARD_WORK=""
+DASHBOARD_STATUS="WARNING: not started (see log)"
+# Indexed by kind, 0 the server and 1 the generator: the slot in PIDS/NAMES,
+# when it was last started, when it was found dead, the current restart delay.
+DASHBOARD_SLOTS=()
+DASHBOARD_STARTED=()
+DASHBOARD_DIED=()
+DASHBOARD_DELAY=()
+# $1 the script, $2 the plane's kubeconfig, $3 the page, $4 the interval, $5
+# the deadline of one run, $6 the work directory (also the XDG_RUNTIME_DIR of
+# this loop's environment, which is how the script finds it). The script's
+# stdout is its one summary line, logged with a timestamp; its stderr goes to
+# the log as it is (it never forwards kubectl's). A failed or timed-out run
+# leaves the previous page in place, its leftover temporary page
+# (.admin-dashboard.*, beside the page) and its leftover work directory
+# ($6/admin-dashboard.*, which a KILLed run cannot remove itself) are removed,
+# and the loop goes on. The rm -rf runs only for an absolute $6 whose second
+# character is not a slash: an empty or mangled argument must never turn the
+# glob into /admin-dashboard.*.
+#
+# GNU timeout puts itself and the script in a process group of their own, so
+# that at the deadline it can signal the script and everything the script
+# started (kubectl, jq): TERM, then KILL 10 s later. That group is therefore
+# not the generator's, and the supervisor's TERM to the generator's group at
+# shutdown would not reach it. Hence the shape of the loop: the run and the
+# sleep are background jobs the loop waits for (a trap interrupts `wait`, not
+# a foreground command), and the trap passes TERM on to the run in flight and
+# exits at once, so the generator never makes shutdown wait. A TERM that
+# arrives between `... &` and `run=$!` finds no pid noted: the trap then
+# signals the loop's own children instead (pkill -P, when pkill exists), and
+# timeout passes a TERM it receives on to the script. A generator that
+# is KILLed cannot pass anything on; dashboard_revive then kills its whole
+# session, and a run it left behind ends at its deadline at the latest. The
+# summary line goes through a file because the run is a background job.
+# 124 is timeout's status for a run it stopped; 137 is its status when it had
+# to KILL, told apart from a run killed by something else by the time it took.
+DASHBOARD_GENERATOR_LOOP='
+run=""
+stop() {
+  if [ -n "${run}" ]; then
+    kill -TERM -- "-${run}" 2>/dev/null || kill -TERM "${run}" 2>/dev/null
+  else
+    pkill -TERM -P $$ 2>/dev/null || true
+  fi
+  exit 143
+}
+trap stop TERM INT HUP
+dir="${3%/*}"
+out="${dir}/.admin-dashboard.stdout"
+while :; do
+  SECONDS=0
+  timeout -k 10 "$5" "$1" --kubeconfig "$2" --output "$3" >"${out}" &
+  run=$!
+  wait "${run}"
+  rc=$?
+  run=""
+  if [ "${rc}" -eq 0 ]; then
+    printf "%s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(head -c 4096 "${out}")"
+  elif [ "${rc}" -eq 124 ] || { [ "${rc}" -eq 137 ] && [ "${SECONDS}" -ge "$5" ]; }; then
+    printf "%s WARNING: %s did not finish within %ss (CP_DASHBOARD_RUN_TIMEOUT) and was stopped; the page keeps what the last good run wrote (none yet: the server answers 503); next run in %ss\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$5" "$4"
+  else
+    printf "%s WARNING: %s exited with status %s; the page keeps what the last good run wrote (none yet: the server answers 503); next run in %ss\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${rc}" "$4"
+  fi
+  rm -f -- "${dir}"/.admin-dashboard.*
+  case "${6:-}" in /[!/]*) rm -rf -- "${6%/}"/admin-dashboard.* 2>/dev/null ;; esac
+  sleep "$4" &
+  run=$!
+  wait "${run}" || exit 1
+  run=""
+done'
+
+# dashboard_config_problem: prints why the dashboard settings cannot be used,
+# or nothing. The port must be free of every port the plane listens on
+# (PLANE_PORT_VARS) and of the function port range.
+dashboard_config_problem() {
+  local v lo hi f
+  if ! [[ "${CP_DASHBOARD_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PORT}" -gt 65535 ]; then
+    printf 'CP_DASHBOARD_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PORT}"; return 0
+  fi
+  if ! [[ "${CP_DASHBOARD_INTERVAL}" =~ ^[1-9][0-9]{1,8}$ ]]; then
+    printf 'CP_DASHBOARD_INTERVAL must be an integer number of seconds, 10 or more (got "%s")' "${CP_DASHBOARD_INTERVAL}"; return 0
+  fi
+  if ! [[ "${CP_DASHBOARD_RUN_TIMEOUT}" =~ ^[1-9][0-9]{1,8}$ ]] || [ "${CP_DASHBOARD_RUN_TIMEOUT}" -lt 30 ]; then
+    printf 'CP_DASHBOARD_RUN_TIMEOUT must be an integer number of seconds, 30 or more (got "%s")' "${CP_DASHBOARD_RUN_TIMEOUT}"; return 0
+  fi
+  # The upper bound is the cap of the doubling: a larger base would be cut
+  # down to it on the second death.
+  if ! [[ "${CP_DASHBOARD_RESTART_DELAY}" =~ ^[1-9][0-9]{0,3}$ ]] || [ "${CP_DASHBOARD_RESTART_DELAY}" -gt 3600 ]; then
+    printf 'CP_DASHBOARD_RESTART_DELAY must be an integer number of seconds from 1 to 3600 (got "%s")' "${CP_DASHBOARD_RESTART_DELAY}"; return 0
+  fi
+  for v in ${PLANE_PORT_VARS}; do
+    [[ "${!v}" =~ ^[0-9]+$ ]] || continue
+    if [ "${!v}" -eq "${CP_DASHBOARD_PORT}" ]; then
+      printf 'CP_DASHBOARD_PORT=%s is also %s; move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${v}"; return 0
+    fi
+  done
+  if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
+    lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+    if [ "${CP_DASHBOARD_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PORT}" -le "${hi}" ]; then
+      printf 'CP_DASHBOARD_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${lo}" "${hi}"; return 0
+    fi
+  fi
+  # The two process names are also their log files; a function of the same
+  # name would write into the same file.
+  for f in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
+    case "${f}" in dashboard|dashboard-generator)
+      printf 'CP_FUNCTIONS has an entry named "%s", the name of a dashboard process; rename the function binary' "${f}"; return 0 ;;
+    esac
+  done
+  # start_bg reads these overrides; a malformed one would break it mid-start.
+  for f in dashboard dashboard-generator; do
+    v="$(gomemlimit_share "${f}")" || { printf '%s must be a percentage (0-100)' "${v}"; return 0; }
+  done
+  return 0
+}
+
+# dashboard_launch KIND: start the server (0) or the generator (1) through
+# start_bg, which appends it to PIDS/NAMES. The generator gets an environment
+# built here from nothing (see the step 12 comment for what and why). start_bg
+# puts `env GOMEMLIMIT=...` in front of a component that has a share, which the
+# `env -i` after it would drop; the same value is therefore put back in the
+# allow-list. dashboard-generator has no share unless
+# CP_GOMEMLIMIT_PCT_DASHBOARD_GENERATOR gives it one (it is bash; the value
+# would reach the kubectl processes of a run).
+dashboard_launch() {
+  local -a genv=()
+  local share
+  case "$1" in
+    0) start_bg dashboard "${CP_DASHBOARD_BIN}" \
+         --listen "127.0.0.1:${CP_DASHBOARD_PORT}" \
+         --file "${DASHBOARD_PAGE}" ;;
+    1) genv=("PATH=${PATH}" "HOME=${HOME:-${CP_HOME}}" "KUBECTL=${CP_BIN_DIR}/kubectl" "XDG_RUNTIME_DIR=${DASHBOARD_WORK}")
+       [ -z "${ADMIN_DASHBOARD_REQUEST_TIMEOUT:-}" ] || genv+=("ADMIN_DASHBOARD_REQUEST_TIMEOUT=${ADMIN_DASHBOARD_REQUEST_TIMEOUT}")
+       if [ "${CP_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
+         share="$(gomemlimit_share dashboard-generator)" || share=0
+         [ "${share}" -eq 0 ] || genv+=("GOMEMLIMIT=$(( MEMORY_LIMIT_BYTES * share / 100 / 1048576 ))MiB")
+       fi
+       start_bg dashboard-generator env -i "${genv[@]}" \
+         bash -c "${DASHBOARD_GENERATOR_LOOP}" dashboard-generator \
+         "${CP_DASHBOARD_SCRIPT}" "${KUBECONFIG_INTERNAL}" "${DASHBOARD_PAGE}" \
+         "${CP_DASHBOARD_INTERVAL}" "${CP_DASHBOARD_RUN_TIMEOUT}" \
+         "${DASHBOARD_WORK}" ;;
+  esac
+  DASHBOARD_STARTED[$1]="$(date +%s)"
+}
+
+# dashboard_work_prepare: create the generator's work directory and set
+# DASHBOARD_WORK (see the step 12 comment). tmpfs first, so that a target
+# cluster's kubeconfig never reaches a disk; the run dir when /dev/shm is not
+# a writable directory or mktemp fails there. mktemp -d creates mode 700; the
+# chmod says so again. Returns 1, with DASHBOARD_WORK empty, when neither can
+# be made or the run dir is not an absolute path: the caller then reports the dashboard unavailable, because without
+# this directory the script would pick a place the supervisor cannot clean.
+dashboard_work_prepare() {
+  local d=""
+  DASHBOARD_WORK=""
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    d="$(mktemp -d /dev/shm/control-plane-dashboard.XXXXXXXX 2>/dev/null)" || d=""
+    if [ -n "${d}" ] && chmod 700 "${d}" 2>/dev/null; then
+      DASHBOARD_WORK="${d}"
+      return 0
+    fi
+    # Created but not usable: do not leave it behind.
+    case "${d}" in /dev/shm/control-plane-dashboard.?*) rmdir "${d}" 2>/dev/null || true ;; esac
+  fi
+  d="${DASHBOARD_DIR}/work"
+  # Only a path dashboard_work_sweep accepts, checked before anything is
+  # created: a relative CP_RUN_DIR would give a directory that is never
+  # cleaned, kubeconfigs of KILLed runs included.
+  case "${d}" in /[!/]*/dashboard/work) ;; *) return 1 ;; esac
+  mkdir -p "${d}" 2>/dev/null && chmod 700 "${d}" 2>/dev/null && [ -w "${d}" ] || return 1
+  DASHBOARD_WORK="${d}"
+  # This name outlives a supervisor restart in the same container, so what a
+  # KILLed run of the previous supervisor left is still here.
+  dashboard_work_sweep
+  log "admin dashboard: /dev/shm is not a writable directory, so the generator's work directory is ${DASHBOARD_WORK} (mode 700): kubeconfigs of target clusters pass through the container's ephemeral disk there (never the volume) and are removed after every run"
+  return 0
+}
+
+# dashboard_work_sweep [all]: remove what runs of the script left in the work
+# directory (admin-dashboard.*), or with `all` the directory itself (shutdown
+# only). Nothing happens unless DASHBOARD_WORK is one of the two paths
+# dashboard_work_prepare can have set, checked by shape here rather than
+# trusted: an empty or damaged value must never reach rm -rf as
+# /admin-dashboard.* or as a directory that is not ours. Never fails.
+dashboard_work_sweep() {
+  local w="${DASHBOARD_WORK:-}"
+  case "${w}" in
+    /dev/shm/control-plane-dashboard.?*) ;;
+    /[!/]*/dashboard/work) [ "${w}" = "${DASHBOARD_DIR:-}/work" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  if [ "${1:-}" = "all" ]; then
+    rm -rf -- "${w}" 2>/dev/null || true
+  else
+    rm -rf -- "${w}"/admin-dashboard.* 2>/dev/null || true
+  fi
+  return 0
+}
+
+# dashboard_sweep PID: KILL what a dead dashboard process left behind. start_bg
+# gave it a session and a process group of its own (setsid), so its children
+# are found by those ids: the group holds the generator's sleep, the session
+# also holds a run under timeout (the script, kubectl, jq), which is in a
+# group of its own (see the loop's comment). The
+# pid is checked first: an empty or non-numeric value must never reach `kill
+# -- -...`, and 0 and 1 are refused because -0 would be the supervisor's own
+# group and -1 every process this uid may signal. Without setsid there is no
+# such group or session and both commands find nothing. The pid of a dead
+# process can in principle be given to a new one before this runs (one 5 s
+# tick at most); a group id that still has members cannot, so when there is
+# something to sweep the id is still theirs. Also called by shutdown for each
+# dashboard slot. NAME ($2, optional) is for the one log line, written only
+# when there was something to kill: the members are counted first, with pgrep
+# when it exists (without it the sweep is silent, not skipped). The count is
+# taken a moment before the KILL, so a process that was already on its way
+# out can be in it.
+dashboard_sweep() {
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 1 ] || return 0
+  local n=0
+  if command -v pgrep >/dev/null 2>&1; then
+    n="$( { pgrep -g "$1"; pgrep -s "$1"; true; } 2>/dev/null | sort -u | wc -l )" || n=0
+    n="${n//[!0-9]/}"
+    [ -n "${n}" ] || n=0
+  fi
+  kill -KILL -- "-$1" 2>/dev/null || true
+  if command -v pkill >/dev/null 2>&1; then pkill -KILL -s "$1" 2>/dev/null || true; fi
+  [ "${n}" -eq 0 ] || log "admin dashboard: stopped ${n} leftover process(es) of ${2:-pid $1}" || true
+  return 0
+}
+
+# dashboard_kind SLOT: prints 0 or 1 when SLOT (an index in PIDS) holds a
+# dashboard process, and returns 1 when it holds a real component.
+dashboard_kind() {
+  local k
+  for k in 0 1; do
+    if [ "${DASHBOARD_SLOTS[$k]:-}" = "$1" ]; then printf '%s' "${k}"; return 0; fi
+  done
+  return 1
+}
+
+# dashboard_revive SLOT KIND: called from the supervise loop, every tick, for
+# a dashboard slot whose process is not running. The first call after the
+# death reaps it, kills what it left behind (dashboard_sweep: a killed
+# generator's script, kubectl, jq and sleep would otherwise run on beside
+# their successors), says so and empties the slot (shutdown skips an empty
+# slot, and a recycled pid can then never be signalled in its place); a later
+# call, once the delay has passed, starts the process again and moves it from
+# the end of PIDS/NAMES, where start_bg put it, back into its slot. The delay
+# is CP_DASHBOARD_RESTART_DELAY for a first death and for one after ten
+# minutes or more of life, and doubles, up to an hour, for each death sooner
+# than that. The caller invokes this as `dashboard_revive ... || true`:
+# nothing in here may take the supervisor down.
+dashboard_revive() {
+  local i="$1" k="$2" now rc=0 lived last
+  now="$(date +%s)"
+  if [ -n "${PIDS[$i]}" ]; then
+    wait "${PIDS[$i]}" 2>/dev/null || rc=$?
+    dashboard_sweep "${PIDS[$i]}" "${NAMES[$i]:-}" || true
+    # The swept run could not remove its work directory (a kubeconfig may be
+    # in it); do not let it wait for the restart delay.
+    [ "${k}" != 1 ] || dashboard_work_sweep || true
+    lived=$(( now - ${DASHBOARD_STARTED[$k]:-0} ))
+    if [ "${lived}" -ge 600 ] || [ -z "${DASHBOARD_DELAY[$k]:-}" ]; then
+      DASHBOARD_DELAY[$k]="${CP_DASHBOARD_RESTART_DELAY}"
+    else
+      DASHBOARD_DELAY[$k]=$(( DASHBOARD_DELAY[$k] * 2 ))
+      [ "${DASHBOARD_DELAY[$k]}" -le 3600 ] || DASHBOARD_DELAY[$k]=3600
+    fi
+    DASHBOARD_DIED[$k]="${now}"
+    log "WARNING: ${NAMES[$i]} (pid ${PIDS[$i]}) exited with status ${rc} after ${lived}s. Only the admin dashboard is affected; the control plane keeps running. Restarting it in ${DASHBOARD_DELAY[$k]}s; the reason is in ${CP_LOG_DIR}/${NAMES[$i]}.log (CP_DASHBOARD=false turns the dashboard off)"
+    PIDS[$i]=""
+    return 0
+  fi
+  [ $(( now - ${DASHBOARD_DIED[$k]:-0} )) -ge "${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}}" ] || return 0
+  # A generator that died mid-run can leave the script's temporary page behind
+  # (and the loop's own stdout file); same sweep as at boot, the page stays.
+  # The work directory is emptied once more: without pkill a run of the dead
+  # generator can have outlived the sweep until its deadline.
+  [ "${k}" != 1 ] || rm -f -- "${DASHBOARD_DIR}"/.admin-dashboard.* 2>/dev/null || true
+  [ "${k}" != 1 ] || dashboard_work_sweep || true
+  last="${#PIDS[@]}"   # where start_bg appends
+  dashboard_launch "${k}"
+  if [ "${#PIDS[@]}" -le "${last}" ]; then
+    # start_bg appended nothing. Count it as a death now, so the next attempt
+    # waits the delay, doubled as after a death, instead of coming back on
+    # every 5 s tick.
+    DASHBOARD_DIED[$k]="$(date +%s)"
+    DASHBOARD_DELAY[$k]=$(( ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}} * 2 ))
+    [ "${DASHBOARD_DELAY[$k]}" -le 3600 ] || DASHBOARD_DELAY[$k]=3600
+    log "WARNING: the admin dashboard process of slot ${i} could not be started again; next attempt in ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}}s. The control plane keeps running"
+    return 0
+  fi
+  PIDS[$i]="${PIDS[$last]}"
+  unset "PIDS[${last}]" "NAMES[${last}]"
+}
+
+start_dashboard() {
+  # true is on and false is off. Anything else (1, yes, TRUE) is off as well,
+  # but said so: an operator who wrote it most likely meant on, and a banner
+  # reading CP_DASHBOARD=false would send them looking in the wrong place.
+  case "${CP_DASHBOARD}" in
+    true) ;;
+    false)
+      DASHBOARD_STATUS="off (CP_DASHBOARD=false)"
+      log "admin dashboard off (CP_DASHBOARD=false)"
+      return 0 ;;
+    *)
+      DASHBOARD_STATUS="off (CP_DASHBOARD is neither true nor false)"
+      log "WARNING: CP_DASHBOARD must be true or false (got \"${CP_DASHBOARD}\"); the admin dashboard is off"
+      return 0 ;;
+  esac
+  local missing="" detail="" problem
+  if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
+    missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
+  fi
+  if [ ! -x "${CP_DASHBOARD_SCRIPT}" ]; then
+    missing="${missing}${missing:+, }admin-dashboard.sh"; detail="${detail}${detail:+; }${CP_DASHBOARD_SCRIPT} is not an executable (CP_DASHBOARD_SCRIPT; the image copies hack/admin-dashboard.sh there)"
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    missing="${missing}${missing:+, }jq"; detail="${detail}${detail:+; }jq is not on PATH (the script needs it; apk add jq in the image, or install it on the host)"
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    missing="${missing}${missing:+, }timeout"; detail="${detail}${detail:+; }timeout is not on PATH (GNU coreutils; it enforces CP_DASHBOARD_RUN_TIMEOUT on one run of the script)"
+  fi
+  if [ -n "${missing}" ]; then
+    DASHBOARD_STATUS="unavailable (${missing} missing)"
+    log "WARNING: admin dashboard unavailable: ${detail}. The control plane runs without it; set CP_DASHBOARD=false to silence this"
+    return 0
+  fi
+  problem="$(dashboard_config_problem)" || problem="its settings could not be checked"
+  if [ -n "${problem}" ]; then
+    DASHBOARD_STATUS="unavailable (configuration, see log)"
+    log "WARNING: admin dashboard unavailable: ${problem}. The control plane runs without it"
+    return 0
+  fi
+  mkdir -p "${DASHBOARD_DIR}" && chmod 700 "${DASHBOARD_DIR}" \
+    && rm -f "${DASHBOARD_PAGE}" "${DASHBOARD_DIR}"/.admin-dashboard.* \
+    && [ -w "${DASHBOARD_DIR}" ] \
+    || {
+      DASHBOARD_STATUS="unavailable (cannot prepare ${DASHBOARD_DIR})"
+      log "WARNING: admin dashboard unavailable: ${DASHBOARD_DIR} could not be created, set to mode 700 and emptied of the previous page by uid $(id -u); check CP_RUN_DIR. The control plane runs without it"
+      return 0
+    }
+  dashboard_work_prepare || {
+    DASHBOARD_STATUS="unavailable (cannot prepare the generator's work directory)"
+    log "WARNING: admin dashboard unavailable: no private work directory for the generator could be created by uid $(id -u), neither under /dev/shm nor as ${DASHBOARD_DIR}/work; check /dev/shm and CP_RUN_DIR (which must be an absolute path). The control plane runs without it"
+    return 0
+  }
+
+  # A slot is recorded only for a process start_bg really appended: a slot
+  # that pointed at a real component would make that component's death
+  # non-fatal.
+  local slot="${#PIDS[@]}"
+  dashboard_launch 0
+  if [ "${#PIDS[@]}" -le "${slot}" ]; then
+    DASHBOARD_STATUS="unavailable (the server could not be started, see log)"
+    log "WARNING: admin dashboard unavailable: the server could not be started. The control plane runs without it"
+    return 0
+  fi
+  DASHBOARD_SLOTS[0]="${slot}"
+  # A local loop, not wait_ready: that one calls fail on a timeout.
+  local t answered=0
+  log "waiting for dashboard /healthz on 127.0.0.1:${CP_DASHBOARD_PORT} (timeout 15s)"
+  for (( t=0; t<15; t++ )); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${CP_DASHBOARD_PORT}/healthz" >/dev/null 2>&1; then answered=1; break; fi
+    sleep 1
+  done
+  slot="${#PIDS[@]}"
+  dashboard_launch 1
+  if [ "${#PIDS[@]}" -le "${slot}" ]; then
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} serves no page: the generator could not be started (see log)"
+    log "WARNING: the dashboard generator could not be started, so 127.0.0.1:${CP_DASHBOARD_PORT} keeps answering 503. The control plane runs without it"
+    return 0
+  fi
+  DASHBOARD_SLOTS[1]="${slot}"
+  # An answer on the port proves the server only while the server is alive:
+  # if it has exited (its port was taken, say), the answer came from something
+  # else, or it died just after. Not READY then, and never fatal: the supervise
+  # loop finds the dead slot on its first tick and restarts it.
+  local server_pid="${PIDS[${DASHBOARD_SLOTS[0]}]:-}"
+  if [ -z "${server_pid}" ] || ! kill -0 "${server_pid}" 2>/dev/null; then
+    DASHBOARD_STATUS="WARNING: starting: the server on 127.0.0.1:${CP_DASHBOARD_PORT} exited during startup and is restarted in ${CP_DASHBOARD_RESTART_DELAY}s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard server (pid ${server_pid:-unknown}) exited during startup; see ${CP_LOG_DIR}/dashboard.log (another process on 127.0.0.1:${CP_DASHBOARD_PORT}? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server in about ${CP_DASHBOARD_RESTART_DELAY}s"
+  elif [ "${answered}" -eq 1 ]; then
+    log "READY: dashboard /healthz"
+    DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback only, reach it with a port forward; page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+  else
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} did not answer /healthz within 15s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard server did not answer /healthz on 127.0.0.1:${CP_DASHBOARD_PORT} within 15s; see ${CP_LOG_DIR}/dashboard.log (another process on that port? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server if it has exited"
+  fi
+  log "admin dashboard: page ${DASHBOARD_PAGE}, logs ${CP_LOG_DIR}/dashboard.log and ${CP_LOG_DIR}/dashboard-generator.log, generator work directory ${DASHBOARD_WORK}"
+}
+
+# ------------------------------------------------------------------------------
 # Step 7: credentials + provider
 #
 # $RAILWAY_TOKEN must be a Railway *workspace or account* token. Project tokens
@@ -2000,7 +2551,7 @@ apply_compositions() {
 # reasons, kept apart on purpose:
 # the invariant is that the set never admits a quote, a backslash, whitespace
 # or a control character, which is what keeps the hand-built JSON below safe
-# (the image has no jq); the width within that invariant is a matter of what
+# (the supervisor does not depend on jq); the width within that invariant is a matter of what
 # the issuer hands out, and it is a character-set check, not a format check,
 # so do not narrow it to one token shape (docs/getting-started/authentication.md).
 # Two copies remain and are accepted: the short-lived
@@ -2356,8 +2907,12 @@ main() {
   start_provider_digitalocean
   start_provider_kubernetes
   start_provider_helm
-  # Last, and non-fatal: see the step 11 comment.
+  # The last of the components, and non-fatal: see the step 11 comment. Only
+  # the optional step 12 (admin dashboard) follows.
   apply_compositions
+  # An extra, never a reason to stop: see the step 12 comment. The `||` also
+  # turns errexit off inside the function.
+  start_dashboard || log "WARNING: the admin dashboard could not be started; the control plane runs without it"
 
   log "=============================================================="
   log "control plane UP"
@@ -2378,6 +2933,7 @@ main() {
   fi
   log "  providers:             provider-upjet-railway metrics :${CP_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CP_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CP_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT} webhook :${CP_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
   log "  compositions:          ${COMPOSITIONS_STATUS}"
+  log "  dashboard:             ${DASHBOARD_STATUS}"
   # The token is a cluster-admin credential and this log stream is usually the
   # platform's deploy log, so print it only when explicitly asked. It is always
   # in the token kubeconfig above and in ${CP_PKI_DIR}/tokens.csv.
@@ -2393,11 +2949,19 @@ main() {
 
   # Supervise: if any component dies, take the whole container down so the
   # platform restarts it. Partial control planes are worse than dead ones.
+  # The exception is the admin dashboard (step 12): its two processes are not
+  # part of the control plane, so one that exited is restarted in place
+  # (dashboard_revive) and nothing is torn down. An emptied dashboard slot
+  # fails kill -0 like a dead pid, which is what brings the tick back here.
   # Quantised to the 5 s tick, rounded up; 0 disables the periodic run.
-  local i tick=0 maint_ticks=$(( (CP_ETCD_MAINTENANCE_INTERVAL + 4) / 5 ))
+  local i dk tick=0 maint_ticks=$(( (CP_ETCD_MAINTENANCE_INTERVAL + 4) / 5 ))
   while true; do
     for i in "${!PIDS[@]}"; do
       if ! kill -0 "${PIDS[$i]}" 2>/dev/null; then
+        if dk="$(dashboard_kind "$i")"; then
+          dashboard_revive "$i" "${dk}" || true
+          continue
+        fi
         log "component ${NAMES[$i]} (pid ${PIDS[$i]}) exited -- tearing down"
         tail -n 40 "${CP_LOG_DIR}/${NAMES[$i]}.log" >&2 2>/dev/null || true
         exit 1

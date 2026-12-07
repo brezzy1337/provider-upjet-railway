@@ -5,20 +5,32 @@ The admin dashboard is one static HTML page that shows what the control plane ho
 pods of each Workload's target namespace. It is grouped by plane namespace, one per user. A script,
 [`hack/admin-dashboard.sh`](../../hack/admin-dashboard.sh), writes the page when the admin runs it.
 
-It is for the admin of the plane only, run on the admin's own machine with the plane's admin
-kubeconfig. It is not a service: nothing is deployed, there is no login, and no new credential is
-created. It is not a kind either; it only reads the two product APIs that the
-[Platform APIs overview](overview.md) describes. The `kubectl get` columns of those two kinds
+It is for the admin of the plane only. There are two ways to get the page:
+
+- **On the admin's own machine**, with the plane's admin kubeconfig ([Running it](#running-it)).
+  Nothing is deployed for this.
+- **From the control plane itself**, which reruns the script on a timer and serves the page on the
+  container's loopback address, reached with an SSH port forward
+  ([From the control plane, over SSH](#from-the-control-plane-over-ssh)). This was built on
+  2026-12-06 on the branch `phase-3/dashboard-endpoint`; it is not merged and not deployed.
+
+Either way there is no public URL, no login and no new credential. The dashboard is not a kind
+either; it only reads the two product APIs that the [Platform APIs overview](overview.md)
+describes. The `kubectl get` columns of those two kinds
 ([KubernetesCluster](kubernetescluster.md#kubectl-columns), [Workload](workload.md#kubectl-columns))
 are the other half of the same monitoring aid, and the cluster and Workload fields on the page
 mirror those columns.
 
 **Proof status.** The script was merged on 2026-12-06 as `d0b4f68`
 ([PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34)). It is proven on the
-native harness and by its own self-test against a stub kubectl. It was run once against the
-Railway-hosted plane, on 2026-12-06, when that plane held no cluster and no Workload: the result
-was the empty page. It has never been run against a real DOKS cluster. See
-[What is proven](#what-is-proven).
+native harness and by its own self-test against a stub kubectl. It was run twice against the
+Railway-hosted plane on 2026-12-06: once when that plane held no cluster and no Workload (the
+empty page), and once with one real DOKS cluster in `sfo3` and one Workload on it (one cluster
+row, one Workload card, two `Running` pod rows). No failure reason has been seen against a real
+failing cluster. The endpoint inside the control plane is proven on the native harness only; the
+SSH path to it on Railway is proven only as far as the port forward. See
+[What is proven](#what-is-proven) and
+[What is proven for the endpoint](#what-is-proven-for-the-endpoint).
 
 ## Requirements
 
@@ -248,6 +260,313 @@ rendering test. A page made this way cannot pass for the plane's: the script pri
 stderr, the page opens with a banner that says "FIXTURE DATA, NOT THE PLANE", and the same words
 are in the page title and in the summary line.
 
+## From the control plane, over SSH
+
+**Status.** Built on 2026-12-06 on the branch `phase-3/dashboard-endpoint`. It is not merged and
+not deployed: the Railway-hosted plane does not have it yet.
+
+The control plane can produce the page itself, so the admin needs no checkout, no `jq` and no
+kubeconfig on the local machine to look at it. The user asked for a web endpoint on 2026-12-06 and
+chose, of three options, the one without a public URL: the page is served on the loopback address
+inside the control-plane container and reached through an SSH port forward. The plane's Railway
+TCP proxy stays as it is: it carries the Kubernetes API on port 6443 and cannot serve a web page.
+No Railway domain is added.
+
+### How the endpoint works
+
+The supervisor (`control-plane.sh`) starts the dashboard as its last boot step, step 12, after the
+Compositions. It starts two processes:
+
+| Process | What it does |
+|---------|--------------|
+| `dashboard` | A small web server, built from [`cmd/dashboard`](../../cmd/dashboard/main.go) with the Go standard library only. It serves one file on `127.0.0.1:8096`. |
+| `dashboard-generator` | A loop that runs this page's script every interval, with the plane's internal admin kubeconfig, over all namespaces. The script replaces the page file atomically. |
+
+The interval and the other values named below are settings; their defaults are in the table under
+[Endpoint settings](#endpoint-settings).
+
+**What the generator holds.** It reads the plane with the plane's internal admin kubeconfig. It
+has to: the script reads the kubeconfig Secret of every cluster, in every namespace. Its
+environment is not the supervisor's. It is started with `env -i` and holds only these names:
+
+| Name | Value |
+|------|-------|
+| `PATH` | The supervisor's. |
+| `HOME` | The supervisor's. |
+| `KUBECTL` | The plane's kubectl. |
+| `XDG_RUNTIME_DIR` | The generator's work directory (see below). |
+| `ADMIN_DASHBOARD_REQUEST_TIMEOUT` | Only when it is set on the service. |
+| `GOMEMLIMIT` | Only when the operator gave `dashboard-generator` a memory share (`CP_GOMEMLIMIT_PCT_DASHBOARD_GENERATOR`). |
+
+Nothing else of the supervisor's environment reaches the script or the kubectl it runs: no proxy
+variable and no `CP_*` variable.
+
+**The work directory.** Each run of the script keeps the kubeconfig of the cluster it is reading
+in a private directory (see [Security notes](#security-notes)). Inside the plane that directory is
+always made under a directory the supervisor owns, which the script finds through
+`XDG_RUNTIME_DIR`:
+
+- `/dev/shm/control-plane-dashboard.XXXXXXXX`, mode 700, on tmpfs. This is the usual case, and
+  nothing in it reaches a disk.
+- `${CP_RUN_DIR}/dashboard/work`, mode 700, when `/dev/shm` is not a writable directory. The
+  supervisor then logs one line that says so: the kubeconfigs of target clusters pass through the
+  container's ephemeral disk there, never through the volume.
+
+Who empties the work directory:
+
+- The generator loop, after every run.
+- The supervisor, when it finds the generator dead and again just before it restarts it.
+- The supervisor, at shutdown: it removes the whole directory.
+
+When neither directory can be made, the dashboard is unavailable, with a `WARNING`. A relative
+`CP_RUN_DIR` that would give a work directory the supervisor cannot clean has the same result: the
+dashboard is unavailable, with a `WARNING`, and the plane boots.
+
+The image carries the server as `/usr/local/bin/dashboard`, the script as
+`/usr/local/bin/admin-dashboard.sh`, `jq`, which the script needs, and GNU `timeout` (coreutils),
+which bounds one run. The port is not in the image's `EXPOSE` list.
+
+**The page file.** `${CP_RUN_DIR}/dashboard/index.html`, which is
+`/var/lib/control-plane/run/dashboard/index.html` in the image. The directory has mode 700 and the
+file mode 600. It is under the run directory, not on the volume: the page is derived data. The
+page of an earlier boot is removed at start, so the server answers 503 until the first run of the
+script has finished, not something stale.
+
+**What the server answers.** Requests other than these are refused:
+
+| Request | Answer |
+|---------|--------|
+| `GET /` (or `HEAD`) | The page, as `text/html`. 503 while the page does not exist yet; 500 when the file cannot be served (not a regular file, or larger than 32 MiB). |
+| `GET /healthz` | 200 with `ok`, whether or not the page exists. |
+| A `Host` header other than `localhost`, `127.0.0.1` or `[::1]`, with or without a port | 421 |
+| Any other method | 405 |
+| Any other path | 404 |
+
+Every answer carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+`Cross-Origin-Resource-Policy: same-origin`. The page also carries a `Content-Security-Policy`
+that allows inline style only, no weaker than the one inside the page.
+
+**The dashboard never stops the plane.** It is an extra, not a component:
+
+- A missing server binary, script, `jq` or `timeout`, or a setting that cannot be used, is one
+  `WARNING` in the boot log. The plane boots without the dashboard.
+- When one of the two processes dies, the supervisor logs a `WARNING` and starts it again in
+  place, after the restart delay (`CP_DASHBOARD_RESTART_DELAY`). The delay doubles, up to 3600 s,
+  while the process keeps dying within ten minutes of its start. Every other supervised process
+  still takes the container down when it dies.
+  - The supervisor looks at its processes every 5 s, and a restart happens on one of those ticks.
+    The effective delay is therefore the configured one rounded up to the next tick, plus up to
+    5 s until the death is noticed.
+  - When it notices the death, the supervisor kills the process group of the dead process and,
+    with `pkill`, what is left in its session, so that a run of the script, its kubectl or its
+    `jq` does not go on beside the next generator. For a dead generator it also empties the work
+    directory then, and once more just before the restart, together with the temporary files
+    beside the page.
+  - When such a sweep stopped leftover processes, the supervisor logs one line that says so.
+- A run of the script that fails leaves the previous page in place, and the loop goes on.
+- A run of the script that takes longer than the run timeout (`CP_DASHBOARD_RUN_TIMEOUT`) is
+  stopped by `timeout -k 10`: a TERM at the deadline, and a KILL 10 s later if the run is still
+  there. A warning goes to the generator log, the previous page stays, and the loop goes on.
+- Each run sits in a process group of its own, which is how `timeout` reaches the script and
+  everything it started. At shutdown the generator loop passes the TERM it receives on to the run
+  in flight and exits.
+- At shutdown the supervisor also kills what is left of each dashboard process's group and
+  session, so a run under `timeout` does not outlive it. It logs the same one line when that
+  sweep stopped leftover processes.
+
+**Where to look.** The `control plane UP` banner has a `dashboard:` line. When the dashboard runs,
+it reads:
+
+```
+dashboard:             http://127.0.0.1:8096 (loopback only, reach it with a port forward; page rewritten every 60s)
+```
+
+Otherwise the line says one of these:
+
+- `off (CP_DASHBOARD=false)` when the dashboard was turned off with `false`.
+- `off (CP_DASHBOARD is neither true nor false)` when the variable holds any other value. The
+  supervisor's log then has a `WARNING` too.
+- `unavailable (...)` with what is missing, or a `WARNING`.
+
+The server logs to `dashboard.log` and the generator to `dashboard-generator.log`, both under
+`${CP_LOG_DIR}` (`/var/lib/control-plane/log` in the image). The generator log holds one
+timestamped summary line of the script per run, the same line as under [Running it](#running-it).
+
+### Endpoint settings
+
+Variables of the control-plane service. None is needed for the default behaviour.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `CP_DASHBOARD` | `true` | `true` turns the dashboard on, `false` turns it off. Any other value (for example `1` or `yes`) also leaves it off, with a `WARNING` in the supervisor's log and the banner `off (CP_DASHBOARD is neither true nor false)`. |
+| `CP_DASHBOARD_PORT` | `8096` | The loopback port, from 1024 to 65535. It must not be a port the plane already uses or one in the function port range. |
+| `CP_DASHBOARD_INTERVAL` | `60` | Seconds between two runs of the script, an integer, 10 or more. |
+| `CP_DASHBOARD_RUN_TIMEOUT` | `300` | Seconds one run of the script may take, 30 or more. A run that takes longer is stopped by `timeout -k 10`: a warning goes to the generator log, the previous page stays, and the loop continues. |
+| `CP_DASHBOARD_RESTART_DELAY` | `60` | Seconds before the first restart of a dashboard process that died, from 1 to 3600. The delay doubles while the process keeps dying within ten minutes of its start, capped at 3600. A restart happens on the supervisor's 5 s tick, so the effective delay is this value rounded up to the next tick, plus up to 5 s. |
+| `CP_DASHBOARD_BIN` | `${CP_BIN_DIR}/dashboard` | The server binary. |
+| `CP_DASHBOARD_SCRIPT` | `${CP_BIN_DIR}/admin-dashboard.sh` | The script. |
+
+A value that cannot be used (a port, an interval, a timeout or a delay outside its range, a port
+that clashes) costs the dashboard, not the boot: the log names the variable. The listen address is not a setting. It
+is always `127.0.0.1`, and the server binary refuses to start on anything that is not a loopback
+IP literal (exit status 2), a host name such as `localhost` included.
+
+**Prerequisites.** Besides the server binary and the script, the supervisor needs two programs on
+its `PATH`, and the image carries both:
+
+| Program | Needed for | When it is missing |
+|---------|------------|--------------------|
+| `jq` | The script. | The dashboard is unavailable, with a `WARNING` that names it. The plane boots. |
+| GNU `timeout` (coreutils) | The deadline on one run (`CP_DASHBOARD_RUN_TIMEOUT`). | The same. |
+
+`pkill` is used when it is present: with it the supervisor kills what is left in the session of a
+dead dashboard process, and of each dashboard process at shutdown. Without it only the process
+group is killed, and a run that a killed generator left behind ends at its own deadline at the
+latest.
+
+The server itself takes two flags, which the supervisor sets: `--listen` (default
+`127.0.0.1:8096`) and `--file` (the page, required).
+
+### Reaching the page
+
+This is the path as designed. On Railway it is proven only as far as the port forward
+(see [What is proven for the endpoint](#what-is-proven-for-the-endpoint)).
+
+1. Once, write the SSH configuration for the service with the Railway CLI:
+
+   ```console
+   railway ssh config
+   ```
+
+   It writes an OpenSSH `Host` block, named `railway-control-plane` by default, for the host
+   `ssh.railway.com`. It needs a Railway SSH key registered with the account.
+2. Open the forward and leave it running:
+
+   ```console
+   ssh -N -L 127.0.0.1:8096:127.0.0.1:8096 railway-control-plane
+   ```
+
+   Keep the local side on `127.0.0.1`. Do not bind it to `0.0.0.0` or `*`, and do not use
+   `GatewayPorts yes`: either one offers the page to the admin's network.
+3. Open `http://localhost:8096/` in a browser. `http://127.0.0.1:8096/` works too. Another local
+   port can be used in place of the first `8096`: the server accepts any port after those two
+   host names.
+
+While the forward is open, anything on the admin's machine that can reach `localhost:8096` can
+read the page: other users of the machine, and containers that share its network. Close the
+forward when done.
+
+The page is rewritten every interval. The browser does not reload it: reload the page to see the
+next version. The header of the page gives the time it was generated.
+
+### Security notes for the endpoint
+
+The rules of the script under [Security notes](#security-notes) apply unchanged to every run the
+generator makes. These are the rules of the endpoint itself:
+
+- **No public URL.** The server listens on the container's loopback address only. The port is not
+  exposed by the image, no Railway domain points at it, and the Railway TCP proxy carries port
+  6443 only.
+- **No login and no new credential.** The page is reached through Railway's SSH, with the access
+  the admin already has.
+- **Requests under a foreign host name are refused.** The server answers only when the `Host`
+  header is `localhost`, `127.0.0.1` or `[::1]`. A browser that was led to the forwarded port
+  under another name gets 421 and no page.
+- **Read-only, one file.** The server reads the one file it was started with, on `GET` and `HEAD`
+  only. The path of a request never selects a file.
+- **No credential on a command line.** The generator's arguments are paths and numbers of
+  seconds.
+- **The generator's environment is emptied.** It starts under `env -i` with only `PATH`, `HOME`,
+  `KUBECTL`, `XDG_RUNTIME_DIR` and, when they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and
+  `GOMEMLIMIT` (the table is under [How the endpoint works](#how-the-endpoint-works)). The
+  provider tokens and the encryption key were already removed from the supervisor's environment
+  before anything started; the generator now inherits nothing else of it either: no proxy
+  variable and no `CP_*` variable.
+- **Target kubeconfigs stay in a directory the supervisor owns and empties.** It is on tmpfs
+  under `/dev/shm`, or in the run directory when `/dev/shm` is not writable, never on the volume
+  (see [How the endpoint works](#how-the-endpoint-works)).
+- **The generator holds the plane's internal admin kubeconfig.** This is not reduced: the script
+  has to read the kubeconfig Secrets of every namespace. The kubeconfig is passed as a path.
+- **The page file is private** to the plane's user: mode 600 in a directory of mode 700, off the
+  volume.
+
+What the endpoint does not protect against is under [Residual risks](#residual-risks).
+
+### What is proven for the endpoint
+
+**By unit tests.** `go test ./cmd/dashboard/` passes (nine tests, run on 2026-12-06): the page and
+its headers, the headers on every answer, a replaced file being picked up, the 503 and 500 cases,
+the `Host` rule, methods and paths, `/healthz` without a page, and the refusal of a listen address
+that is not a loopback IP literal.
+
+**On the native harness.** `hack/native-cluster.sh verify` has 18 checks for the dashboard as the
+supervisor runs it, on port 18096 with an interval of 10 s and a restart delay of 2 s
+(`CP_DASHBOARD_RESTART_DELAY=2`; the image default is 60). Fourteen always run (two of them only
+when the killed generator was replaced):
+
+- **The endpoint as it stands (eight checks).** The server is a child of the supervisor and
+  answers `/healthz`; the served page shows a namespace that holds Workloads, with its headers;
+  the 421, 405 and 404 refusals; the listener is bound to `127.0.0.1` only; the binary refuses
+  `0.0.0.0`; the file modes; the generator log, and no kubeconfig material in the log or the page;
+  and a killed server leaves the supervisor, `provider-helm` and the API server as they were.
+- **The restart path (six checks, since the fix round of PR #36).**
+  - The killed server is restarted and answers `/healthz` again.
+  - That server is killed in turn, a third one answers `/healthz`, and the plane's API server
+    still answers.
+  - The generator's start environment holds no name outside the allow-list (the names are read,
+    never the values).
+  - A killed generator is replaced, and no process is left in its session. The session is looked
+    at once, at the moment the replacement is first seen.
+  - The new generator rewrites the page, which still has mode 600.
+  - Between two runs there is no temporary file beside the page and no run directory in the work
+    directory.
+
+Four more read the supervisor's own log lines: the banner, the `WARNING` for the killed server,
+the `WARNING` for the second killed server with a restart delay twice the first one's, and the
+`WARNING` for the killed generator. They are one SKIP line when the supervisor's stderr is not a
+regular file.
+
+Observed on 2026-12-07 with the fake tokens and the supervisor's stderr in a file: 256 PASS,
+0 FAIL, 2 SKIP for the whole of `verify` (the two SKIPs are the opt-in live rounds). This proves
+the restart of both processes with the 2 s delay, the emptied environment, and the cleanup after a
+killed generator. What each check asserts is in step 9 of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The run is recorded
+in the
+[2026-12-07 report](../reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36);
+the run before the fix round, when the step had 10 checks, is in the
+[2026-12-06 report](../reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane).
+
+**On Railway: the port forward only.** On 2026-12-06 a standard local forward (`ssh -L`) through
+the `Host` block that `railway ssh config` wrote reached the API server port inside the running
+container: the API server answered HTTP 401, which shows that the forward works. The dashboard was
+not there to be reached: the deployed image does not carry it.
+
+**Not proven:**
+
+- **The page through the SSH forward on Railway.** The steps under
+  [Reaching the page](#reaching-the-page) have not been run against a deployed dashboard.
+- **The image, built or deployed with this change.** Its `jq`, its `timeout`, its copy of the
+  script and its build of the server have not been run; the harness runs the script from the
+  checkout, with the host's `jq` and `timeout`.
+- **The run timeout firing.** No harness check makes a run of the script exceed
+  `CP_DASHBOARD_RUN_TIMEOUT`, so the stop by `timeout -k 10` and its warning have not been seen.
+- **The work directory outside `/dev/shm`.** The fallback to `${CP_RUN_DIR}/dashboard/work` has
+  not been run: no harness check makes `/dev/shm` unwritable.
+- **The session kill inside the image.** The image has no procps, so its `pkill` is busybox's, and
+  the `-s` option the supervisor uses was not tried there; the harness host uses procps. Without
+  it only the process group is killed, and an orphaned run ends at its own deadline.
+- **The size of `/dev/shm`.** Container runtimes often give it 64 MB, and the script may hold a
+  pod list of up to 20 MiB per cluster there while it reads it. If it fills, runs fail, a
+  `WARNING` is logged and the page goes stale. This was not tried.
+- **The 60 s default delay, and the back-off beyond two deaths.** The harness restarts with a 2 s
+  first delay and sees it double once.
+- **The generator against a real target cluster inside the plane.** On the harness the only
+  target is the plane itself.
+- **How fast the two processes stop at shutdown.** They are stopped with the other processes, and
+  are expected to stop at once; this was not measured, and they are not counted in the recommended
+  drain window.
+
 ## Security notes
 
 Users of the plane write Workloads, `ProviderConfig`s and Secrets in their namespace, and they
@@ -272,7 +591,8 @@ header comment is the summary.
   and never used for a request; the reasons shown are the `refused:` rows of the table under
   [What the page shows](#what-the-page-shows). The shape of a DigitalOcean kubeconfig (a token, a
   server and CA data; one cluster, one user, one context, `current-context` set) is inside the
-  rules; that has not been checked against a real one.
+  rules. One real kubeconfig, of the DOKS cluster of 2026-12-06, passed them
+  (see [What is proven](#what-is-proven)).
 - **Every server address is `https://` followed by printable ASCII without blanks.** This holds
   for every cluster entry of the kubeconfig, not only the one that is used.
 - **The current context decides which entry is used, and it must be unambiguous.** The allow-list
@@ -287,7 +607,10 @@ header comment is the summary.
   file. The script writes it with mode 600 into a directory made with `mktemp -d` (mode 700). The
   directory is made under the first of three places that exists and is writable:
   `$XDG_RUNTIME_DIR`, then `/dev/shm`, then `$TMPDIR` or `/tmp`. The file is removed as soon as
-  its cluster was read, and the directory is removed on exit, also after an interrupt.
+  its cluster was read, and the directory is removed on exit, also after an interrupt. When the
+  control plane runs the script, the lookup always ends at the first place: the supervisor sets
+  `XDG_RUNTIME_DIR` to a work directory it owns and empties (see
+  [How the endpoint works](#how-the-endpoint-works)).
 - **The Secret is never shown.** It travels from kubectl to that file through a pipe. It is never
   printed, never an argument of a process and never written to the page.
 - **What a cluster can answer is bounded.**
@@ -331,9 +654,15 @@ header comment is the summary.
   (`HTTPS_PROXY`, `NO_PROXY` and the like) still apply.
 - **Redirects are followed by kubectl.** An answer from that address can lead kubectl to another
   host or to plain `http`, including an address on the admin's own machine or network. Such a
-  request is a GET that can carry the credential of that target cluster's kubeconfig. The script
-  never adds the admin's plane kubeconfig to it (a target kubeconfig that is itself a plane
-  credential, as on the harness, would be sent). kubectl has no setting to turn redirects off, and the script does not prevent it.
+  request is a GET that can carry the credential of that target cluster's kubeconfig. kubectl has
+  no setting to turn redirects off, and the script does not prevent it. What limits it:
+  - Only the tenant kubeconfig's own credential travels with a redirected request, never the
+    plane's. The script never adds the admin's plane kubeconfig to it (a target kubeconfig that is
+    itself a plane credential, as on the harness, would be sent).
+  - A response is used only if it parses as a JSON pod list, and then only through the typed
+    projection and the escaping described above. A redirected response therefore cannot
+    realistically reach the page.
+  - The request is a blind GET: whoever caused it does not see the answer.
 - **The size cap is on what the script reads, not on what kubectl holds.** The 20 MiB cap counts
   the bytes as received, with compression disabled. kubectl holds a response in memory while it
   reads it; that is bounded by the timeout and by the machine's memory, not by the cap.
@@ -345,6 +674,43 @@ header comment is the summary.
 - **A SIGKILL can leave the temporary directory behind**, with a kubeconfig in it if one was in
   use. It is named `admin-dashboard.XXXXXXXX` under the first of the three places above that
   exists and is writable. Remove it by hand after a kill.
+
+**When the control plane runs the script itself**
+([From the control plane, over SSH](#from-the-control-plane-over-ssh); built, not merged, not
+deployed), every risk above still holds, and the script now runs unattended, every interval,
+inside the plane's container instead of on the admin's machine. That changes where the risks land:
+
+- **Whoever can SSH into the service can read the page.** That is anyone with a Railway SSH key
+  registered with an account that has access to the service. Such a person can already read the
+  plane's admin kubeconfig inside the container, and the service's variables, so the endpoint
+  gives them nothing they did not have. It is still one more place where the data is.
+- **Every process inside the container can read the page over loopback.** The server has no login
+  of its own. The page file is mode 600, but the port answers any local client.
+- **The page holds data of every tenant.** The generator runs over all namespaces: the page lists
+  the cluster endpoints, the namespaces and the pod names of every user of the plane.
+- **The addresses a target cluster can make kubectl contact are now the container's.** The server
+  address in a kubeconfig Secret, and any redirect a target cluster answers with, are followed
+  from inside the control-plane container. The realistic targets are plaintext services on the
+  container's loopback and on the Railway private network. As above, such a request is a blind
+  GET that can carry the credential of that target cluster's kubeconfig, never the plane's own,
+  and its response reaches the page only if it parses as a JSON pod list. The script does not
+  prevent the request. Inside the plane the run is unattended, so a tenant can trigger it at no
+  cost: a Workload, a `ProviderConfig` and a kubeconfig Secret in the tenant's namespace are
+  enough, and the next run follows them.
+- **The generator holds the plane's internal admin kubeconfig.** It has to, to read the kubeconfig
+  Secrets of every namespace. Its environment is emptied to `PATH`, `HOME`, `KUBECTL`,
+  `XDG_RUNTIME_DIR` and, when they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`, so
+  no other variable of the supervisor reaches the script or kubectl.
+- **The kubeconfigs are read on every run.** The generator reads the kubeconfig Secret of every
+  cluster each interval and holds one at a time in a private temporary file inside the container.
+  - The file is in the supervisor's work directory: on tmpfs under `/dev/shm`, or on the
+    container's ephemeral disk when `/dev/shm` is not writable, never on the volume.
+  - A run that is killed cannot remove its own directory. It is removed for it: by the generator
+    loop after every run, and by the supervisor when it finds the generator dead (within one 5 s
+    tick), again before the restart, and at shutdown.
+  - What remains: a supervisor that is itself killed with SIGKILL removes nothing, and a
+    kubeconfig is left only if a run was in flight at that moment. In a container the tmpfs and
+    the run directory go with the container.
 
 ## What is proven
 
@@ -375,26 +741,46 @@ the script reading the live plane and writing the empty page; it says nothing ab
 clusters. The run is recorded in the
 [2026-12-06 report](../reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back).
 
+**On the Railway-hosted plane, once, with one real DOKS cluster.** Later on 2026-12-06, the same
+plane (deployment `21e070ea`) held one `KubernetesCluster` (DigitalOcean, region `sfo3`,
+`s-1vcpu-2gb`, one node) and one `manifests` Workload on it, a Deployment of two replicas. The
+script was run with the external admin kubeconfig:
+
+- It exited with status 0 and printed the summary "1 namespace, 1 cluster, 1 workload, 2 pods,
+  0 clusters could not be read, 0 pod lists could not be read".
+- The page had two pod rows, both `Running`. They were read from the DOKS cluster through the
+  `ProviderConfig` and its kubeconfig Secret, with the raw pod read.
+- The cluster row had one DigitalOcean console link.
+- The page had mode 600 and held no kubeconfig material, and no temporary directory was left.
+
+This is one run against one healthy cluster. The run is recorded in the
+[2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean).
+
+**The endpoint inside the control plane** has its own list:
+[What is proven for the endpoint](#what-is-proven-for-the-endpoint).
+
 **Not proven:**
 
-- **Nothing against a real cluster.** The script has never been run against a real DOKS cluster:
-  no cluster row, no Workload card and no pod was read through the Railway-hosted plane.
-- **The raw pod read against any other API server.** It is proven against the harness plane's own
-  API server only; the self-test's stub answers it from a file.
+- **More than one real cluster, and any cloud's API server other than one DOKS cluster.** The raw
+  pod read is proven against the harness plane's own API server and against that one DOKS
+  cluster; the self-test's stub answers it from a file.
 - **Redirects and stalled responses.** See [Residual risks](#residual-risks).
 - **No discovery, no cache, bytes as received.** That the raw read makes no discovery request and
   writes no cache, and that the cap counts the bytes as the server sent them, rests on how kubectl
   is documented to behave and on the reads above. No test observes the requests kubectl makes.
-- **A row from a running pod.** The one pod row that was read from a plane is `Pending`. The other
-  statuses were rendered from canned data only.
+- **A pod status other than `Running` and `Pending` from a real read.** The harness row is
+  `Pending` and the two DOKS rows were `Running`. The other statuses were rendered from canned
+  data only.
 - **The failure reasons against real failures.** The self-test feeds the script the text a stub
-  prints. A real expired credential, a real timeout and a real TLS error have not been seen.
+  prints. A real expired credential, a real timeout and a real TLS error have not been seen, and
+  the live run of 2026-12-06 had no failing cluster.
 - **The line for pods beyond the 500-pod cap.** No test produces it.
 - **Any jq other than 1.8.2.**
 
 ## Limits
 
-- **A snapshot.** The page does not refresh itself. Run the script again.
+- **A snapshot.** The page does not refresh itself. Run the script again. The page the control
+  plane serves is rewritten every interval, and the browser still has to reload it.
 - **Pods by namespace, not by Workload.** See [Shared target namespaces](#shared-target-namespaces).
 - **Sequential reads.** N unreachable clusters cost about N times the timeout.
 - **No logs, no events, no exec.** For those, use `kubectl` or k9s with the cluster's kubeconfig
@@ -404,4 +790,6 @@ clusters. The run is recorded in the
 - **DigitalOcean only for the Console link**, as for `KubernetesCluster` itself.
 - **Admin only.** A live service that others could open is deferred, because the credential it
   would hold reads cluster-admin kubeconfigs. Such a service would reuse the data contract of this
-  script (the resolution path above and the fixed reasons), not its bash.
+  script (the resolution path above and the fixed reasons), not its bash. The endpoint inside the
+  control plane is not that service: it has no public URL and no login, and only someone with SSH
+  access to the plane reaches it.

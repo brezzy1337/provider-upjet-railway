@@ -1,6 +1,7 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
+_Last updated 2026-12-06 (the section on reaching the admin dashboard over SSH added, for a change
+that is not merged yet); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
 deployed; on 2026-11-28 the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
@@ -36,7 +37,9 @@ configured, deliberately: Railway's check is HTTP against the service port, and 
 etcd, and a volume pins a service to one instance (**to confirm**; the service ran with one replica
 throughout). The restart policy can stay at Railway's default (`ON_FAILURE` with 10 retries, as the
 service's manifest showed); the
-supervisor exits when a component dies and relies on being restarted. A boot that fails its
+supervisor exits when a component dies and relies on being restarted (the one exception is the
+two admin dashboard processes, which are not components: the supervisor restarts them in place
+and keeps running, see [Reaching the admin dashboard over SSH](#reaching-the-admin-dashboard-over-ssh)). A boot that fails its
 configuration checks therefore restarts about every two seconds until the retry cap, and the
 deployment's status stays `SUCCESS` the whole time, because that status means the container
 started, not that the application is up: read the deploy log, not the status. A boot that fails in
@@ -202,6 +205,25 @@ port the service is told about. The serving certificate carries the new hostname
 boot, which reissues it because the SAN set changed; until then clients through the new proxy see a
 certificate name mismatch. Redeploy, then download the kubeconfig again: the CA is unchanged, so an
 existing kubeconfig only needs its server URL updated.
+
+## Reaching the admin dashboard over SSH
+
+_Added 2026-12-06. Built on the branch `phase-3/dashboard-endpoint`; not merged, and not in the
+deployed image._
+
+The control plane can serve the [Admin dashboard](../platform/admin-dashboard.md) page itself, on
+the container's loopback address. It has no Railway domain, and the TCP proxy does not carry it.
+The page is reached with an SSH port forward.
+
+- **On by default.** No setting is needed, and `CP_DASHBOARD=false` turns it off. After a boot,
+  the `dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that
+  cannot start is a `WARNING` in the boot log, never a failed boot.
+- **The steps**, and what was tried of them on Railway, are under
+  [From the control plane, over SSH](../platform/admin-dashboard.md#from-the-control-plane-over-ssh).
+- **The settings** and their defaults are in the table under
+  [Endpoint settings](../platform/admin-dashboard.md#endpoint-settings).
+- **Who can read the page**, and what the endpoint does not protect against, is under
+  [Residual risks](../platform/admin-dashboard.md#residual-risks).
 
 ## Publishing it as a template
 
