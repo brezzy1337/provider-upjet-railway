@@ -264,7 +264,8 @@ not one of the four Phase 3 items above and does not change the phase's done-whe
 merged on 2026-12-06, and `main` `d0b4f68`, which carries both, was deployed to Railway the same
 day (deployment `21e070ea`). Both parts were used with one real DOKS cluster on the live plane
 later that day (the live check below). A third part, a dashboard endpoint inside the control
-plane, was built on a branch the same day and is not merged:
+plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same day (deployment
+`3b54f47f`):
 
 - **A monitoring aid for the admin.** For the admin only, organised by user, with one plane
   namespace per user. It has two parts, which ship as separate changes.
@@ -301,23 +302,29 @@ plane, was built on a branch the same day and is not merged:
     the DigitalOcean dashboard. The record is
     [Session 5](reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean) of the
     2026-12-06 report.
-  - **A dashboard endpoint inside the control plane. Built on 2026-12-06 on the branch
-    `phase-3/dashboard-endpoint`; not merged, not deployed; harness-proven only.** The user asked
+  - **A dashboard endpoint inside the control plane. Merged on 2026-12-07 as `99fd1a2`
+    ([PR #36](https://github.com/brezzy1337/provider-upjet-railway/pull/36)) and deployed to
+    Railway the same day (deployment `3b54f47f`); harness-proven (`verify` 256 PASS, 0 FAIL,
+    2 SKIP with the fake tokens), and the page fetched from the live plane through the SSH port
+    forward on 2026-12-07, when that plane was empty (the empty page); not shown with a real
+    target cluster.** The user asked
     for a web endpoint and chose the option without a public URL: the supervisor reruns the
     script on a timer and serves the page on the container's loopback address (port 8096), and
     the admin reaches it with an SSH port forward. No Railway domain, no login and no new
-    credential. On Railway only the port forward itself was tried (to the API server port). What
-    is not proven is listed once, under
+    credential. What is and is not proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the
     [Admin dashboard](platform/admin-dashboard.md#from-the-control-plane-over-ssh) page; the
-    record is
+    record of the build is
     [Session 6](reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane)
-    of the 2026-12-06 report, and the review and its fix round are in the
-    [2026-12-07 report](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36).
-  - **Next:** the merge gate of PR #36, the deploy of `main` to Railway, and then the proof of the
-    SSH path on Railway: the page opened through the port forward. Each of the merge and the
-    deploy is the user's decision.
+    of the 2026-12-06 report, and the 2026-12-07 report has the review and its fix round
+    ([Session 1](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36)) and
+    the merge, the deploy and the SSH proof
+    ([Session 2](reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36)).
+  - **Next:** two decisions of the owner, and a live check when the owner says so. The decisions:
+    whether the generator gets a read-only identity, and whether the generator becomes a Go
+    program or the script moves out of `hack/`. The live check: the in-plane dashboard with one
+    real cluster in `sfo3`.
 
 ### Phase 4: more clouds
 

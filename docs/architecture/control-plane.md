@@ -49,8 +49,8 @@ processes:
 Four providers and two functions: every provider is a binary plus its CRDs applied at boot, pinned
 by tag and commit, built from source in the image and by the harness.
 
-Two more processes are an extra, not components (built on 2026-12-06 on the branch
-`phase-3/dashboard-endpoint`; not merged, not deployed): `dashboard`, a web server on
+Two more processes are an extra, not components (merged on 2026-12-07 as `99fd1a2`, PR #36, and
+deployed to Railway the same day as deployment `3b54f47f`): `dashboard`, a web server on
 `127.0.0.1:8096` for the admin dashboard page, and `dashboard-generator`, a loop that rewrites
 that page. The exit of any supervised component tears the plane down: the supervisor stops the
 rest and exits, and Railway restarts the container. These two are the one exception. They are
@@ -943,8 +943,9 @@ read in the upstream provider's source.
 
 ## The admin dashboard endpoint
 
-Built on 2026-12-06 on the branch `phase-3/dashboard-endpoint`; not merged, not deployed. The
-operator's page, with the settings, the way to reach it, the security notes and what is proven, is
+Merged on 2026-12-07 as `99fd1a2`
+([PR #36](https://github.com/brezzy1337/provider-upjet-railway/pull/36)) and deployed to Railway
+the same day (deployment `3b54f47f`). The operator's page, with the settings, the way to reach it, the security notes and what is proven, is
 [Admin dashboard](../platform/admin-dashboard.md#from-the-control-plane-over-ssh). This section
 only places it in the supervisor.
 
