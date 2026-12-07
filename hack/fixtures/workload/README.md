@@ -335,7 +335,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    kubeconfig> --namespace workload-probe --output <scratch>/index.html` with `KUBECTL` set to
    the harness's kubectl and `XDG_RUNTIME_DIR` set to an empty directory of the scratch area (the
    first place the script puts its private kubeconfig directory). After the checks on the page
-   it deletes the Pod (it has no finalizer and no node, so it goes at once and step 9 still
+   it deletes the Pod (it has no finalizer and no node, so it goes at once and step 10 still
    proves what the Workloads' own deletion removes), runs the self-test, and removes the scratch
    directory.
    1. The script must exit 0. Checks 2 to 4 run only then (no SKIP line, nothing counted: this
@@ -389,7 +389,68 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    has no scheduler and no kubelet, so a run proves the ProviderConfig, Secret and kubeconfig
    path, an answered pod list and the row of one `Pending` Pod, not a running pod from a real
    cluster.
-9. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
+9. **Admin dashboard endpoint** (`dashboard_endpoint_probe`; eight check lines, plus two when the
+   supervisor's log can be read, see below; one SKIP line for all of it when `jq` is not installed
+   on the host, since the supervisor starts no dashboard without it, or when `verify` is given
+   `CP_DASHBOARD` set to anything but `1`). This is the dashboard as the supervisor runs it
+   (`control-plane.sh`, step 12), where step 8 runs the script by hand: the harness builds
+   `./cmd/dashboard` into `.work/native/bin/dashboard`, and exports `CP_DASHBOARD_PORT=18096`
+   (the image default is 8096), `CP_DASHBOARD_INTERVAL=10` (the supervisor's minimum; the image
+   default is 60) and `CP_DASHBOARD_SCRIPT=<repo>/hack/admin-dashboard.sh`, so the supervisor
+   starts the server on `127.0.0.1:18096` and a generator loop that rewrites
+   `.work/native/home/run/dashboard/index.html` every 10 s, for all namespaces. The step sits
+   here, inside the Workload probe, because the served page is asserted on a namespace that holds
+   Workloads, and `workload-probe` still does until step 10. Check 1 guards the rest (no SKIP
+   line, nothing counted: its FAIL reports the cause and stderr names the logs).
+   1. The supervisor has a child process `.work/native/bin/dashboard` whose command line has
+      `--listen 127.0.0.1:18096`, and `GET /healthz` on that address answers 200 with `ok`.
+      Awaited up to 90 s, because check 8 of an earlier `verify` killed the server and the
+      supervisor brings it back after 60 s (longer after repeated kills, see check 8).
+   2. `GET http://127.0.0.1:18096/` answers 200 with `Content-Type: text/html`, a body that holds
+      `data-namespace="workload-probe"` (awaited up to six intervals, 60 s at least: the
+      generator must have run since the namespace got its Workloads), and the headers
+      `Content-Security-Policy` (with `default-src 'none'`), `Cache-Control: no-store` and
+      `X-Frame-Options: DENY`. As in step 8, only `data-*` attributes and plain text are asserted.
+   3. Refusals, each by its status and none with a `data-*` page marker in the body: a request
+      with `Host: example.invalid` gets 421, a `POST /` gets 405, `/index.html` gets 404 and
+      `/../etc/passwd`, sent with `curl --path-as-is`, gets 404.
+   4. Every listening socket on port 18096 is bound to `127.0.0.1`, read from `ss -ltn`
+      (`netstat -ltn` on a host without `ss`): a `0.0.0.0`, `[::]` or `*` listener, no listener
+      at all, or neither tool, fails the check.
+   5. `.work/native/bin/dashboard --listen 0.0.0.0:18097 --file <a file>`, run by hand under a
+      5 s timeout, exits with status 2 and prints `refusing to start`. The refusal comes before
+      any listen, so the port does not have to be free.
+   6. The page file has mode 600 and its directory mode 700.
+   7. `dashboard-generator.log` under the log directory holds at least one timestamped summary
+      line of the script for that page (`<UTC time> admin dashboard: <page> (...)`), and neither
+      that log nor the page as served in check 2 contains `client-key-data`,
+      `client-certificate-data`, `BEGIN ` or `token:` (every run reads the kubeconfig Secret
+      behind `ProviderConfig` `local`).
+   8. Resilience, last because it takes the server away. `verify` takes the pid of the
+      supervisor's child running `.work/native/bin/dashboard` (never a pattern kill), sends it
+      SIGKILL, waits 12 s (the supervise loop ticks every 5 s) and requires: that pid is gone,
+      the supervisor is the same process, `provider-helm` is the same process (it is the first
+      real component a teardown would stop) and the API server answers `/readyz`. The restart is
+      **not** asserted: the supervisor starts the server again 60 s after the death, and doubles
+      that delay, up to an hour, each time the server dies again within ten minutes of its
+      start, so several `verify` runs in quick succession outgrow the 90 s of check 1. Steps
+      after this one do not use the server.
+
+   Two more checks read the supervisor's own log lines: after check 1, that the last
+   `dashboard:` line of the UP banner names `http://127.0.0.1:18096 (loopback only`; after check
+   8, that within 20 s the supervisor logged `WARNING: dashboard (pid <the killed pid>) exited
+   with status <n> after <n>s. Only the admin dashboard is affected; the control plane keeps
+   running`. The supervisor logs to its stderr and keeps no log file, so `verify` reads
+   `/proc/<supervisor pid>/fd/2`, which works only when `up` was started with stderr in a
+   regular file (`hack/native-cluster.sh up >FILE 2>&1`, or the same through
+   `hack/native-cluster-from-files.sh`). With stderr on a terminal or a pipe the two are one
+   SKIP line that says so, and the step counts eight checks.
+
+   Observed run: 248 PASS, 0 FAIL, 2 SKIP (2026-12-06, fake tokens, supervisor stderr in a file). What a run proves is the supervisor's wiring on this
+   host, with the plane itself as the only target cluster: not the image (its `jq`, its copy of
+   the script under `/usr/local/bin`), not the SSH port forward the page is reached through on
+   Railway, and not the restart after the back-off.
+10. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
    `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
    here, it was first asked for in step 5) and waits up to 300 s, for those five and for
    `probe-hostpath`, deleted in step 2: no Object or Release labelled with any of the six composite

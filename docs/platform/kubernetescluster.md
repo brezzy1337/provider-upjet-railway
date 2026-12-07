@@ -16,10 +16,14 @@ node ran Kubernetes v1.37.2, the four status fields that existed on that day wer
 kubeconfig Secret listed the node, and two Workloads deployed through the composed `ProviderConfig`s. After the object was deleted,
 the composed `Cluster`, the kubeconfig Secret and both `ProviderConfig`s were gone from the plane
 and the cluster's API endpoint stopped answering; DigitalOcean's side was not checked by the
-session. Not proven live: the refresh of the 7-day credentials, a create from scratch with the
-`latest` handling as it is now (see [The version field](#the-version-field)), an explicit version
-slug, and what DigitalOcean still holds after a delete. The native harness covers the rendering
-only, with a fake token.
+session. A second cluster of the same shape was created and deleted on 2026-12-06, the first
+create from scratch with the `latest` handling as it is now (see
+[The version field](#the-version-field); Ready within about 8 minutes of the apply, together with
+its Workload;
+[2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+Not proven live: the refresh of the 7-day credentials, an explicit version slug, and what
+DigitalOcean still holds after a delete. The native harness covers the rendering only, with a fake
+token.
 
 The run found a bug in how `latest` was rendered. The fix was applied to the live plane by hand
 for the proof. It was then merged as `9153a8d` (PR #28) and deployed to Railway on 2026-12-05
@@ -91,10 +95,14 @@ DigitalOcean refused each time (`422 validation error: invalid version slug`). T
 fix (PR #28) was applied by hand to that running cluster: the rendered version became
 `1.37.2-do.0`, the `Cluster` went `Synced=True` and stayed so until it was deleted, and no further
 upgrade call was made. The fix was merged as `9153a8d` and deployed the same day (deployment
-`b90be3d3`), so a plane booted from the Railway image has it. No cluster has been created since
-that deploy: a create from scratch with the fixed Composition and an explicit slug have not been
-run live. The full account is in the
+`b90be3d3`), so a plane booted from the Railway image has it. The full account is in the
 [2026-12-05 report](../reports/2026-12-05.md).
+
+A create from scratch with the fixed Composition was run live on 2026-12-06, without an explicit
+slug: `status.version` resolved to `1.37.2-do.0`, and no upgrade loop was observed in the about
+20 minutes the cluster existed
+([2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+An explicit slug has not been run live.
 
 ## Status and readiness
 
@@ -132,9 +140,26 @@ native harness, with a fake token and a fake observed version: the generated CRD
 columns in this order, `kubectl get` prints the default table, and `status.version` follows the
 observed version. They were deployed to Railway on 2026-12-06 (deployment `21e070ea`), and the
 live plane was read back: the CRD serves the columns in this order, and `status.version` is in its
-schema. The live plane held no `KubernetesCluster` then, so the columns have not been seen there
-with the values of a real cluster. Where kubectl places the wide-only columns relative to each
-other in a printed table was not observed.
+schema.
+
+The columns were seen with the values of a real cluster on 2026-12-06, on one DOKS cluster created
+from that plane
+([report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)):
+
+| Column | Value seen |
+|--------|------------|
+| `PROVIDER` | `digitalocean` |
+| `REGION` | `sfo3` |
+| `VERSION` | `1.37.2-do.0` |
+| `ENDPOINT` | the `https` address of the DOKS API server |
+| `NODE-SIZE` (wide) | `s-1vcpu-2gb` |
+| `NODES` (wide) | `1` |
+| `CLUSTER-ID` (wide) | a UUID |
+
+The printed order of the wide table was observed in that run: the three wide-only columns follow
+the four default ones and come before Crossplane's `SYNCED`, `READY`, `COMPOSITION`,
+`COMPOSITIONREVISION` and `AGE`. This is one cluster, one kubectl and Crossplane 2.2.1; a column
+that stays empty on a real cluster (before the cloud reports a version) was not looked at.
 
 ## Credentials
 

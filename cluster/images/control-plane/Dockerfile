@@ -2,7 +2,9 @@
 # ==============================================================================
 # Nodeless Crossplane control plane: etcd + kube-apiserver + Crossplane core +
 # composition functions + provider-upjet-railway + provider-upjet-digitalocean +
-# provider-kubernetes + provider-helm, supervised in one container.
+# provider-kubernetes + provider-helm, supervised in one container, plus the
+# admin dashboard (hack/admin-dashboard.sh regenerated on a timer and served by
+# cmd/dashboard on the container's loopback only).
 #
 # FULLY SELF-CONTAINED. The build context is nothing but this git tree, and
 # every binary is compiled or fetched inside the image, so Railway (or any
@@ -85,7 +87,8 @@ RUN set -eux; \
     chmod +x /out/*
 
 # ==============================================================================
-# Stage: provider-build -- this repository's Crossplane provider
+# Stage: provider-build -- this repository's Crossplane provider, and the
+# admin dashboard's loopback web server (cmd/dashboard, standard library only)
 # ==============================================================================
 FROM golang:${GO_VERSION}-alpine AS provider-build
 ARG TARGETOS
@@ -97,6 +100,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/provider ./cmd/provider
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/dashboard ./cmd/dashboard
 
 # ==============================================================================
 # Stage: crossplane-build -- Crossplane core from source
@@ -268,7 +272,10 @@ ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION
 # coreutils: GNU base64/hostname semantics the supervisor relies on.
 # su-exec: start as root to own the volume, then drop to CP_RUN_UID (see
 # control-plane.sh, Step -2).
-RUN apk add --no-cache bash ca-certificates curl openssl iproute2 coreutils tzdata su-exec
+# jq: the admin dashboard script (admin-dashboard.sh) needs it; the supervisor
+# itself does not, and runs without the dashboard when jq is absent. The
+# version is whatever the pinned Alpine release ships.
+RUN apk add --no-cache bash ca-certificates curl openssl iproute2 coreutils tzdata su-exec jq
 
 ENV USER_ID=65532
 
@@ -301,6 +308,11 @@ COPY --from=provider-build    /out/provider   /usr/local/bin/provider
 COPY --from=functions-build   /out/           /usr/local/bin/
 COPY --from=providers-build   /out/bin/       /usr/local/bin/
 COPY cluster/images/control-plane/control-plane.sh /usr/local/bin/control-plane.sh
+# The admin dashboard (control-plane.sh, start_dashboard): the loopback web
+# server and the script that writes the page it serves. The supervisor finds
+# them as CP_BIN_DIR/dashboard and CP_BIN_DIR/admin-dashboard.sh.
+COPY --from=provider-build    /out/dashboard  /usr/local/bin/dashboard
+COPY hack/admin-dashboard.sh                  /usr/local/bin/admin-dashboard.sh
 
 # ---- CRDs to install at boot ------------------------------------------------
 ENV CP_HOME=/var/lib/control-plane
@@ -328,7 +340,7 @@ ENV CP_RUN_UID=${USER_ID}
 ENV CP_REQUIRE_EXTERNAL_KEY=true
 ENV CP_ADMIN_TOKEN_ENABLED=false
 RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_STATE_DIR} \
-    && chmod +x /usr/local/bin/control-plane.sh \
+    && chmod +x /usr/local/bin/control-plane.sh /usr/local/bin/admin-dashboard.sh \
     && chmod 700 ${CP_STATE_DIR} \
     && chown -R ${USER_ID}:${USER_ID} ${CP_HOME} /terraform
 
@@ -347,6 +359,9 @@ RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_S
 # 9444), which its v1.5.0 binary binds on all interfaces with no way to turn it
 # off; nothing routes to it and it is deliberately not exposed (control-plane.sh,
 # start_provider_helm).
+# The admin dashboard (CP_DASHBOARD_PORT, 8096) is deliberately not exposed
+# either: it listens on 127.0.0.1 only, has no login of its own, and is reached
+# through a port forward into the container, never through a Railway domain.
 EXPOSE 6443 8080 8081 8090
 
 ENTRYPOINT ["/usr/local/bin/control-plane.sh"]

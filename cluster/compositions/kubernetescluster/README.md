@@ -282,9 +282,11 @@ error strings in the report of [2026-12-05](../../../docs/reports/2026-12-05.md)
   the composed Cluster, the kubeconfig Secret and both ProviderConfigs, and the cluster's API
   endpoint stopped answering. DigitalOcean's side was not checked by the session: leftover load
   balancers and volumes are to be checked in the DigitalOcean dashboard.
-- **Live, not proven**: a create from scratch with the final template (the create itself still
-  sends `latest`, which is what the run's create proved), an explicit version slug, and the 7-day
-  kubeconfig credential refresh (see "Credential expiry" above).
+- **Live, 2026-12-06**: a create from scratch with the final template (one `sfo3` cluster,
+  `s-1vcpu-2gb`, one node, Ready in about 8 minutes, version resolved to `1.37.2-do.0`, deleted
+  after about 20 minutes; no upgrade loop was seen in that time).
+- **Live, not proven**: an explicit version slug, and the 7-day kubeconfig credential refresh
+  (see "Credential expiry" above).
 - **Token scopes**: the DigitalOcean token needs more than the eight scopes first documented
   (`tag:create` was the one the create was refused for); the list is in
   [Deploy the control plane to Railway](../../../docs/getting-started/deploy-to-railway.md).

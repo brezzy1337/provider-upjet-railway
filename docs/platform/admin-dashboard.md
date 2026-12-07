@@ -5,20 +5,32 @@ The admin dashboard is one static HTML page that shows what the control plane ho
 pods of each Workload's target namespace. It is grouped by plane namespace, one per user. A script,
 [`hack/admin-dashboard.sh`](../../hack/admin-dashboard.sh), writes the page when the admin runs it.
 
-It is for the admin of the plane only, run on the admin's own machine with the plane's admin
-kubeconfig. It is not a service: nothing is deployed, there is no login, and no new credential is
-created. It is not a kind either; it only reads the two product APIs that the
-[Platform APIs overview](overview.md) describes. The `kubectl get` columns of those two kinds
+It is for the admin of the plane only. There are two ways to get the page:
+
+- **On the admin's own machine**, with the plane's admin kubeconfig ([Running it](#running-it)).
+  Nothing is deployed for this.
+- **From the control plane itself**, which reruns the script on a timer and serves the page on the
+  container's loopback address, reached with an SSH port forward
+  ([From the control plane, over SSH](#from-the-control-plane-over-ssh)). This was built on
+  2026-12-06 on the branch `phase-3/dashboard-endpoint`; it is not merged and not deployed.
+
+Either way there is no public URL, no login and no new credential. The dashboard is not a kind
+either; it only reads the two product APIs that the [Platform APIs overview](overview.md)
+describes. The `kubectl get` columns of those two kinds
 ([KubernetesCluster](kubernetescluster.md#kubectl-columns), [Workload](workload.md#kubectl-columns))
 are the other half of the same monitoring aid, and the cluster and Workload fields on the page
 mirror those columns.
 
 **Proof status.** The script was merged on 2026-12-06 as `d0b4f68`
 ([PR #34](https://github.com/brezzy1337/provider-upjet-railway/pull/34)). It is proven on the
-native harness and by its own self-test against a stub kubectl. It was run once against the
-Railway-hosted plane, on 2026-12-06, when that plane held no cluster and no Workload: the result
-was the empty page. It has never been run against a real DOKS cluster. See
-[What is proven](#what-is-proven).
+native harness and by its own self-test against a stub kubectl. It was run twice against the
+Railway-hosted plane on 2026-12-06: once when that plane held no cluster and no Workload (the
+empty page), and once with one real DOKS cluster in `sfo3` and one Workload on it (one cluster
+row, one Workload card, two `Running` pod rows). No failure reason has been seen against a real
+failing cluster. The endpoint inside the control plane is proven on the native harness only; the
+SSH path to it on Railway is proven only as far as the port forward. See
+[What is proven](#what-is-proven) and
+[What is proven for the endpoint](#what-is-proven-for-the-endpoint).
 
 ## Requirements
 
@@ -248,6 +260,183 @@ rendering test. A page made this way cannot pass for the plane's: the script pri
 stderr, the page opens with a banner that says "FIXTURE DATA, NOT THE PLANE", and the same words
 are in the page title and in the summary line.
 
+## From the control plane, over SSH
+
+**Status.** Built on 2026-12-06 on the branch `phase-3/dashboard-endpoint`. It is not merged and
+not deployed: the Railway-hosted plane does not have it yet.
+
+The control plane can produce the page itself, so the admin needs no checkout, no `jq` and no
+kubeconfig on the local machine to look at it. The user asked for a web endpoint on 2026-12-06 and
+chose, of three options, the one without a public URL: the page is served on the loopback address
+inside the control-plane container and reached through an SSH port forward. The plane's Railway
+TCP proxy stays as it is: it carries the Kubernetes API on port 6443 and cannot serve a web page.
+No Railway domain is added.
+
+### How the endpoint works
+
+The supervisor (`control-plane.sh`) starts the dashboard as its last boot step, step 12, after the
+Compositions. It starts two processes:
+
+| Process | What it does |
+|---------|--------------|
+| `dashboard` | A small web server, built from [`cmd/dashboard`](../../cmd/dashboard/main.go) with the Go standard library only. It serves one file on `127.0.0.1:8096`. |
+| `dashboard-generator` | A loop that runs this page's script every 60 s, with the plane's internal kubeconfig, over all namespaces. The script replaces the page file atomically. |
+
+The image carries the server as `/usr/local/bin/dashboard`, the script as
+`/usr/local/bin/admin-dashboard.sh`, and `jq`, which the script needs. The port is not in the
+image's `EXPOSE` list.
+
+**The page file.** `${CP_RUN_DIR}/dashboard/index.html`, which is
+`/var/lib/control-plane/run/dashboard/index.html` in the image. The directory has mode 700 and the
+file mode 600. It is under the run directory, not on the volume: the page is derived data. The
+page of an earlier boot is removed at start, so the server answers 503 until the first run of the
+script has finished, not something stale.
+
+**What the server answers.** Requests other than these are refused:
+
+| Request | Answer |
+|---------|--------|
+| `GET /` (or `HEAD`) | The page, as `text/html`. 503 while the page does not exist yet; 500 when the file cannot be served (not a regular file, or larger than 32 MiB). |
+| `GET /healthz` | 200 with `ok`, whether or not the page exists. |
+| A `Host` header other than `localhost`, `127.0.0.1` or `[::1]`, with or without a port | 421 |
+| Any other method | 405 |
+| Any other path | 404 |
+
+Every answer carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+`Cross-Origin-Resource-Policy: same-origin`. The page also carries a `Content-Security-Policy`
+that allows inline style only, no weaker than the one inside the page.
+
+**The dashboard never stops the plane.** It is an extra, not a component:
+
+- A missing server binary, script or `jq`, or a setting that cannot be used, is one `WARNING` in
+  the boot log. The plane boots without the dashboard.
+- When one of the two processes dies, the supervisor logs a `WARNING` and starts it again in
+  place: 60 s later at first, with the delay doubling up to 3600 s while the process keeps dying
+  within ten minutes of its start. Every other supervised process still takes the container down
+  when it dies.
+- A run of the script that fails leaves the previous page in place, and the loop goes on.
+
+**Where to look.** The `control plane UP` banner has a `dashboard:` line. When the dashboard runs,
+it reads:
+
+```
+dashboard:             http://127.0.0.1:8096 (loopback only, reach it with a port forward; page rewritten every 60s)
+```
+
+Otherwise the line says `off (CP_DASHBOARD is not 1)`, `unavailable (...)` with what is missing,
+or a `WARNING`. The server logs to `dashboard.log` and the generator to `dashboard-generator.log`,
+both under `${CP_LOG_DIR}` (`/var/lib/control-plane/log` in the image). The generator log holds
+one timestamped summary line of the script per run, the same line as under
+[Running it](#running-it).
+
+### Endpoint settings
+
+Variables of the control-plane service. None is needed for the default behaviour.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `CP_DASHBOARD` | `1` | `1` turns the dashboard on; any other value turns it off. |
+| `CP_DASHBOARD_PORT` | `8096` | The loopback port, from 1024 to 65535. It must not be a port the plane already uses or one in the function port range. |
+| `CP_DASHBOARD_INTERVAL` | `60` | Seconds between two runs of the script, an integer, 10 or more. |
+| `CP_DASHBOARD_BIN` | `${CP_BIN_DIR}/dashboard` | The server binary. |
+| `CP_DASHBOARD_SCRIPT` | `${CP_BIN_DIR}/admin-dashboard.sh` | The script. |
+
+A value that cannot be used (a port or an interval outside its range, a port that clashes) costs
+the dashboard, not the boot: the log names the variable. The listen address is not a setting. It
+is always `127.0.0.1`, and the server binary refuses to start on anything that is not a loopback
+IP literal (exit status 2), a host name such as `localhost` included.
+
+The server itself takes two flags, which the supervisor sets: `--listen` (default
+`127.0.0.1:8096`) and `--file` (the page, required).
+
+### Reaching the page
+
+This is the path as designed. On Railway it is proven only as far as the port forward
+(see [What is proven for the endpoint](#what-is-proven-for-the-endpoint)).
+
+1. Once, write the SSH configuration for the service with the Railway CLI:
+
+   ```console
+   railway ssh config
+   ```
+
+   It writes an OpenSSH `Host` block, named `railway-control-plane` by default, for the host
+   `ssh.railway.com`. It needs a Railway SSH key registered with the account.
+2. Open the forward and leave it running:
+
+   ```console
+   ssh -N -L 8096:127.0.0.1:8096 railway-control-plane
+   ```
+
+3. Open `http://localhost:8096/` in a browser. `http://127.0.0.1:8096/` works too. Another local
+   port can be used in place of the first `8096`: the server accepts any port after those two
+   host names.
+
+The page is rewritten every interval. The browser does not reload it: reload the page to see the
+next version. The header of the page gives the time it was generated.
+
+### Security notes for the endpoint
+
+The rules of the script under [Security notes](#security-notes) apply unchanged to every run the
+generator makes. These are the rules of the endpoint itself:
+
+- **No public URL.** The server listens on the container's loopback address only. The port is not
+  exposed by the image, no Railway domain points at it, and the Railway TCP proxy carries port
+  6443 only.
+- **No login and no new credential.** The page is reached through Railway's SSH, with the access
+  the admin already has.
+- **Requests under a foreign host name are refused.** The server answers only when the `Host`
+  header is `localhost`, `127.0.0.1` or `[::1]`. A browser that was led to the forwarded port
+  under another name gets 421 and no page.
+- **Read-only, one file.** The server reads the one file it was started with, on `GET` and `HEAD`
+  only. The path of a request never selects a file.
+- **No credential on a command line.** The generator's arguments are paths and the interval. Its
+  environment is the supervisor's, from which the provider tokens and the encryption key were
+  removed before anything started.
+- **The page file is private** to the plane's user: mode 600 in a directory of mode 700, off the
+  volume.
+
+What the endpoint does not protect against is under [Residual risks](#residual-risks).
+
+### What is proven for the endpoint
+
+**By unit tests.** `go test ./cmd/dashboard/` passes (nine tests, run on 2026-12-06): the page and
+its headers, the headers on every answer, a replaced file being picked up, the 503 and 500 cases,
+the `Host` rule, methods and paths, `/healthz` without a page, and the refusal of a listen address
+that is not a loopback IP literal.
+
+**On the native harness.** `hack/native-cluster.sh verify` has ten new checks for the dashboard as
+the supervisor runs it, on port 18096 with an interval of 10 s: the server is a child of the
+supervisor and answers `/healthz`; the served page shows a namespace that holds Workloads, with
+its headers; the 421, 405 and 404 refusals; the listener is bound to `127.0.0.1` only; the binary
+refuses `0.0.0.0`; the file modes; the generator log, and no kubeconfig material in the log or the
+page; and a killed server leaves the plane up. Two of the ten read the supervisor's own log lines
+(the banner and the `WARNING` after the kill) and are one SKIP line when the supervisor's stderr
+is not a regular file. What each check asserts is in step 9 of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The result of the
+run is recorded in the
+[2026-12-06 report](../reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane).
+
+**On Railway: the port forward only.** On 2026-12-06 a standard local forward (`ssh -L`) through
+the `Host` block that `railway ssh config` wrote reached the API server port inside the running
+container: the API server answered HTTP 401, which shows that the forward works. The dashboard was
+not there to be reached: the deployed image does not carry it.
+
+**Not proven:**
+
+- **The page through the SSH forward on Railway.** The steps under
+  [Reaching the page](#reaching-the-page) have not been run against a deployed dashboard.
+- **The image.** Its `jq`, its copy of the script and its build of the server have not been run;
+  the harness runs the script from the checkout, with the host's `jq`.
+- **The restart after the back-off.** The harness asserts that a killed server leaves the plane
+  up, not that the server comes back.
+- **The generator against a real target cluster.** On the harness the only target is the plane
+  itself.
+- **How fast the two processes stop at shutdown.** They are stopped with the other processes, and
+  are expected to stop at once; this was not measured, and they are not counted in the recommended
+  drain window.
+
 ## Security notes
 
 Users of the plane write Workloads, `ProviderConfig`s and Secrets in their namespace, and they
@@ -272,7 +461,8 @@ header comment is the summary.
   and never used for a request; the reasons shown are the `refused:` rows of the table under
   [What the page shows](#what-the-page-shows). The shape of a DigitalOcean kubeconfig (a token, a
   server and CA data; one cluster, one user, one context, `current-context` set) is inside the
-  rules; that has not been checked against a real one.
+  rules. One real kubeconfig, of the DOKS cluster of 2026-12-06, passed them
+  (see [What is proven](#what-is-proven)).
 - **Every server address is `https://` followed by printable ASCII without blanks.** This holds
   for every cluster entry of the kubeconfig, not only the one that is used.
 - **The current context decides which entry is used, and it must be unambiguous.** The allow-list
@@ -346,6 +536,29 @@ header comment is the summary.
   use. It is named `admin-dashboard.XXXXXXXX` under the first of the three places above that
   exists and is writable. Remove it by hand after a kill.
 
+**When the control plane runs the script itself**
+([From the control plane, over SSH](#from-the-control-plane-over-ssh); built, not merged, not
+deployed), every risk above still holds, and the script now runs unattended, every interval,
+inside the plane's container instead of on the admin's machine. That changes where the risks land:
+
+- **Whoever can SSH into the service can read the page.** That is anyone with a Railway SSH key
+  registered with an account that has access to the service. Such a person can already read the
+  plane's admin kubeconfig inside the container, and the service's variables, so the endpoint
+  gives them nothing they did not have. It is still one more place where the data is.
+- **Every process inside the container can read the page over loopback.** The server has no login
+  of its own. The page file is mode 600, but the port answers any local client.
+- **The page holds data of every tenant.** The generator runs over all namespaces: the page lists
+  the cluster endpoints, the namespaces and the pod names of every user of the plane.
+- **The addresses a target cluster can make kubectl contact are now the container's.** The server
+  address in a kubeconfig Secret, and any redirect a target cluster answers with, are followed
+  from inside the control-plane container. They can therefore reach addresses that are reachable
+  from the container, the plane's own loopback services included. As above, such a request is a
+  GET that can carry the credential of that target cluster's kubeconfig, not the plane's own. The
+  script does not prevent it, and no admin is watching the run.
+- **The kubeconfigs are read on every run.** The generator reads the kubeconfig Secret of every
+  cluster each interval and holds one at a time in a private temporary file inside the container.
+  A generator that is killed can leave that directory behind until the container is replaced.
+
 ## What is proven
 
 **On the native harness.** `hack/native-cluster.sh verify` has five checks for the script, in its
@@ -375,26 +588,46 @@ the script reading the live plane and writing the empty page; it says nothing ab
 clusters. The run is recorded in the
 [2026-12-06 report](../reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back).
 
+**On the Railway-hosted plane, once, with one real DOKS cluster.** Later on 2026-12-06, the same
+plane (deployment `21e070ea`) held one `KubernetesCluster` (DigitalOcean, region `sfo3`,
+`s-1vcpu-2gb`, one node) and one `manifests` Workload on it, a Deployment of two replicas. The
+script was run with the external admin kubeconfig:
+
+- It exited with status 0 and printed the summary "1 namespace, 1 cluster, 1 workload, 2 pods,
+  0 clusters could not be read, 0 pod lists could not be read".
+- The page had two pod rows, both `Running`. They were read from the DOKS cluster through the
+  `ProviderConfig` and its kubeconfig Secret, with the raw pod read.
+- The cluster row had one DigitalOcean console link.
+- The page had mode 600 and held no kubeconfig material, and no temporary directory was left.
+
+This is one run against one healthy cluster. The run is recorded in the
+[2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean).
+
+**The endpoint inside the control plane** has its own list:
+[What is proven for the endpoint](#what-is-proven-for-the-endpoint).
+
 **Not proven:**
 
-- **Nothing against a real cluster.** The script has never been run against a real DOKS cluster:
-  no cluster row, no Workload card and no pod was read through the Railway-hosted plane.
-- **The raw pod read against any other API server.** It is proven against the harness plane's own
-  API server only; the self-test's stub answers it from a file.
+- **More than one real cluster, and any cloud's API server other than one DOKS cluster.** The raw
+  pod read is proven against the harness plane's own API server and against that one DOKS
+  cluster; the self-test's stub answers it from a file.
 - **Redirects and stalled responses.** See [Residual risks](#residual-risks).
 - **No discovery, no cache, bytes as received.** That the raw read makes no discovery request and
   writes no cache, and that the cap counts the bytes as the server sent them, rests on how kubectl
   is documented to behave and on the reads above. No test observes the requests kubectl makes.
-- **A row from a running pod.** The one pod row that was read from a plane is `Pending`. The other
-  statuses were rendered from canned data only.
+- **A pod status other than `Running` and `Pending` from a real read.** The harness row is
+  `Pending` and the two DOKS rows were `Running`. The other statuses were rendered from canned
+  data only.
 - **The failure reasons against real failures.** The self-test feeds the script the text a stub
-  prints. A real expired credential, a real timeout and a real TLS error have not been seen.
+  prints. A real expired credential, a real timeout and a real TLS error have not been seen, and
+  the live run of 2026-12-06 had no failing cluster.
 - **The line for pods beyond the 500-pod cap.** No test produces it.
 - **Any jq other than 1.8.2.**
 
 ## Limits
 
-- **A snapshot.** The page does not refresh itself. Run the script again.
+- **A snapshot.** The page does not refresh itself. Run the script again. The page the control
+  plane serves is rewritten every interval, and the browser still has to reload it.
 - **Pods by namespace, not by Workload.** See [Shared target namespaces](#shared-target-namespaces).
 - **Sequential reads.** N unreachable clusters cost about N times the timeout.
 - **No logs, no events, no exec.** For those, use `kubectl` or k9s with the cluster's kubeconfig
@@ -404,4 +637,6 @@ clusters. The run is recorded in the
 - **DigitalOcean only for the Console link**, as for `KubernetesCluster` itself.
 - **Admin only.** A live service that others could open is deferred, because the credential it
   would hold reads cluster-admin kubeconfigs. Such a service would reuse the data contract of this
-  script (the resolution path above and the fixed reasons), not its bash.
+  script (the resolution path above and the fixed reasons), not its bash. The endpoint inside the
+  control plane is not that service: it has no public URL and no login, and only someone with SSH
+  access to the plane reaches it.

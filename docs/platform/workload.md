@@ -32,10 +32,15 @@ kinds.
   namespaces and the PersistentVolume were gone from the cluster, and the load balancer's IP
   stopped answering. DigitalOcean's side was not checked by the session.
 
-Not proven live: the `manifests` preset on DOKS (on the native harness it reaches `Ready=True`
-against the control plane's own API server), a real model call (the model key was a placeholder),
-`readOnlyRootFilesystem` on the hermes container, and
-[publishing the endpoint](#publishing-the-endpoint) to Railway.
+The `manifests` preset ran on a DOKS cluster once, on 2026-12-06, from the Railway-hosted plane
+(deployment `21e070ea`): one Workload with a Deployment of two replicas of a pause image in its
+target namespace was `Ready=True`, with both pods `Running`, and deleting it left no composed
+Object on the plane
+([2026-12-06 report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)).
+Only that one small manifest was tried.
+
+Not proven live: a real model call (the model key was a placeholder), `readOnlyRootFilesystem` on
+the hermes container, and [publishing the endpoint](#publishing-the-endpoint) to Railway.
 
 The `openclaw` preset was merged on 2026-12-06 as `6260da7` (PR #30) and deployed to Railway the
 same day (deployment `a654c8c5`). It was proven live on a DOKS cluster on 2026-12-05, once, from
@@ -577,10 +582,25 @@ column of its own: readiness is Crossplane's `READY` and `SYNCED`.
 ([PR #32](https://github.com/brezzy1337/provider-upjet-railway/pull/32)) and proven on the native
 harness: the generated CRD lists the columns in this order, and `kubectl get` on a
 `manifests` Workload prints the default table. The columns were deployed to Railway on 2026-12-06
-(deployment `21e070ea`), and the live plane was read back: the CRD serves them in this order. The
-live plane held no `Workload` then, so the columns have not been seen there with the values of a
-real cluster. Where kubectl places the wide-only columns relative to each other in a printed table
-was not observed.
+(deployment `21e070ea`), and the live plane was read back: the CRD serves them in this order.
+
+The columns were seen with real values on 2026-12-06, on one `manifests` Workload on a DOKS
+cluster created from that plane
+([report](../reports/2026-12-06.md#session-5-2026-12-06-live-check-on-digitalocean)):
+
+| Column | Value seen |
+|--------|------------|
+| `PRESET` | `manifests` |
+| `CLUSTER` | `dash-test` |
+| `ENDPOINT` | empty |
+| `TARGET-NAMESPACE` (wide) | `hello` |
+| `OBJECTS` (wide) | `2` |
+| `PUBLISH` (wide) | empty |
+
+The printed order of the wide table was observed in that run: the three wide-only columns follow
+the three default ones and come before Crossplane's `SYNCED`, `READY`, `COMPOSITION`,
+`COMPOSITIONREVISION` and `AGE`. A filled `ENDPOINT` or `PUBLISH` column has not been seen on the
+live plane: the run had no `hermes` or `openclaw` Workload and nothing was published.
 
 ## Publishing the endpoint
 

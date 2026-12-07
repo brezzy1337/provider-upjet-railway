@@ -1,6 +1,7 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
+_Last updated 2026-12-06 (the section on reaching the admin dashboard over SSH added, for a change
+that is not merged yet); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
 deployed; on 2026-11-28 the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
@@ -202,6 +203,43 @@ port the service is told about. The serving certificate carries the new hostname
 boot, which reissues it because the SAN set changed; until then clients through the new proxy see a
 certificate name mismatch. Redeploy, then download the kubeconfig again: the CA is unchanged, so an
 existing kubeconfig only needs its server URL updated.
+
+## Reaching the admin dashboard over SSH
+
+_Added 2026-12-06. Built on the branch `phase-3/dashboard-endpoint`; not merged, and not in the
+deployed image. The steps are the design. On Railway only the port forward itself was tried._
+
+The control plane can serve the [Admin dashboard](../platform/admin-dashboard.md) page itself, on
+the container's loopback address, port 8096. It has no Railway domain, and the TCP proxy does not
+carry it: the proxy's application port is 6443, the Kubernetes API, and stays as it is. The page
+is reached with an SSH port forward:
+
+```bash
+railway ssh config                                    # once: writes an OpenSSH Host block
+ssh -N -L 8096:127.0.0.1:8096 railway-control-plane   # leave it running
+# then open http://localhost:8096/ in a browser
+```
+
+`railway ssh config` names the `Host` block `railway-control-plane` by default, for the host
+`ssh.railway.com`, and needs a Railway SSH key registered with the account.
+
+**What was tried.** On 2026-12-06 a local forward through that `Host` block reached the API server
+port inside the running container (the API server answered HTTP 401), so Railway's SSH accepts a
+standard `ssh -L`. The page itself has not been opened this way: the deployed image has no
+dashboard yet.
+
+**Settings.** None is needed. The dashboard is on by default, and `CP_DASHBOARD=0` turns it off.
+The others are `CP_DASHBOARD_PORT` (8096), `CP_DASHBOARD_INTERVAL` (60 s, 10 at least),
+`CP_DASHBOARD_BIN` and `CP_DASHBOARD_SCRIPT`; the table is under
+[Endpoint settings](../platform/admin-dashboard.md#endpoint-settings). After a boot, the
+`dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that cannot
+start is a `WARNING` in the boot log, never a failed boot.
+
+**Who can read it.** Anyone who can SSH into the service. As noted under
+[The first deploy](#the-first-deploy-with-the-cli), SSH access to the service is already access to
+its secrets, so the page adds no privilege; it does show the clusters, namespaces and pod names of
+every user of the plane. The full statement is under
+[Residual risks](../platform/admin-dashboard.md#residual-risks).
 
 ## Publishing it as a template
 
