@@ -389,10 +389,16 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    has no scheduler and no kubelet, so a run proves the ProviderConfig, Secret and kubeconfig
    path, an answered pod list and the row of one `Pending` Pod, not a running pod from a real
    cluster.
-9. **Admin dashboard endpoint** (`dashboard_endpoint_probe`; fourteen check lines, plus four when
-   the supervisor's log can be read, see below; one SKIP line for all of it when `jq` or `timeout`
-   is not installed on the host, since the supervisor starts no dashboard without them, or when
-   `verify` is given `CP_DASHBOARD` set to anything but `true`). This is the dashboard as the
+9. **Admin dashboard endpoints** (`dashboard_endpoint_probe`; twenty-one check lines, plus four
+   when the supervisor's log can be read, see below; one SKIP line for all of it when `jq` or
+   `timeout` is not installed on the host, since the supervisor starts no dashboard without them,
+   or when `verify` is given `CP_DASHBOARD` set to anything but `true`; one SKIP line for the
+   public part alone when `CP_DASHBOARD_PUBLIC`, `RAILWAY_PUBLIC_DOMAIN` or
+   `CP_DASHBOARD_PASSWORD` is not set, none of which the harness leaves unset). The harness turns
+   the opt-in public listener on deliberately, with a fake password (`fake_dashboard_password-for-
+   harness`, 35 characters), the Host allow-list `control-plane.test` and port 18097, so a
+   standard boot proves it; the listener is bound on all interfaces, and the password keeps a
+   stray request out until the plane is stopped. This is the dashboard as the
    supervisor runs it (`control-plane.sh`, step 12), where step 8 runs the script by hand: the
    harness builds `./cmd/dashboard` into `.work/native/bin/dashboard`, and exports
    `CP_DASHBOARD_PORT=18096` (the image default is 8096), `CP_DASHBOARD_INTERVAL=10` (the
@@ -406,8 +412,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    and check 12 reads that session with `pgrep`). The step sits here, inside the Workload probe,
    because the served page is asserted on a namespace that holds Workloads, and `workload-probe`
    still does until step 10. Check 1 guards the rest (no SKIP line, nothing counted: its FAIL
-   reports the cause and stderr names the logs). Checks 1 to 8 are the endpoint as it stands,
-   checks 9 to 14 the restart path.
+   reports the cause and stderr names the logs). Checks 1 to 8 are the loopback endpoint as it
+   stands, checks 9 to 15 the public listener, checks 16 to 21 the restart path.
    1. The supervisor has a child process `.work/native/bin/dashboard` whose command line has
       `--listen 127.0.0.1:18096`, and `GET /healthz` on that address answers 200 with `ok`.
       Awaited up to 90 s: the step leaves the server running, so the wait only matters after a
@@ -423,7 +429,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    4. Every listening socket on port 18096 is bound to `127.0.0.1`, read from `ss -ltn`
       (`netstat -ltn` on a host without `ss`): a `0.0.0.0`, `[::]` or `*` listener, no listener
       at all, or neither tool, fails the check.
-   5. `.work/native/bin/dashboard --listen 0.0.0.0:18097 --file <a file>`, run by hand under a
+   5. `.work/native/bin/dashboard --listen 0.0.0.0:18098 --file <a file>`, run by hand under a
       5 s timeout, exits with status 2 and prints `refusing to start`. The refusal comes before
       any listen, so the port does not have to be free.
    6. The page file has mode 600 and its directory mode 700.
@@ -437,7 +443,32 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       supervise loop ticks every 5 s) and requires: that pid is gone, the supervisor is the same
       process, `provider-helm` is the same process (it is the first real component a teardown
       would stop) and the API server answers `/readyz`.
-   9. The restart. The supervisor has a child running `.work/native/bin/dashboard` again, with
+   9. The public listener is bound on `0.0.0.0:18097` (an `*` or `[::]` form is accepted;
+      read from `ss -ltn`, `netstat -ltn` without `ss`). In the harness this is the second
+      non-loopback listener of the plane, after provider-helm's webhook, and deliberate.
+   10. `GET /healthz` on port 18097 with `Host: control-plane.test` answers 200 `ok` without a
+      password: Railway edge health checks and the supervisor's readiness wait need it.
+   11. A foreign Host on the public listener gets 421, on `/` and on `/healthz` alike: the Host
+      check comes before everything else (DNS rebinding).
+   12. `GET /` without credentials gets 401 with `WWW-Authenticate: Basic realm="admin
+      dashboard", charset="UTF-8"`, and a wrong password gets the same 401 with the same body
+      (the refusal does not say which part was wrong). Credentials go to curl on stdin (`-K -`),
+      never on its command line.
+   13. `admin` with the password gets 200 `text/html` with the page (the `data-namespace`
+      marker), the CSP and `Strict-Transport-Security: max-age=31536000` on every public
+      response (TLS ends at Railway's edge, so the header is what the browser sees).
+   14. The password stays out of argv and environments: the server's `/proc/<pid>/cmdline`
+      carries `--password-file` and the path, and the password is nowhere in it; no process
+      under `$BIN` (nor the generator) has `CP_DASHBOARD_PASSWORD=` in its environment (the
+      supervisor took it out in `main()`, before any component started; its own exec-time block
+      keeps it, as with the tokens); the supervisor's file `run/dashboard/dashboard.password`
+      has mode 600.
+   15. The lockout: ten password failures from one client key (a made-up
+      `X-Forwarded-For: 203.0.113.9`) answer 401, the eleventh answers 429 even with the right
+      password, and `/healthz` from 127.0.0.1 still answers 200 while that client is locked out.
+      Run last among the public checks; the made-up key keeps every other check unaffected.
+
+   16. The restart. The supervisor has a child running `.work/native/bin/dashboard` again, with
       another pid than the killed one, and `GET /healthz` answers 200 with `ok`. Awaited up to
       40 s: the supervisor finds the death at its next 5 s tick and starts the server again at
       the first tick after the restart delay, which is 2 s here for a first death and doubles,
@@ -445,16 +476,16 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       supervisor's log can be read, the wait is the delay it logged plus 20 s if that is longer
       (300 s at most); without the log, a third `verify` within ten minutes outgrows the 40 s,
       and `down` followed by `up` resets the delay.
-   10. The server of check 9 is killed in turn (SIGKILL, by pid). A third one must answer
+   17. The server of check 16 is killed in turn (SIGKILL, by pid). A third one must answer
       `/healthz` with 200 `ok` within the same wait (the delay is now twice the first), and
       after that the supervisor is the same process and the API server answers `/readyz`.
-   11. The generator's environment. `verify` finds the generator among the supervisor's children
+   18. The generator's environment. `verify` finds the generator among the supervisor's children
       by its arguments (`dashboard-generator` and the plane's kubeconfig) and reads the names,
       never the values, of `/proc/<pid>/environ`, the block the process was started with:
       `PATH`, `HOME` and `KUBECTL` must be there, and nothing outside the supervisor's
       allow-list (those three, `XDG_RUNTIME_DIR`, `ADMIN_DASHBOARD_REQUEST_TIMEOUT`,
       `GOMEMLIMIT`). On a FAIL, stderr lists the names found.
-   12. The generator is killed (SIGKILL to that bash process, so its TERM trap does not run and
+   19. The generator is killed (SIGKILL to that bash process, so its TERM trap does not run and
       its `sleep` or its run in flight is orphaned). The kill is timed so that the supervisor
       has something to clear: `verify` waits, up to the interval plus 15 s (25 s here, polled
       five times a second), for the generator to start a new child, a run under `timeout` or the
@@ -463,17 +494,17 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       the supervisor's session kill is for, though a short run can end before the tick. Which of
       the two was caught is not asserted; when no new child starts within the wait, the one the
       generator has is taken, and a generator with neither fails the check. Then, within the
-      wait of check 9 (the generator has a delay of its own, 2 s at first), the supervisor must
+      wait of check 16 (the generator has a delay of its own, 2 s at first), the supervisor must
       have another generator, with another pid, and at the moment that one is first seen
       (polled five times a second) the killed generator's session must be empty (`pgrep -s`,
       read once and not polled: the supervisor clears the session at the tick that finds the
       death and starts the next generator at a later one, so a process that is there with the
       successor was not cleared, and waiting longer would only let it end by itself). On a
-      FAIL, stderr names the pids left. Checks 13 and 14 run only when this one passed.
-   13. The page file becomes newer than a file `verify` creates once the new generator is
+      FAIL, stderr names the pids left. Checks 20 and 21 run only when this one passed.
+   20. The page file becomes newer than a file `verify` creates once the new generator is
       running, and still has mode 600: the new generator rewrote it. Awaited up to three
       intervals plus 30 s (60 s here).
-   14. Between two runs, nothing is left behind: no `.admin-dashboard.*` beside the page (the
+   21. Between two runs, nothing is left behind: no `.admin-dashboard.*` beside the page (the
       script's temporary page, the loop's output file) and no `admin-dashboard.*` in the
       generator's work directory (its last argument, where each run keeps its private
       directory). Polled for up to 30 s, since both exist while a run is in flight.
@@ -481,14 +512,15 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    The step leaves the server and the generator running; steps after this one use neither.
 
    Four more checks read the supervisor's own log lines: after check 1, that the last
-   `dashboard:` line of the UP banner names `http://127.0.0.1:18096 (loopback only`; after check
+   `dashboard:` line of the UP banner names `http://127.0.0.1:18096 (loopback;` and, with the
+   public listener on, `and https://control-plane.test/ (password)`; after check
    8, that within 20 s the supervisor logged `WARNING: dashboard (pid <the killed pid>) exited
    with status <n> after <n>s. Only the admin dashboard is affected; the control plane keeps
-   running`; after check 10, that the same WARNING for the second killed server names a restart
+   running`; after check 17, that the same WARNING for the second killed server names a restart
    delay twice the first one's and ends with `(CP_DASHBOARD=false turns the dashboard off)`;
-   after check 12 (or its FAIL), that within 20 s the supervisor logged the WARNING for
+   after check 19 (or its FAIL), that within 20 s the supervisor logged the WARNING for
    `dashboard-generator (pid <the killed pid>)` with `Restarting it in <n>s` and the same hint.
-   When check 12 killed the generator with a `sleep` it had just started (which outlives the
+   When check 19 killed the generator with a `sleep` it had just started (which outlives the
    tick for certain), that last check also requires a line that was not in the log before the
    kill and matches `stopped <n> leftover process`, the supervisor's report of what its sweep
    stopped; with a run caught, or a child that was not fresh, the line is not asserted, and the
@@ -497,7 +529,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `/proc/<supervisor pid>/fd/2`, which works only when `up` was started with stderr in a
    regular file (`hack/native-cluster.sh up >FILE 2>&1`, or the same through
    `hack/native-cluster-from-files.sh`). With stderr on a terminal or a pipe the four are one
-   SKIP line that says so, and the step counts fourteen checks.
+   SKIP line that says so, and the step counts twenty-one checks.
 
    `down` finds what it stops by command line at the moment it runs, so a restarted server or
    generator is stopped like the first; it also stops a run of the script that a killed

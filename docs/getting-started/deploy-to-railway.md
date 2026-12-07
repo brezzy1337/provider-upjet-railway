@@ -1,7 +1,7 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, and the
-SSH path to its page run); before that 2026-12-06 (the section on reaching the admin dashboard
+_Last updated 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
+path to its page run, and the public URL added to the runbook); before that 2026-12-06 (the section on reaching the admin dashboard
 over SSH added); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
 deployed; on 2026-11-28 the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
@@ -218,8 +218,9 @@ _Added 2026-12-06. Merged on 2026-12-07 as `99fd1a2` (PR #36) and in the deploye
 that day (deployment `3b54f47f`)._
 
 The control plane can serve the [Admin dashboard](../platform/admin-dashboard.md) page itself, on
-the container's loopback address. It has no Railway domain, and the TCP proxy does not carry it.
-The page is reached with an SSH port forward.
+the container's loopback address. That listener has no Railway domain of its own, and the TCP proxy
+does not carry it. The page is reached with an SSH port forward. A separate, opt-in public URL is
+described under [Reaching the admin dashboard over a public URL](#reaching-the-admin-dashboard-over-a-public-url).
 
 - **On by default.** No setting is needed, and `CP_DASHBOARD=false` turns it off. After a boot,
   the `dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that
@@ -230,6 +231,46 @@ The page is reached with an SSH port forward.
   [Endpoint settings](../platform/admin-dashboard.md#endpoint-settings).
 - **Who can read the page**, and what the endpoint does not protect against, is under
   [Residual risks](../platform/admin-dashboard.md#residual-risks).
+
+## Reaching the admin dashboard over a public URL
+
+_Added 2026-12-07, from the owner's decision the same day. The loopback listener and the SSH path
+above are unchanged. This needs the owner's yes at deploy time, and none of it was run for the
+change that documents it: the public listener is not built into an image, not deployed and not
+proven live._
+
+The public listener adds a second, opt-in listener to the same `dashboard` binary. It binds
+`0.0.0.0:CP_DASHBOARD_PUBLIC_PORT` and serves the page only for the `Host` in
+`RAILWAY_PUBLIC_DOMAIN`, behind HTTP Basic auth with the user `admin` and one password. Railway
+terminates TLS at its edge and forwards plain HTTP to the container. The full statement of how it
+works, its settings and its security notes is under
+[Public URL](../platform/admin-dashboard.md#public-url).
+
+1. Create a domain for the `control-plane` service that targets `CP_DASHBOARD_PUBLIC_PORT`. On the
+   CLI:
+
+   ```console
+   railway domain --port 8097 --service control-plane
+   ```
+
+   In the Railway dashboard it is the service's Settings, then Networking. The domain targets
+   exactly one port, so the Kubernetes API's TCP proxy on 6443 is unaffected.
+2. Set `CP_DASHBOARD_PUBLIC=true` as a service variable.
+3. Set `CP_DASHBOARD_PASSWORD` to a value from `openssl rand -base64 24`. Set this one in the
+   Railway dashboard, not with `railway variable set`: the CLI would leave the value in the shell
+   history. The value must be at least 16 characters with no control characters.
+4. Deploy, then open `https://<domain>/` and sign in as `admin`.
+
+Changing the domain later changes `RAILWAY_PUBLIC_DOMAIN`, which the container reads at boot, so it
+needs a redeploy. A domain that is added, changed or removed also means the public listener's Host
+allow-list changes with it. Rotation of the password needs a redeploy too: the server reads the
+password once at startup, and the supervisor writes it from the service variable just before the
+server starts.
+
+If `CP_DASHBOARD_PUBLIC` is `true` but the domain or the password is missing or unusable, the
+public listener stays off with one `WARNING` in the boot log, and the loopback listener keeps
+serving. The `dashboard:` line of the `control plane UP` banner says whether the public URL is on
+(see [Where to look](../platform/admin-dashboard.md#how-the-endpoint-works)).
 
 ## Publishing it as a template
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testPage = "<!doctype html><title>t</title><style>b{}</style><p>one</p>"
@@ -272,10 +273,303 @@ func TestRunRefusesBadConfiguration(t *testing.T) {
 	page := writePage(t, t.TempDir(), testPage)
 	cases := map[string][]string{
 		"no file":          {},
-		"non-loopback":     {"--file", page, "--listen", "0.0.0.0:8096"},
-		"hostname":         {"--file", page, "--listen", "localhost:8096"},
-		"unknown flag":     {"--file", page, "--dir", "/"},
-		"positional extra": {"--file", page, "extra"},
+		"non-loopback":     {flagFile, page, flagListen, "0.0.0.0:8096"},
+		"hostname":         {flagFile, page, flagListen, "localhost:8096"},
+		"unknown flag":     {flagFile, page, "--dir", "/"},
+		"positional extra": {flagFile, page, "extra"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			if code := run(args); code != 2 {
+				t.Errorf("run(%v) = %d, want 2", args, code)
+			}
+		})
+	}
+}
+
+const (
+	testPassword = "correct horse battery staple" // 28 bytes
+	publicHost   = "dash.up.railway.app"
+	publicAddr   = "0.0.0.0:8097"
+
+	flagFile         = "--file"
+	flagListen       = "--listen"
+	flagPublicListen = "--public-listen"
+	flagPublicHost   = "--public-host"
+	flagPasswordFile = "--password-file"
+)
+
+// publicRequest sends one request to a public handler. Credentials are only
+// attached when user or pass is non-empty.
+func publicRequest(t *testing.T, h http.Handler, method, target, host, user, pass string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), method, target, http.NoBody)
+	req.Host = host
+	if user != "" || pass != "" {
+		req.SetBasicAuth(user, pass)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPublicRequiresBasicAuth(t *testing.T) {
+	h := newPublicHandler(writePage(t, t.TempDir(), testPage), []string{publicHost}, []byte(testPassword))
+
+	missing := publicRequest(t, h, http.MethodGet, "/", publicHost, "", "")
+	if missing.Code != http.StatusUnauthorized {
+		t.Fatalf("no credentials: status = %d, want 401", missing.Code)
+	}
+	if got := missing.Header().Get("WWW-Authenticate"); got != wwwAuthenticate {
+		t.Errorf("WWW-Authenticate = %q, want %q", got, wwwAuthenticate)
+	}
+
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"wrong user": publicRequest(t, h, http.MethodGet, "/", publicHost, "root", testPassword),
+		"wrong pass": publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, "wrong password"),
+	} {
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want 401", name, rec.Code)
+		}
+		if rec.Body.String() != missing.Body.String() {
+			t.Errorf("%s: body = %q, want the same refusal as missing credentials %q", name, rec.Body.String(), missing.Body.String())
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != wwwAuthenticate {
+			t.Errorf("%s: WWW-Authenticate = %q, want %q", name, got, wwwAuthenticate)
+		}
+	}
+
+	ok := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("correct credentials: status = %d, want 200", ok.Code)
+	}
+	if ok.Body.String() != testPage {
+		t.Errorf("body = %q, want the page", ok.Body.String())
+	}
+	if got := ok.Header().Get("Content-Security-Policy"); got != pageCSP {
+		t.Errorf("Content-Security-Policy = %q, want %q", got, pageCSP)
+	}
+}
+
+func TestPublicHealthzNeedsNoAuth(t *testing.T) {
+	h := newPublicHandler(writePage(t, t.TempDir(), testPage), []string{publicHost}, []byte(testPassword))
+	rec := publicRequest(t, h, http.MethodGet, "/healthz", publicHost, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != msgHealthz {
+		t.Errorf("body = %q, want %q", rec.Body.String(), msgHealthz)
+	}
+}
+
+func TestPublicAuthBeforeMethod(t *testing.T) {
+	h := newPublicHandler(writePage(t, t.TempDir(), testPage), []string{publicHost}, []byte(testPassword))
+
+	if rec := publicRequest(t, h, http.MethodPost, "/", publicHost, "", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated POST /: status = %d, want 401", rec.Code)
+	}
+	rec := publicRequest(t, h, http.MethodPost, "/", publicHost, authUser, testPassword)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("authenticated POST /: status = %d, want 405", rec.Code)
+	}
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
+		t.Errorf("Allow = %q, want \"GET, HEAD\"", got)
+	}
+	if rec := publicRequest(t, h, http.MethodPost, "/healthz", publicHost, "", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /healthz: status = %d, want 405", rec.Code)
+	}
+}
+
+func TestPublicHostHeader(t *testing.T) {
+	h := newPublicHandler(writePage(t, t.TempDir(), testPage), []string{publicHost}, []byte(testPassword))
+	cases := []struct {
+		host string
+		ok   bool
+	}{
+		{publicHost, true},
+		{"DASH.UP.RAILWAY.APP", true},
+		{publicHost + ":443", true},
+		{publicHost + ":8097", true},
+		{"evil.example", false},
+		{publicHost + ".evil.example", false},
+		{"www." + publicHost, false},
+		{publicHost + ":", false},
+		{publicHost + ":0", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.host, func(t *testing.T) {
+			rec := publicRequest(t, h, http.MethodGet, "/", tc.host, authUser, testPassword)
+			if tc.ok && rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200", rec.Code)
+			}
+			if !tc.ok && (rec.Code != http.StatusMisdirectedRequest || rec.Body.String() != msgMisdirected) {
+				t.Errorf("got %d %q, want 421 with the fixed body", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPublicSendsHSTS(t *testing.T) {
+	h := newPublicHandler(writePage(t, t.TempDir(), testPage), []string{publicHost}, []byte(testPassword))
+	cases := map[string]*httptest.ResponseRecorder{
+		"page 200":    publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword),
+		"refused 401": publicRequest(t, h, http.MethodGet, "/", publicHost, "", ""),
+		"foreign 421": publicRequest(t, h, http.MethodGet, "/", "evil.example", authUser, testPassword),
+		"healthz":     publicRequest(t, h, http.MethodGet, "/healthz", publicHost, "", ""),
+	}
+	for name, rec := range cases {
+		if got := rec.Header().Get("Strict-Transport-Security"); got != hstsValue {
+			t.Errorf("%s: Strict-Transport-Security = %q, want %q", name, got, hstsValue)
+		}
+	}
+}
+
+func TestReadPassword(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	good := write("good", testPassword+"\r\nignored second line\n")
+	got, err := readPassword(good)
+	if err != nil {
+		t.Fatalf("readPassword(good) = %v", err)
+	}
+	if string(got) != testPassword {
+		t.Errorf("password = %q, want the first line without its CRLF", got)
+	}
+
+	short := strings.Repeat("a", minPasswordBytes-1)
+	if _, err := readPassword(write("short", short+"\n")); err == nil {
+		t.Error("a too-short password was accepted")
+	} else if strings.Contains(err.Error(), short) {
+		t.Errorf("the error echoes the password value: %v", err)
+	}
+
+	cases := map[string]string{
+		"missing":      filepath.Join(dir, "absent"),
+		"directory":    dir,
+		"control char": write("control", strings.Repeat("a", minPasswordBytes)+"\x00\n"),
+		"tab":          write("tab", strings.Repeat("a", minPasswordBytes)+"\t\n"),
+		"delete":       write("delete", strings.Repeat("a", minPasswordBytes)+"\x7f\n"),
+	}
+	for name, path := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readPassword(path); err == nil {
+				t.Errorf("readPassword(%q) accepted a bad file", path)
+			}
+		})
+	}
+}
+
+func TestPublicThrottleLocksOutClient(t *testing.T) {
+	page := writePage(t, t.TempDir(), testPage)
+	h, ok := newPublicHandler(page, []string{publicHost}, []byte(testPassword)).(*handler)
+	if !ok {
+		t.Fatal("newPublicHandler did not return *handler")
+	}
+	now := time.Unix(0, 0)
+	h.throttle = newThrottle()
+	h.throttle.now = func() time.Time { return now }
+
+	for i := 1; i <= maxFailedAttempts; i++ {
+		rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, "wrong password")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d: status = %d, want 401", i, rec.Code)
+		}
+	}
+	locked := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
+	if locked.Code != http.StatusTooManyRequests || locked.Body.String() != msgTooManyAttempts {
+		t.Fatalf("after %d failures: got %d %q, want 429 %q", maxFailedAttempts, locked.Code, locked.Body.String(), msgTooManyAttempts)
+	}
+	if rec := publicRequest(t, h, http.MethodGet, "/healthz", publicHost, "", ""); rec.Code != http.StatusOK {
+		t.Errorf("/healthz during the lockout = %d, want 200", rec.Code)
+	}
+
+	now = now.Add(lockoutDuration + time.Minute)
+	unlocked := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
+	if unlocked.Code != http.StatusOK {
+		t.Fatalf("after the lockout expired: status = %d, want 200", unlocked.Code)
+	}
+	if rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, "wrong password"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("after a successful reset: status = %d, want 401", rec.Code)
+	}
+}
+
+func TestValidatePublicListen(t *testing.T) {
+	cases := []struct {
+		addr string
+		ok   bool
+	}{
+		{publicAddr, true},
+		{"[::]:8097", true},
+		{"127.0.0.1:8097", true},
+		{"10.1.2.3:1", true},
+		{"[2001:db8::1]:8097", true},
+		{"localhost:8097", false},
+		{":8097", false},
+		{"example.com:8097", false},
+		{"[::ffff:127.0.0.1]:8097", false},
+		{"[fe80::1%lo]:8097", false},
+		{"[::]:0", false},
+		{"0.0.0.0:65536", false},
+		{"0.0.0.0:", false},
+		{"0.0.0.0", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.addr, func(t *testing.T) {
+			if err := validatePublicListen(tc.addr); (err == nil) != tc.ok {
+				t.Errorf("validatePublicListen(%q) = %v, want ok=%v", tc.addr, err, tc.ok)
+			}
+		})
+	}
+}
+
+func TestValidatePublicHost(t *testing.T) {
+	names, err := validatePublicHost("Dash.Up.Railway.App, www.example.com")
+	if err != nil {
+		t.Fatalf("validatePublicHost = %v", err)
+	}
+	want := []string{"dash.up.railway.app", "www.example.com"}
+	if len(names) != len(want) {
+		t.Fatalf("names = %v, want %v", names, want)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Errorf("names[%d] = %q, want %q", i, names[i], want[i])
+		}
+	}
+
+	for _, spec := range []string{
+		"", ",", "a,,b", "dash up", "https://x", "*", "a_b", ".", "-x", "x-", "a..b", "dash.up.railway.app:443",
+	} {
+		t.Run(spec, func(t *testing.T) {
+			if _, err := validatePublicHost(spec); err == nil {
+				t.Errorf("validatePublicHost(%q) accepted a bad name", spec)
+			}
+		})
+	}
+}
+
+func TestRunRefusesBadPublicConfiguration(t *testing.T) {
+	page := writePage(t, t.TempDir(), testPage)
+	pw := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(pw, []byte(testPassword+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string][]string{
+		"hostname public listen":         {flagFile, page, flagPublicListen, "localhost:8097", flagPublicHost, publicHost, flagPasswordFile, pw},
+		"public listen without host":     {flagFile, page, flagPublicListen, publicAddr, flagPasswordFile, pw},
+		"public listen without password": {flagFile, page, flagPublicListen, publicAddr, flagPublicHost, publicHost},
+		"bad public host":                {flagFile, page, flagPublicListen, publicAddr, flagPublicHost, "bad host", flagPasswordFile, pw},
+		"missing password file":          {flagFile, page, flagPublicListen, publicAddr, flagPublicHost, publicHost, flagPasswordFile, filepath.Join(t.TempDir(), "absent")},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {

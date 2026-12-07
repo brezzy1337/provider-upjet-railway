@@ -24,8 +24,10 @@
 #                                   the components, and a failure warns instead of
 #                                   stopping the boot)
 #  12. admin dashboard             (optional: a page regenerated on a timer and a
-#                                   web server for it on loopback only; neither
-#                                   its absence nor its death stops the plane)
+#                                   web server for it on loopback, plus an
+#                                   opt-in public listener with Basic auth;
+#                                   neither its absence nor its death stops the
+#                                   plane)
 #
 # There is no kubelet and no scheduler: nothing in this control plane runs Pods.
 # Providers and composition functions are supervised processes, not Crossplane
@@ -35,7 +37,10 @@
 # Secrets are never baked into the image: $RAILWAY_TOKEN and $DIGITALOCEAN_TOKEN
 # arrive as environment variables, are read once and removed from the
 # environment before any component starts, and are written into a Secret +
-# ProviderConfig each at boot.
+# ProviderConfig each at boot. $CP_DASHBOARD_PASSWORD, the admin dashboard's
+# opt-in public listener, is taken out the same way (main(), before any
+# component starts) and moved into a mode 600 file just before the server
+# starts (step 12).
 #
 # The same script drives the container image and the native (Docker-less) proof
 # in hack/native-cluster.sh, so the flags proven there are the flags shipped.
@@ -202,15 +207,39 @@ unset _dup
 # One static HTML page of the plane's clusters, workloads and their pods,
 # rewritten every CP_DASHBOARD_INTERVAL seconds by CP_DASHBOARD_SCRIPT
 # (hack/admin-dashboard.sh in the repository) and served by CP_DASHBOARD_BIN
-# (cmd/dashboard) on 127.0.0.1:CP_DASHBOARD_PORT. Loopback only, always: the
-# page has no login of its own, so it is reached with a port forward into the
-# container and never through a public domain; the address is not configurable
-# and the binary refuses anything that is not loopback. true turns it on, false
-# off; any other value also leaves it off, with a WARNING. It is an extra, not a component: a missing binary,
-# script, jq or timeout, a bad value below, or the death of either process
-# leaves the control plane running (start_dashboard).
+# (cmd/dashboard) on 127.0.0.1:CP_DASHBOARD_PORT. That loopback listener is
+# always on and is reached with a port forward into the container: the page has
+# no login of its own, so it is never published directly, and the binary
+# refuses any --listen address that is not loopback. CP_DASHBOARD_PUBLIC opts in
+# to a second listener on 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, published through a
+# Railway domain with HTTP Basic auth (user admin, CP_DASHBOARD_PASSWORD) and
+# TLS terminated at Railway's edge; with it off (the default), the dashboard is
+# loopback only, as before. When it is true but the domain or the password is
+# missing or wrong, only the public listener is off and the loopback one keeps
+# serving (start_dashboard). true turns it on, false off; any other value also
+# leaves the public listener off, with a WARNING, and the loopback listener is
+# unaffected. It is an extra, not a component: a missing binary, script, jq or
+# timeout, a bad value below, or the death of either process leaves the
+# control plane running (start_dashboard).
 CP_DASHBOARD="${CP_DASHBOARD:-true}"
 CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-8096}"
+# true adds the second, public listener above; false (or any other value, said
+# so once) leaves it off.
+CP_DASHBOARD_PUBLIC="${CP_DASHBOARD_PUBLIC:-false}"
+# The port the public listener binds on all interfaces and the port a Railway
+# domain must target (railway domain --port ... --service ...). A port from
+# 1024 to 65535, distinct from CP_DASHBOARD_PORT, from every PLANE_PORT_VARS
+# entry and from the function port range (dashboard_config_problem); a bad one
+# costs the whole dashboard, as a bad CP_DASHBOARD_PORT does. Unused while
+# CP_DASHBOARD_PUBLIC is false. No EXPOSE line is needed: a Railway domain
+# targets the port inside the container.
+CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-8097}"
+# The public listener's Basic auth password for user admin: 16 characters at
+# least, no control characters. It has no default here; it comes from
+# CP_DASHBOARD_PASSWORD in the environment (a Railway service variable). It is
+# never logged and never put on a command line: main() takes it out of the
+# environment before any component starts, and start_dashboard moves it into a
+# mode 600 file under the run dir and passes the server --password-file.
 # Seconds between two runs of the script, 10 at least: one run reads the plane
 # and every target cluster, each read bounded by the script's own timeout.
 CP_DASHBOARD_INTERVAL="${CP_DASHBOARD_INTERVAL:-60}"
@@ -382,7 +411,9 @@ start_bg() {
 # not reach of either is KILLed right after, without waiting (dashboard_sweep,
 # see the loop below). The generator's work
 # directory is removed after the last component has stopped
-# (dashboard_work_sweep all): one guarded rm -rf whose result is ignored.
+# (dashboard_work_sweep all): one guarded rm -rf whose result is ignored. The
+# public listener's password file (step 12) goes in the same place, one guarded
+# rm -f, so a shutdown never leaves it behind on the ephemeral run dir.
 CP_SHUTDOWN_TIMEOUT="${CP_SHUTDOWN_TIMEOUT:-10}"
 [[ "${CP_SHUTDOWN_TIMEOUT}" =~ ^[0-9]+$ ]] || CP_SHUTDOWN_TIMEOUT=10
 COMPONENT_COUNT=$(( 8 + ${#FUNCTION_NAMES[@]} ))
@@ -430,6 +461,10 @@ shutdown() {
   # runs any more. The function exists only once the script has been read that
   # far, and it checks the path itself; its result is ignored.
   if declare -F dashboard_work_sweep >/dev/null 2>&1; then dashboard_work_sweep all || true; fi
+  # The public listener's password file (step 12), if one was written. One
+  # guarded rm of a path built from a variable set at startup; it must not fail
+  # or delay the shutdown.
+  if [ -n "${DASHBOARD_DIR:-}" ]; then rm -f -- "${DASHBOARD_DIR}/dashboard.password" 2>/dev/null || true; fi
   exit "$rc"
 }
 
@@ -2061,7 +2096,10 @@ apply_compositions() {
 # Two supervised processes, started after everything else:
 #   dashboard            CP_DASHBOARD_BIN, a web server for one file on
 #                        127.0.0.1:CP_DASHBOARD_PORT (GET / and GET /healthz;
-#                        503 until the page exists);
+#                        503 until the page exists) and, when
+#                        CP_DASHBOARD_PUBLIC is on, a second listener on
+#                        0.0.0.0:CP_DASHBOARD_PUBLIC_PORT behind Basic auth
+#                        (--public-listen, --public-host, --password-file);
 #   dashboard-generator  a bash loop that runs CP_DASHBOARD_SCRIPT every
 #                        CP_DASHBOARD_INTERVAL seconds with the in-container
 #                        kubeconfig; the script replaces the page atomically.
@@ -2093,7 +2131,14 @@ apply_compositions() {
 #
 # No credential is on a command line: the generator's arguments are the paths
 # of the script, the kubeconfig and the page, the interval, the run timeout
-# and the path of the work directory. Its environment is not the supervisor's:
+# and the path of the work directory. The dashboard server, when the public
+# listener is on, is given --public-listen, --public-host and --password-file,
+# the last one the path of a mode 600 file holding the password: the password
+# itself is on no command line and in no log, and the file is removed at boot
+# and at shutdown. CP_DASHBOARD_PASSWORD itself leaves the supervisor's
+# environment in main() before any component starts (the same rule as the two
+# provider tokens), so no component ever carries it. The generator's
+# environment is not the supervisor's:
 # it is started with `env -i` and holds exactly PATH, HOME, KUBECTL (the
 # plane's kubectl), XDG_RUNTIME_DIR (the work directory, below), GOMEMLIMIT
 # when the operator gave dashboard-generator a share (start_bg would set it,
@@ -2143,6 +2188,12 @@ apply_compositions() {
 DASHBOARD_DIR="${CP_RUN_DIR}/dashboard"
 DASHBOARD_PAGE="${DASHBOARD_DIR}/index.html"
 DASHBOARD_WORK=""
+# Extra arguments for the server when the public listener is on (--public-listen
+# 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, --public-host RAILWAY_PUBLIC_DOMAIN,
+# --password-file ${DASHBOARD_DIR}/dashboard.password); empty otherwise, so
+# dashboard_launch appends nothing. Set by start_dashboard and kept for the
+# restarts dashboard_revive does.
+DASHBOARD_PUBLIC_SERVER_ARGS=()
 DASHBOARD_STATUS="WARNING: not started (see log)"
 # Indexed by kind, 0 the server and 1 the generator: the slot in PIDS/NAMES,
 # when it was last started, when it was found dead, the current restart delay.
@@ -2215,7 +2266,10 @@ done'
 
 # dashboard_config_problem: prints why the dashboard settings cannot be used,
 # or nothing. The port must be free of every port the plane listens on
-# (PLANE_PORT_VARS) and of the function port range.
+# (PLANE_PORT_VARS) and of the function port range. The public port, when the
+# public listener is on, is held to the same rules, plus a clash with the
+# loopback port of this dashboard; the password is not checked here, because a
+# bad one turns off only the public listener (start_dashboard).
 dashboard_config_problem() {
   local v lo hi f
   if ! [[ "${CP_DASHBOARD_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PORT}" -gt 65535 ]; then
@@ -2244,6 +2298,29 @@ dashboard_config_problem() {
       printf 'CP_DASHBOARD_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${lo}" "${hi}"; return 0
     fi
   fi
+  # An invalid CP_DASHBOARD_PUBLIC is not a problem here: start_dashboard warns
+  # and leaves the public listener off, so only the exact value true asks for
+  # the checks below.
+  if [ "${CP_DASHBOARD_PUBLIC}" = "true" ]; then
+    if ! [[ "${CP_DASHBOARD_PUBLIC_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -gt 65535 ]; then
+      printf 'CP_DASHBOARD_PUBLIC_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+    fi
+    if [ "${CP_DASHBOARD_PUBLIC_PORT}" -eq "${CP_DASHBOARD_PORT}" ]; then
+      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also CP_DASHBOARD_PORT; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+    fi
+    for v in ${PLANE_PORT_VARS}; do
+      [[ "${!v}" =~ ^[0-9]+$ ]] || continue
+      if [ "${!v}" -eq "${CP_DASHBOARD_PUBLIC_PORT}" ]; then
+        printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also %s; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${v}"; return 0
+      fi
+    done
+    if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
+      lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+      if [ "${CP_DASHBOARD_PUBLIC_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PUBLIC_PORT}" -le "${hi}" ]; then
+        printf 'CP_DASHBOARD_PUBLIC_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${lo}" "${hi}"; return 0
+      fi
+    fi
+  fi
   # The two process names are also their log files; a function of the same
   # name would write into the same file.
   for f in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
@@ -2259,7 +2336,10 @@ dashboard_config_problem() {
 }
 
 # dashboard_launch KIND: start the server (0) or the generator (1) through
-# start_bg, which appends it to PIDS/NAMES. The generator gets an environment
+# start_bg, which appends it to PIDS/NAMES. The server gets the public listener
+# arguments from DASHBOARD_PUBLIC_SERVER_ARGS when start_dashboard armed them
+# (empty otherwise, so nothing is appended) and keeps them across a restart.
+# The generator gets an environment
 # built here from nothing (see the step 12 comment for what and why). start_bg
 # puts `env GOMEMLIMIT=...` in front of a component that has a share, which the
 # `env -i` after it would drop; the same value is therefore put back in the
@@ -2272,7 +2352,8 @@ dashboard_launch() {
   case "$1" in
     0) start_bg dashboard "${CP_DASHBOARD_BIN}" \
          --listen "127.0.0.1:${CP_DASHBOARD_PORT}" \
-         --file "${DASHBOARD_PAGE}" ;;
+         --file "${DASHBOARD_PAGE}" \
+         ${DASHBOARD_PUBLIC_SERVER_ARGS[@]+"${DASHBOARD_PUBLIC_SERVER_ARGS[@]}"} ;;
     1) genv=("PATH=${PATH}" "HOME=${HOME:-${CP_HOME}}" "KUBECTL=${CP_BIN_DIR}/kubectl" "XDG_RUNTIME_DIR=${DASHBOARD_WORK}")
        [ -z "${ADMIN_DASHBOARD_REQUEST_TIMEOUT:-}" ] || genv+=("ADMIN_DASHBOARD_REQUEST_TIMEOUT=${ADMIN_DASHBOARD_REQUEST_TIMEOUT}")
        if [ "${CP_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
@@ -2454,7 +2535,18 @@ start_dashboard() {
       log "WARNING: CP_DASHBOARD must be true or false (got \"${CP_DASHBOARD}\"); the admin dashboard is off"
       return 0 ;;
   esac
-  local missing="" detail="" problem
+  # The public listener is opt-in on the exact value true. Anything else but
+  # false (1, yes, TRUE) leaves it off, said once; the loopback listener below
+  # is unaffected either way.
+  case "${CP_DASHBOARD_PUBLIC}" in
+    true|false) ;;
+    *)
+      log "WARNING: CP_DASHBOARD_PUBLIC must be true or false (got \"${CP_DASHBOARD_PUBLIC}\"); the public admin dashboard listener is off and the loopback listener keeps serving" ;;
+  esac
+  local missing="" detail="" problem public_listener=0
+  # main() already took CP_DASHBOARD_PASSWORD out of the environment before the
+  # first component started (see the note there); this is the copy it kept.
+  local dashboard_password="${DASHBOARD_PASSWORD:-}"
   if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
     missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
   fi
@@ -2479,7 +2571,7 @@ start_dashboard() {
     return 0
   fi
   mkdir -p "${DASHBOARD_DIR}" && chmod 700 "${DASHBOARD_DIR}" \
-    && rm -f "${DASHBOARD_PAGE}" "${DASHBOARD_DIR}"/.admin-dashboard.* \
+    && rm -f "${DASHBOARD_PAGE}" "${DASHBOARD_DIR}/dashboard.password" "${DASHBOARD_DIR}"/.admin-dashboard.* \
     && [ -w "${DASHBOARD_DIR}" ] \
     || {
       DASHBOARD_STATUS="unavailable (cannot prepare ${DASHBOARD_DIR})"
@@ -2492,6 +2584,42 @@ start_dashboard() {
     return 0
   }
 
+  # The public listener, only when asked for. A missing Railway domain or a
+  # missing or unusable password turns off this listener alone, with one
+  # WARNING that names the fix; the loopback listener below starts regardless.
+  if [ "${CP_DASHBOARD_PUBLIC}" = "true" ]; then
+    DASHBOARD_PUBLIC_HOST="${RAILWAY_PUBLIC_DOMAIN:-}"
+    if [ -z "${DASHBOARD_PUBLIC_HOST}" ]; then
+      log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not set. Create a domain for port ${CP_DASHBOARD_PUBLIC_PORT} (railway domain --port ${CP_DASHBOARD_PUBLIC_PORT} --service <service>) and redeploy; the loopback listener keeps serving"
+    else
+      # The server strips trailing CR/LF too; doing it here means the length
+      # and the control-character check see what the server will use.
+      while [ -n "${dashboard_password}" ]; do
+        case "${dashboard_password}" in
+          *$'\n') dashboard_password="${dashboard_password%$'\n'}" ;;
+          *$'\r') dashboard_password="${dashboard_password%$'\r'}" ;;
+          *) break ;;
+        esac
+      done
+      if [ -z "${dashboard_password}" ]; then
+        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is not set (set it as a service variable, 16 characters at least); the loopback listener keeps serving"
+      elif [ "${#dashboard_password}" -lt 16 ]; then
+        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is shorter than 16 characters (set it as a service variable, 16 characters at least); the loopback listener keeps serving"
+      elif [[ "${dashboard_password}" == *[[:cntrl:]]* ]]; then
+        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD contains a control character (set it as a service variable, printable characters only); the loopback listener keeps serving"
+      elif printf '%s' "${dashboard_password}" > "${DASHBOARD_DIR}/dashboard.password" \
+           && chmod 600 "${DASHBOARD_DIR}/dashboard.password"; then
+        DASHBOARD_PUBLIC_SERVER_ARGS=( --public-listen "0.0.0.0:${CP_DASHBOARD_PUBLIC_PORT}" --public-host "${DASHBOARD_PUBLIC_HOST}" --password-file "${DASHBOARD_DIR}/dashboard.password" )
+        public_listener=1
+      else
+        # Never leave a file of unknown mode behind, and never start the public
+        # listener without its password.
+        rm -f -- "${DASHBOARD_DIR}/dashboard.password" 2>/dev/null || true
+        log "WARNING: admin dashboard public URL unavailable: ${DASHBOARD_DIR}/dashboard.password could not be written by uid $(id -u); check CP_RUN_DIR. The loopback listener keeps serving"
+      fi
+    fi
+  fi
+
   # A slot is recorded only for a process start_bg really appended: a slot
   # that pointed at a real component would make that component's death
   # non-fatal.
@@ -2503,11 +2631,21 @@ start_dashboard() {
     return 0
   fi
   DASHBOARD_SLOTS[0]="${slot}"
-  # A local loop, not wait_ready: that one calls fail on a timeout.
-  local t answered=0
-  log "waiting for dashboard /healthz on 127.0.0.1:${CP_DASHBOARD_PORT} (timeout 15s)"
+  # A local loop, not wait_ready: that one calls fail on a timeout. With the
+  # public listener on, /healthz must answer on both ports before READY; each
+  # is polled in the same 15 s window, and one that stays silent is a WARNING,
+  # never fatal. The public listener checks the Host header before /healthz, so
+  # that probe sends the domain it was given.
+  local t answered=0 public_answered=0 wait_on
+  wait_on="127.0.0.1:${CP_DASHBOARD_PORT}"
+  [ "${public_listener}" -eq 0 ] || wait_on="${wait_on} and 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT}"
+  log "waiting for dashboard /healthz on ${wait_on} (timeout 15s)"
   for (( t=0; t<15; t++ )); do
-    if curl -fsS --max-time 2 "http://127.0.0.1:${CP_DASHBOARD_PORT}/healthz" >/dev/null 2>&1; then answered=1; break; fi
+    if [ "${answered}" -eq 0 ] \
+       && curl -fsS --max-time 2 "http://127.0.0.1:${CP_DASHBOARD_PORT}/healthz" >/dev/null 2>&1; then answered=1; fi
+    if [ "${public_listener}" -eq 1 ] && [ "${public_answered}" -eq 0 ] \
+       && curl -fsS --max-time 2 -H "Host: ${DASHBOARD_PUBLIC_HOST}" "http://127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT}/healthz" >/dev/null 2>&1; then public_answered=1; fi
+    if [ "${answered}" -eq 1 ] && { [ "${public_listener}" -eq 0 ] || [ "${public_answered}" -eq 1 ]; }; then break; fi
     sleep 1
   done
   slot="${#PIDS[@]}"
@@ -2526,14 +2664,23 @@ start_dashboard() {
   if [ -z "${server_pid}" ] || ! kill -0 "${server_pid}" 2>/dev/null; then
     DASHBOARD_STATUS="WARNING: starting: the server on 127.0.0.1:${CP_DASHBOARD_PORT} exited during startup and is restarted in ${CP_DASHBOARD_RESTART_DELAY}s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
     log "WARNING: the dashboard server (pid ${server_pid:-unknown}) exited during startup; see ${CP_LOG_DIR}/dashboard.log (another process on 127.0.0.1:${CP_DASHBOARD_PORT}? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server in about ${CP_DASHBOARD_RESTART_DELAY}s"
-  elif [ "${answered}" -eq 1 ]; then
+  elif [ "${answered}" -eq 1 ] && { [ "${public_listener}" -eq 0 ] || [ "${public_answered}" -eq 1 ]; }; then
     log "READY: dashboard /healthz"
-    DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback only, reach it with a port forward; page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+    if [ "${public_listener}" -eq 1 ]; then
+      DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback; port forward) and https://${DASHBOARD_PUBLIC_HOST}/ (password); page rewritten every ${CP_DASHBOARD_INTERVAL}s"
+    else
+      DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback only, reach it with a port forward; page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+    fi
+  elif [ "${answered}" -eq 1 ]; then
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} serves the page but the public listener on 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT} did not answer /healthz within 15s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard's public listener did not answer /healthz on 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT} within 15s; the loopback listener keeps serving. Check that RAILWAY_PUBLIC_DOMAIN names this service's domain and targets CP_DASHBOARD_PUBLIC_PORT; see ${CP_LOG_DIR}/dashboard.log"
   else
     DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} did not answer /healthz within 15s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
     log "WARNING: the dashboard server did not answer /healthz on 127.0.0.1:${CP_DASHBOARD_PORT} within 15s; see ${CP_LOG_DIR}/dashboard.log (another process on that port? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server if it has exited"
   fi
-  log "admin dashboard: page ${DASHBOARD_PAGE}, logs ${CP_LOG_DIR}/dashboard.log and ${CP_LOG_DIR}/dashboard-generator.log, generator work directory ${DASHBOARD_WORK}"
+  local public_note=""
+  [ "${public_listener}" -eq 0 ] || public_note=", public https://${DASHBOARD_PUBLIC_HOST}/ (password)"
+  log "admin dashboard: page ${DASHBOARD_PAGE}, logs ${CP_LOG_DIR}/dashboard.log and ${CP_LOG_DIR}/dashboard-generator.log, generator work directory ${DASHBOARD_WORK}${public_note}"
 }
 
 # ------------------------------------------------------------------------------
@@ -2560,6 +2707,9 @@ start_dashboard() {
 # /proc/<supervisor pid>/environ keeps it. Why that is acceptable, and the
 # conditions under which it stops being so, are in
 # docs/architecture/control-plane.md, "Secrets, audit and credential lifetimes".
+# CP_DASHBOARD_PASSWORD takes the same early path in main() (step 12), but with
+# no character-set rule: the server accepts any printable value of 16 bytes or
+# more, so it is only measured and written to its own mode 600 file.
 # ------------------------------------------------------------------------------
 # take_token ENV VAR EXPECTED: move $ENV into the variable named VAR and unset
 # it (same idiom as prepare_encryption). Leading and trailing whitespace is
@@ -2856,6 +3006,16 @@ main() {
   local railway_token digitalocean_token
   take_railway_token railway_token
   take_digitalocean_token digitalocean_token
+  # The admin dashboard's public listener password (a Railway service variable)
+  # leaves the environment here, for the same reason: start_bg children inherit
+  # the supervisor's environment and the dashboard starts after every
+  # component. start_dashboard reads it from this (dynamic-scoped) local and
+  # writes it into a mode 600 file just before the server starts. As with
+  # take_token, bash's unset cannot scrub this process's own exec-time
+  # environment block, so /proc/<supervisor pid>/environ keeps it; no child
+  # started from here on has it.
+  local DASHBOARD_PASSWORD="${CP_DASHBOARD_PASSWORD:-}"
+  unset CP_DASHBOARD_PASSWORD
   mkdir -p "${CP_HOME}" "${CP_LOG_DIR}" "${CP_RUN_DIR}" "${CP_HOME}/cache"
   # Separate handlers so a platform stop exits 143/130; the EXIT trap then runs
   # shutdown with that status instead of whatever command happened to be running.

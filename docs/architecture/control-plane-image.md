@@ -106,8 +106,12 @@ snapshot has to contain the Dockerfile the `RAILWAY_DOCKERFILE_PATH` variable na
   webhook on `CP_PROVIDER_HELM_WEBHOOK_PORT` (9444), binds all interfaces because its v1.5.0 binary
   offers no way to turn it off; nothing routes to it and the Dockerfile deliberately does not expose
   it (the comment above the `EXPOSE` line says so). The admin dashboard server listens on
-  `127.0.0.1:8096` and is deliberately not exposed: it is reached through an SSH port forward only
-  (see [The admin dashboard endpoint](control-plane.md#the-admin-dashboard-endpoint)).
+  `127.0.0.1:8096` and gets no `EXPOSE` either, nor does its opt-in public listener on
+  `CP_DASHBOARD_PUBLIC_PORT` (8097 by default). A Railway domain targets a port inside the
+  container without an `EXPOSE`, and TLS ends at Railway's edge, so the container speaks HTTP
+  behind it (see [The admin dashboard
+  endpoint](control-plane.md#the-admin-dashboard-endpoint) and [Public
+  URL](../platform/admin-dashboard.md#public-url)).
 - Anything the image needs from the tree (`package/crds/`, `hack/upstream/*.patch`,
   `cluster/images/provider-upjet-railway/terraformrc.hcl`) is copied by path; moving those files
   breaks the build.
