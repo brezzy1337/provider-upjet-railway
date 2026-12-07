@@ -388,9 +388,10 @@ message.
 **Order and drain.** The boot order is etcd (1), kube-apiserver (2), kube-controller-manager (3),
 CRDs (4, the four providers' directories), `crossplane core start` (5), the functions (6), the
 Railway credentials and provider (7), the DigitalOcean credentials and provider (8),
-provider-kubernetes (9), provider-helm (10), and last the plane's own XRDs and Compositions (11; a
+provider-kubernetes (9), provider-helm (10), and then the plane's own XRDs and Compositions (11; a
 failure there is a warning, not a fatal, see [Cloud and target-cluster
-providers](#cloud-and-target-cluster-providers)): the functions are step 6, after
+providers](#cloud-and-target-cluster-providers)), with the optional admin dashboard (12) after
+them: the functions are step 6, after
 Crossplane core (step 5), and deliberately not before it. function-sdk-go v0.7.1 (`Serve` in `sdk.go`) starts a
 Prometheus metrics server on `DefaultMetricsAddress = ":8080"` in every function, on all interfaces,
 with no flag or environment variable in either function's CLI to move or disable it, and it ignores
@@ -990,17 +991,22 @@ the internal admin kubeconfig, because the script has to read Secrets.
 at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:
 `/dev/shm/control-plane-dashboard.XXXXXXXX` on tmpfs, or `${CP_RUN_DIR}/dashboard/work` when
 `/dev/shm` is not writable, with one log line that says so. A run that is killed cannot remove
-its own directory, so the loop and `dashboard_work_sweep` do it: after every run, when the
-generator is found dead, before its restart, and the whole directory at a clean shutdown.
+its own directory, so the loop and `dashboard_work_sweep` do it: the loop after every run, the
+supervisor when the generator is found dead, before its restart, and the whole directory at
+shutdown. A relative `CP_RUN_DIR` that would give a work directory the supervisor cannot clean
+makes the dashboard unavailable, with a `WARNING`, not the plane.
 
 **One run under GNU `timeout`.** The loop runs the script as `timeout -k 10` with
 `CP_DASHBOARD_RUN_TIMEOUT`. `timeout` puts the run in a process group of its own, so the TERM the
 supervisor sends to the generator's group at shutdown does not reach it: the loop traps TERM,
-passes it on to the run in flight and exits.
+passes it on to the run in flight and exits. At shutdown the supervisor also kills what is left of
+each dashboard process's group and session, so a run under `timeout` does not outlive it, and it
+logs one line when such a sweep stopped leftover processes.
 
 **What the harness proves** is in step 9 of
 [`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 18 checks, 14 that
-always run and 4 that read the supervisor's log. Eight are the endpoint as it stands, the last of
+always run (two of them only when the killed generator was replaced) and 4 that read the
+supervisor's log. Eight are the endpoint as it stands, the last of
 which kills the server and requires the supervisor, `provider-helm` and the API server to be
 unaffected. Six, added in the fix round of PR #36, are the restart path, with a restart delay of
 2 s on the harness. What is and is not proven is listed once, under

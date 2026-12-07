@@ -206,7 +206,7 @@ unset _dup
 # page has no login of its own, so it is reached with a port forward into the
 # container and never through a public domain; the address is not configurable
 # and the binary refuses anything that is not loopback. true turns it on, false
-# (anything else) off. It is an extra, not a component: a missing binary,
+# off; any other value also leaves it off, with a WARNING. It is an extra, not a component: a missing binary,
 # script, jq or timeout, a bad value below, or the death of either process
 # leaves the control plane running (start_dashboard).
 CP_DASHBOARD="${CP_DASHBOARD:-true}"
@@ -378,7 +378,9 @@ start_bg() {
 # the rest, first because they started last, but are not in COMPONENT_COUNT:
 # a web server with nothing to flush and a bash loop whose TERM trap only
 # passes the signal to the run in flight and exits; neither lingers. That
-# they stop at once is by construction, not yet measured. The generator's work
+# they stop at once is by construction, not yet measured. What the TERM did
+# not reach of either is KILLed right after, without waiting (dashboard_sweep,
+# see the loop below). The generator's work
 # directory is removed after the last component has stopped
 # (dashboard_work_sweep all): one guarded rm -rf whose result is ignored.
 CP_SHUTDOWN_TIMEOUT="${CP_SHUTDOWN_TIMEOUT:-10}"
@@ -388,7 +390,7 @@ shutdown() {
   local rc=$?
   trap - EXIT TERM INT
   log "shutting down"
-  local i pid t
+  local i pid t dash
   # A maintenance pass in flight (background subshell plus its etcdctl) goes
   # first; etcd is about to stop under it anyway.
   if [ -n "${MAINT_PID:-}" ] && kill -0 "${MAINT_PID}" 2>/dev/null; then
@@ -397,7 +399,21 @@ shutdown() {
   fi
   for (( i=${#PIDS[@]}-1; i>=0; i-- )); do
     pid="${PIDS[$i]}"
-    kill -0 "$pid" 2>/dev/null || continue
+    # A dashboard slot (step 12) gets one more thing than a component: once
+    # its process is gone, whatever is left of its group and session is KILLed
+    # (dashboard_sweep). The generator's run sits under `timeout`, in a group
+    # of its own that the TERM below does not reach when the generator was
+    # KILLed (found dead here, before dashboard_revive saw it) or was between
+    # starting the run and noting its pid. No waiting is added and every
+    # failure is ignored; the functions exist only once the script has been
+    # read that far, and an emptied slot is refused by dashboard_sweep itself.
+    dash=0
+    if declare -F dashboard_kind >/dev/null 2>&1 && declare -F dashboard_sweep >/dev/null 2>&1 \
+       && dashboard_kind "$i" >/dev/null 2>&1; then dash=1; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [ "${dash}" -eq 0 ] || dashboard_sweep "$pid" "${NAMES[$i]:-}" || true
+      continue
+    fi
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     for (( t=0; t<CP_SHUTDOWN_TIMEOUT; t++ )); do
       kill -0 "$pid" 2>/dev/null || break
@@ -408,6 +424,7 @@ shutdown() {
       kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
+    [ "${dash}" -eq 0 ] || dashboard_sweep "$pid" "${NAMES[$i]:-}" || true
   done
   # The dashboard generator's work directory (step 12), once nothing of ours
   # runs any more. The function exists only once the script has been read that
@@ -2152,7 +2169,10 @@ DASHBOARD_DELAY=()
 # shutdown would not reach it. Hence the shape of the loop: the run and the
 # sleep are background jobs the loop waits for (a trap interrupts `wait`, not
 # a foreground command), and the trap passes TERM on to the run in flight and
-# exits at once, so the generator never makes shutdown wait. A generator that
+# exits at once, so the generator never makes shutdown wait. A TERM that
+# arrives between `... &` and `run=$!` finds no pid noted: the trap then
+# signals the loop's own children instead (pkill -P, when pkill exists), and
+# timeout passes a TERM it receives on to the script. A generator that
 # is KILLed cannot pass anything on; dashboard_revive then kills its whole
 # session, and a run it left behind ends at its deadline at the latest. The
 # summary line goes through a file because the run is a background job.
@@ -2161,7 +2181,11 @@ DASHBOARD_DELAY=()
 DASHBOARD_GENERATOR_LOOP='
 run=""
 stop() {
-  [ -z "${run}" ] || kill -TERM -- "-${run}" 2>/dev/null || kill -TERM "${run}" 2>/dev/null
+  if [ -n "${run}" ]; then
+    kill -TERM -- "-${run}" 2>/dev/null || kill -TERM "${run}" 2>/dev/null
+  else
+    pkill -TERM -P $$ 2>/dev/null || true
+  fi
   exit 143
 }
 trap stop TERM INT HUP
@@ -2269,7 +2293,7 @@ dashboard_launch() {
 # cluster's kubeconfig never reaches a disk; the run dir when /dev/shm is not
 # a writable directory or mktemp fails there. mktemp -d creates mode 700; the
 # chmod says so again. Returns 1, with DASHBOARD_WORK empty, when neither can
-# be made: the caller then reports the dashboard unavailable, because without
+# be made or the run dir is not an absolute path: the caller then reports the dashboard unavailable, because without
 # this directory the script would pick a place the supervisor cannot clean.
 dashboard_work_prepare() {
   local d=""
@@ -2284,6 +2308,10 @@ dashboard_work_prepare() {
     case "${d}" in /dev/shm/control-plane-dashboard.?*) rmdir "${d}" 2>/dev/null || true ;; esac
   fi
   d="${DASHBOARD_DIR}/work"
+  # Only a path dashboard_work_sweep accepts, checked before anything is
+  # created: a relative CP_RUN_DIR would give a directory that is never
+  # cleaned, kubeconfigs of KILLed runs included.
+  case "${d}" in /[!/]*/dashboard/work) ;; *) return 1 ;; esac
   mkdir -p "${d}" 2>/dev/null && chmod 700 "${d}" 2>/dev/null && [ -w "${d}" ] || return 1
   DASHBOARD_WORK="${d}"
   # This name outlives a supervisor restart in the same container, so what a
@@ -2325,11 +2353,23 @@ dashboard_work_sweep() {
 # such group or session and both commands find nothing. The pid of a dead
 # process can in principle be given to a new one before this runs (one 5 s
 # tick at most); a group id that still has members cannot, so when there is
-# something to sweep the id is still theirs.
+# something to sweep the id is still theirs. Also called by shutdown for each
+# dashboard slot. NAME ($2, optional) is for the one log line, written only
+# when there was something to kill: the members are counted first, with pgrep
+# when it exists (without it the sweep is silent, not skipped). The count is
+# taken a moment before the KILL, so a process that was already on its way
+# out can be in it.
 dashboard_sweep() {
   [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 1 ] || return 0
+  local n=0
+  if command -v pgrep >/dev/null 2>&1; then
+    n="$( { pgrep -g "$1"; pgrep -s "$1"; true; } 2>/dev/null | sort -u | wc -l )" || n=0
+    n="${n//[!0-9]/}"
+    [ -n "${n}" ] || n=0
+  fi
   kill -KILL -- "-$1" 2>/dev/null || true
   if command -v pkill >/dev/null 2>&1; then pkill -KILL -s "$1" 2>/dev/null || true; fi
+  [ "${n}" -eq 0 ] || log "admin dashboard: stopped ${n} leftover process(es) of ${2:-pid $1}" || true
   return 0
 }
 
@@ -2360,7 +2400,7 @@ dashboard_revive() {
   now="$(date +%s)"
   if [ -n "${PIDS[$i]}" ]; then
     wait "${PIDS[$i]}" 2>/dev/null || rc=$?
-    dashboard_sweep "${PIDS[$i]}" || true
+    dashboard_sweep "${PIDS[$i]}" "${NAMES[$i]:-}" || true
     # The swept run could not remove its work directory (a kubeconfig may be
     # in it); do not let it wait for the restart delay.
     [ "${k}" != 1 ] || dashboard_work_sweep || true
@@ -2387,8 +2427,11 @@ dashboard_revive() {
   dashboard_launch "${k}"
   if [ "${#PIDS[@]}" -le "${last}" ]; then
     # start_bg appended nothing. Count it as a death now, so the next attempt
-    # waits the delay again instead of coming back on every 5 s tick.
+    # waits the delay, doubled as after a death, instead of coming back on
+    # every 5 s tick.
     DASHBOARD_DIED[$k]="$(date +%s)"
+    DASHBOARD_DELAY[$k]=$(( ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}} * 2 ))
+    [ "${DASHBOARD_DELAY[$k]}" -le 3600 ] || DASHBOARD_DELAY[$k]=3600
     log "WARNING: the admin dashboard process of slot ${i} could not be started again; next attempt in ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}}s. The control plane keeps running"
     return 0
   fi
@@ -2397,11 +2440,20 @@ dashboard_revive() {
 }
 
 start_dashboard() {
-  if [ "${CP_DASHBOARD}" != "true" ]; then
-    DASHBOARD_STATUS="off (CP_DASHBOARD=false)"
-    log "admin dashboard off (CP_DASHBOARD=false)"
-    return 0
-  fi
+  # true is on and false is off. Anything else (1, yes, TRUE) is off as well,
+  # but said so: an operator who wrote it most likely meant on, and a banner
+  # reading CP_DASHBOARD=false would send them looking in the wrong place.
+  case "${CP_DASHBOARD}" in
+    true) ;;
+    false)
+      DASHBOARD_STATUS="off (CP_DASHBOARD=false)"
+      log "admin dashboard off (CP_DASHBOARD=false)"
+      return 0 ;;
+    *)
+      DASHBOARD_STATUS="off (CP_DASHBOARD is neither true nor false)"
+      log "WARNING: CP_DASHBOARD must be true or false (got \"${CP_DASHBOARD}\"); the admin dashboard is off"
+      return 0 ;;
+  esac
   local missing="" detail="" problem
   if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
     missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
@@ -2436,7 +2488,7 @@ start_dashboard() {
     }
   dashboard_work_prepare || {
     DASHBOARD_STATUS="unavailable (cannot prepare the generator's work directory)"
-    log "WARNING: admin dashboard unavailable: no private work directory for the generator could be created by uid $(id -u), neither under /dev/shm nor as ${DASHBOARD_DIR}/work; check /dev/shm and CP_RUN_DIR. The control plane runs without it"
+    log "WARNING: admin dashboard unavailable: no private work directory for the generator could be created by uid $(id -u), neither under /dev/shm nor as ${DASHBOARD_DIR}/work; check /dev/shm and CP_RUN_DIR (which must be an absolute path). The control plane runs without it"
     return 0
   }
 

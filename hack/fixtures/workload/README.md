@@ -455,10 +455,21 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       allow-list (those three, `XDG_RUNTIME_DIR`, `ADMIN_DASHBOARD_REQUEST_TIMEOUT`,
       `GOMEMLIMIT`). On a FAIL, stderr lists the names found.
    12. The generator is killed (SIGKILL to that bash process, so its TERM trap does not run and
-      its `sleep` or its run in flight is orphaned). Within the wait of check 9 (the generator
-      has a delay of its own, 2 s at first) the supervisor must have another generator, with
-      another pid, and no process may be left in the killed generator's session (`pgrep -s`).
-      Checks 13 and 14 run only when this one passed.
+      its `sleep` or its run in flight is orphaned). The kill is timed so that the supervisor
+      has something to clear: `verify` waits, up to the interval plus 15 s (25 s here, polled
+      five times a second), for the generator to start a new child, a run under `timeout` or the
+      `sleep` after it, and kills the generator at once. A fresh `sleep` lasts the interval,
+      twice the 5 s supervise tick; a fresh run is in a process group of its own, which is what
+      the supervisor's session kill is for, though a short run can end before the tick. Which of
+      the two was caught is not asserted; when no new child starts within the wait, the one the
+      generator has is taken, and a generator with neither fails the check. Then, within the
+      wait of check 9 (the generator has a delay of its own, 2 s at first), the supervisor must
+      have another generator, with another pid, and at the moment that one is first seen
+      (polled five times a second) the killed generator's session must be empty (`pgrep -s`,
+      read once and not polled: the supervisor clears the session at the tick that finds the
+      death and starts the next generator at a later one, so a process that is there with the
+      successor was not cleared, and waiting longer would only let it end by itself). On a
+      FAIL, stderr names the pids left. Checks 13 and 14 run only when this one passed.
    13. The page file becomes newer than a file `verify` creates once the new generator is
       running, and still has mode 600: the new generator rewrote it. Awaited up to three
       intervals plus 30 s (60 s here).
@@ -477,6 +488,11 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    delay twice the first one's and ends with `(CP_DASHBOARD=false turns the dashboard off)`;
    after check 12 (or its FAIL), that within 20 s the supervisor logged the WARNING for
    `dashboard-generator (pid <the killed pid>)` with `Restarting it in <n>s` and the same hint.
+   When check 12 killed the generator with a `sleep` it had just started (which outlives the
+   tick for certain), that last check also requires a line that was not in the log before the
+   kill and matches `stopped <n> leftover process`, the supervisor's report of what its sweep
+   stopped; with a run caught, or a child that was not fresh, the line is not asserted, and the
+   check's name says which case it was.
    The supervisor logs to its stderr and keeps no log file, so `verify` reads
    `/proc/<supervisor pid>/fd/2`, which works only when `up` was started with stderr in a
    regular file (`hack/native-cluster.sh up >FILE 2>&1`, or the same through

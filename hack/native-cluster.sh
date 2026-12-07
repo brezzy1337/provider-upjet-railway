@@ -406,25 +406,90 @@ dashboard_server_killed_again() {
   [ "$(sup_pid)" = "$1" ] || return 1
   "$5" --kubeconfig "$6" get --raw=/readyz >/dev/null
 }
-# dashboard_generator_replaced SUP OLDPID: the supervisor has a generator
-# again, another process than OLDPID, and nothing is left in OLDPID's session
-# (the supervisor started it with setsid, so the session is the generator, its
-# sleep and a run in flight under timeout: the script, kubectl, jq).
-dashboard_generator_replaced() {
-  local p
-  p="$(dashboard_generator_pid "$1")"
-  [ -n "$p" ] && [ "$p" != "$2" ] || return 1
-  [ -z "$(pgrep -s "$2" 2>/dev/null || true)" ]
+# dashboard_generator_child PID: `<pid>:<name>` of the generator PID's child
+# that is its run (GNU timeout) or its pause (sleep), or nothing. The loop has
+# one of the two nearly all the time; its other children (date, head, rm, a
+# job that has not exec'd yet) live for milliseconds and are not what a killed
+# generator leaves behind, so they are skipped by name. Never fails.
+dashboard_generator_child() {
+  local c n
+  for c in $(pgrep -P "${1:-0}" 2>/dev/null || true); do
+    n="$(cat "/proc/${c}/comm" 2>/dev/null || true)"
+    case "$n" in timeout|sleep) printf '%s:%s\n' "$c" "$n"; return 0 ;; esac
+  done
+  return 0
 }
-# dashboard_generator_killed SUP PID SUPLOG: KILL the generator PID (bash, by
-# pid: no trap runs, so its sleep or its run in flight is orphaned) and wait
-# for the supervisor to clear what it left and start another.
+# What dashboard_generator_killed found, for the caller's messages and for the
+# log check after it (check runs it in this shell): the name of the child the
+# generator had when it was killed (timeout or sleep), 1 when that child had
+# just been started, and the pids found in the killed generator's session when
+# the replacement was first seen.
+_dash_gen_child="" _dash_gen_fresh=0 _dash_gen_left=""
+# dashboard_generator_killed SUP PID SUPLOG INTERVAL: KILL the generator PID
+# (bash, by pid: no trap runs, so its sleep or its run in flight is orphaned),
+# wait for the supervisor to start another, and look ONCE, at the moment the
+# other one is first seen, for anything left in PID's session (the supervisor
+# started it with setsid, so the session is the generator, its sleep and a run
+# in flight under timeout: the script, kubectl, jq). Once and not polled: the
+# supervisor sweeps the session at the first tick after the death and starts
+# the next generator at a later one (dashboard_revive), so a member that is
+# there with the successor was not swept; polling on would only wait for the
+# orphan to end by itself and prove nothing.
+#
+# For the same reason the kill is timed, so that there is something to sweep:
+# it comes right after the generator started a new child, a run under timeout
+# or the sleep after it. A fresh sleep lasts INTERVAL (10 s at least), twice
+# the 5 s supervise tick, so it is still there when the supervisor finds the
+# death; a fresh run is in a process group of its own (timeout's), which is
+# the case the session kill exists for, though a short run can end by itself
+# before the tick. Which of the two is caught is not asserted (it depends on
+# where in its interval the loop is). The new child is awaited for INTERVAL +
+# 15 s, polled five times a second; after that (a run longer than that) the
+# child the generator has is taken as it is, and a generator with no child at
+# all fails the check, since nothing could tell a sweep from none.
 dashboard_generator_killed() {
-  local budget
+  local budget first c="" p t n
+  _dash_gen_child=""; _dash_gen_fresh=0; _dash_gen_left=""
   [ -n "$1" ] && [ -n "$2" ] && [ "$(dashboard_generator_pid "$1")" = "$2" ] || return 1
+  n="${4:-10}"; [[ "$n" =~ ^[0-9]+$ ]] || n=10
+  first="$(dashboard_generator_child "$2")"
+  for t in $(seq 1 $(( (n + 15) * 5 ))); do
+    c="$(dashboard_generator_child "$2")"
+    if [ -n "$c" ] && [ "$c" != "$first" ]; then _dash_gen_fresh=1; break; fi
+    kill -0 "$2" 2>/dev/null || return 1
+    sleep 0.2
+  done
+  [ -n "$c" ] || return 1
   kill -KILL "$2" || return 1
+  _dash_gen_child="${c#*:}"
   budget="$(dashboard_restart_budget "$3" dashboard-generator "$2")"
-  wait_until "$budget" dashboard_generator_replaced "$1" "$2"
+  for t in $(seq 1 $(( budget * 5 ))); do
+    p="$(dashboard_generator_pid "$1")"
+    if [ -n "$p" ] && [ "$p" != "$2" ]; then
+      _dash_gen_left="$(pgrep -s "$2" 2>/dev/null | tr '\n' ' ' || true)"
+      [ -z "${_dash_gen_left}" ]; return
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+# dashboard_sweep_lines SUPLOG: how many lines of the supervisor's log say
+# that a sweep stopped something a dead dashboard process had left. Matched
+# loosely (the count and the words "leftover process"), not on the sentence.
+dashboard_sweep_lines() {
+  local n
+  n="$(grep -caE 'stopped [0-9]+ leftover process' "${1:-/dev/null}" 2>/dev/null || true)"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  printf '%s' "$n"
+}
+# dashboard_generator_logged SUPLOG PID BEFORE NEED: the supervisor's WARNING
+# for the killed generator PID is in its log and, when NEED is 1, so is a
+# sweep line that was not there before the kill (BEFORE is
+# dashboard_sweep_lines then; the log can hold such lines of earlier runs).
+dashboard_generator_logged() {
+  grep -qaE "WARNING: dashboard-generator \(pid $2\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running\. Restarting it in [0-9]+s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$1" || return 1
+  [ "${4:-0}" = 1 ] || return 0
+  [ "$(dashboard_sweep_lines "$1")" -gt "${3:-0}" ]
 }
 # dashboard_no_leftovers PAGEDIR [WORKDIR]: no temporary page or loop output
 # (.admin-dashboard.*) beside the page and, when the generator has a work
@@ -2392,7 +2457,9 @@ workload_probe() {
 # Fourteen checks, guarded on the first (no server, one FAIL): eight on the
 # endpoint as it stands, then six on the restart path. Four more read the
 # supervisor's own log lines: the UP banner, the WARNING after the first kill,
-# the doubled delay after the second, and the WARNING for the generator. The
+# the doubled delay after the second, and the WARNING for the generator (with
+# the line that the sweep stopped leftover processes, when the generator was
+# killed with a sleep it had just started; not asserted otherwise). The
 # supervisor logs to its stderr and keeps no file, so they can be read only
 # when `up` was started with stderr in a regular file (/proc/<pid>/fd/2 then
 # opens it); otherwise the four are one SKIP line and what they would have
@@ -2403,11 +2470,15 @@ workload_probe() {
 # The restart path, in this order: the server is killed and must come back
 # (another pid, /healthz 200), is killed again and must come back again with
 # the API server still answering; the generator's exec-time environment holds
-# only the names of the supervisor's allow-list; the generator is killed and
-# must be replaced with nothing left in its session; the new one rewrites the
-# page; and between two runs no temporary file is left beside the page or in
-# the generator's work directory. The last two are run only when the generator
-# was replaced (its FAIL is the cause of theirs).
+# only the names of the supervisor's allow-list; the generator is killed right
+# after it started a new run or sleep (awaited up to the interval plus 15 s;
+# which of the two is not asserted) and must be replaced, with nothing in its
+# session at the moment the replacement is first seen (read once, not polled:
+# the supervisor sweeps before it starts the next one, so what is there then
+# was not swept); the new one rewrites the page; and between two runs no
+# temporary file is left beside the page or in the generator's work directory.
+# The last two are run only when the generator was replaced with an empty
+# session (its FAIL is the cause of theirs).
 #
 # The harness sets CP_DASHBOARD_RESTART_DELAY=2, and the supervisor doubles
 # the delay each time a process dies again within ten minutes of its start:
@@ -2426,6 +2497,7 @@ dashboard_endpoint_probe() {
   local genlog="${CP_LOG_DIR}/dashboard-generator.log"
   local what="admin dashboard endpoint on 127.0.0.1:${port}: /healthz, the served page and its headers, the 421, 405 and 404 refusals, the loopback-only listener, the refused 0.0.0.0 listen address, file modes, the generator log, the plane surviving a killed server, and the restart of the server (twice) and of the generator with its environment and leftovers"
   local sup="" suplog="" dash="" dpid="" dpid2="" gpid="" gpid2="" gwork="" genv="" budget d1 d2 port2 page_wait
+  local gen_wait swept_before=0 swept_need=0 swept_what=""
   if [ "${CP_DASHBOARD:-true}" != true ]; then
     printf 'SKIP  %s (CP_DASHBOARD is not true for verify: the dashboard is turned off)\n' "$what"
     return 0
@@ -2586,10 +2658,15 @@ dashboard_endpoint_probe() {
   # SIGKILL to the generator's bash: its TERM trap does not run, so the sleep
   # or the run in flight (timeout, the script, kubectl, jq) is orphaned in the
   # generator's session, and the supervisor has to clear that before it starts
-  # the next one (dashboard_sweep).
+  # the next one (dashboard_sweep). The kill is timed to the start of a run or
+  # of a sleep, and the session is read once, when the next generator is first
+  # seen: dashboard_generator_killed says why. The sweep lines the log holds
+  # already are counted first, for the log check below.
   gwork="$(dashboard_generator_workdir "${gpid:-0}")"
-  check "killing the dashboard generator (SIGKILL to the supervisor's child, by pid) makes the supervisor start another one (not the killed pid) and leaves no process in the killed generator's session (awaited up to 40 s, or the restart delay the supervisor logged plus 20 s when that is longer, 300 s at most)" \
-    dashboard_generator_killed "$sup" "$gpid" "$suplog"
+  gen_wait=$(( interval + 15 ))
+  [ -z "$suplog" ] || swept_before="$(dashboard_sweep_lines "$suplog")"
+  check "killing the dashboard generator right after it started a new run or sleep (SIGKILL to the supervisor's child, by pid; the start is awaited up to ${gen_wait} s, after that the run or sleep it has is taken, and which of the two it is is not asserted) makes the supervisor start another one (not the killed pid) and, at the moment the replacement is first seen, no process is left in the killed generator's session (the replacement is awaited up to 40 s, or the restart delay the supervisor logged plus 20 s when that is longer, 300 s at most)" \
+    dashboard_generator_killed "$sup" "$gpid" "$suplog" "$interval"
   if [ "${_check_ok}" = 1 ]; then
     # Newer than a file made now, with the new generator already running: a
     # run of the killed generator cannot have written it (its session is
@@ -2606,13 +2683,30 @@ dashboard_endpoint_probe() {
     [ -n "$gwork" ] || gwork="$(dashboard_generator_workdir "${gpid2:-0}")"
     check "after a run of the restarted generator no temporary file is left beside the page (.admin-dashboard.*) and no private directory of a run in the generator's work directory (admin-dashboard.*; awaited up to 30 s)" \
       wait_until 30 dashboard_no_leftovers "${page%/*}" "$gwork"
+  elif [ -n "${_dash_gen_left}" ]; then
+    printf 'the dashboard generator (pid %s, killed with a %s as its child) was replaced, but its session still held pid(s) %swhen the replacement was first seen: the supervisor did not clear it (dashboard_sweep in control-plane.sh; pkill on the host? the session is cleared with it). The checks of the rewritten page and of the leftovers were not run\n' \
+      "${gpid:-not found}" "${_dash_gen_child:-?}" "${_dash_gen_left}" >&2
+  elif [ -n "$gpid" ] && [ -z "${_dash_gen_child}" ]; then
+    printf 'the dashboard generator (pid %s) was not killed: it is not the supervisor'"'"'s child any more, went away while its next run or sleep was awaited (%s s), or had neither a run (timeout) nor a sleep as a child after that wait; see %s. The checks of the rewritten page and of the leftovers were not run\n' \
+      "$gpid" "$gen_wait" "$genlog" >&2
   else
-    printf 'the dashboard generator (pid %s) was not replaced; see the supervisor'"'"'s "WARNING: dashboard-generator (pid ...) exited" line and %s (pkill on the host? the supervisor clears the session with it). The checks of the rewritten page and of the leftovers were not run\n' \
+    printf 'the dashboard generator (pid %s) was not replaced; see the supervisor'"'"'s "WARNING: dashboard-generator (pid ...) exited" line and %s. The checks of the rewritten page and of the leftovers were not run\n' \
       "${gpid:-not found}" "$genlog" >&2
   fi
   if [ -n "$suplog" ]; then
-    check "supervisor logged the WARNING that dashboard-generator (the killed pid) exited, that only the admin dashboard is affected, the restart delay and the hint that CP_DASHBOARD=false turns the dashboard off (within 20 s of the kill check)" \
-      wait_until 20 grep -qaE "WARNING: dashboard-generator \(pid ${gpid:-none}\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running\. Restarting it in [0-9]+s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$suplog"
+    # The sweep line is required only when the kill caught a sleep that had
+    # just started: that one outlives the supervise tick for certain (it lasts
+    # the interval, 10 s or more, and the tick is 5 s), so the sweep found it
+    # and says so. A run under timeout can be over before the tick, and so can
+    # a child that was not fresh; the line is then not asserted either way.
+    swept_need=0; swept_what=""
+    if [ "${_dash_gen_fresh}" = 1 ] && [ "${_dash_gen_child}" = sleep ]; then
+      swept_need=1
+      swept_what=" and, the generator having been killed with a sleep it had just started, a new line that the sweep stopped <n> leftover process(es)"
+    fi
+    check "supervisor logged the WARNING that dashboard-generator (the killed pid) exited, that only the admin dashboard is affected, the restart delay and the hint that CP_DASHBOARD=false turns the dashboard off${swept_what} (within 20 s of the kill check)" \
+      wait_until 20 dashboard_generator_logged "$suplog" "${gpid:-none}" "${swept_before:-0}" "$swept_need"
+    [ "${_check_ok}" = 1 ] || [ "$swept_need" != 1 ] || printf 'the generator was killed with a fresh sleep as its child, so the supervisor'"'"'s sweep had a process to stop; its log must hold a new line matching "stopped <n> leftover process" (%s such line(s) before the kill)\n' "${swept_before:-0}" >&2
   fi
   rm -rf "$dash"
 }

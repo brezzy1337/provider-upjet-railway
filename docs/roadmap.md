@@ -315,9 +315,9 @@ plane, was built on a branch the same day and is not merged:
     [Session 6](reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane)
     of the 2026-12-06 report, and the review and its fix round are in the
     [2026-12-07 report](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36).
-  - **Next:** the re-review of the fix round of that branch's PR (#36), the merge, the deploy of `main` to Railway, and then the
-    proof of the SSH path on Railway: the page opened through the port forward. Each of the
-    merge and the deploy is the user's decision.
+  - **Next:** the merge gate of PR #36, the deploy of `main` to Railway, and then the proof of the
+    SSH path on Railway: the page opened through the port forward. Each of the merge and the
+    deploy is the user's decision.
 
 ### Phase 4: more clouds
 

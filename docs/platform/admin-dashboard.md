@@ -312,9 +312,15 @@ always made under a directory the supervisor owns, which the script finds throug
   supervisor then logs one line that says so: the kubeconfigs of target clusters pass through the
   container's ephemeral disk there, never through the volume.
 
-The supervisor empties the work directory after every run, when it finds the generator dead, and
-again just before it restarts the generator. It removes the directory at a clean shutdown. When
-neither directory can be made, the dashboard is unavailable, with a `WARNING`.
+Who empties the work directory:
+
+- The generator loop, after every run.
+- The supervisor, when it finds the generator dead and again just before it restarts it.
+- The supervisor, at shutdown: it removes the whole directory.
+
+When neither directory can be made, the dashboard is unavailable, with a `WARNING`. A relative
+`CP_RUN_DIR` that would give a work directory the supervisor cannot clean has the same result: the
+dashboard is unavailable, with a `WARNING`, and the plane boots.
 
 The image carries the server as `/usr/local/bin/dashboard`, the script as
 `/usr/local/bin/admin-dashboard.sh`, `jq`, which the script needs, and GNU `timeout` (coreutils),
@@ -353,9 +359,11 @@ that allows inline style only, no weaker than the one inside the page.
     The effective delay is therefore the configured one rounded up to the next tick, plus up to
     5 s until the death is noticed.
   - When it notices the death, the supervisor kills the process group of the dead process and,
-    with `pkill`, what is left in its session, so that a run of the script, its kubectl or its `jq` does not go on beside the next
-    generator. For a dead generator it also empties the work directory then, and once more just
-    before the restart, together with the temporary files beside the page.
+    with `pkill`, what is left in its session, so that a run of the script, its kubectl or its
+    `jq` does not go on beside the next generator. For a dead generator it also empties the work
+    directory then, and once more just before the restart, together with the temporary files
+    beside the page.
+  - When such a sweep stopped leftover processes, the supervisor logs one line that says so.
 - A run of the script that fails leaves the previous page in place, and the loop goes on.
 - A run of the script that takes longer than the run timeout (`CP_DASHBOARD_RUN_TIMEOUT`) is
   stopped by `timeout -k 10`: a TERM at the deadline, and a KILL 10 s later if the run is still
@@ -363,6 +371,9 @@ that allows inline style only, no weaker than the one inside the page.
 - Each run sits in a process group of its own, which is how `timeout` reaches the script and
   everything it started. At shutdown the generator loop passes the TERM it receives on to the run
   in flight and exits.
+- At shutdown the supervisor also kills what is left of each dashboard process's group and
+  session, so a run under `timeout` does not outlive it. It logs the same one line when that
+  sweep stopped leftover processes.
 
 **Where to look.** The `control plane UP` banner has a `dashboard:` line. When the dashboard runs,
 it reads:
@@ -371,11 +382,16 @@ it reads:
 dashboard:             http://127.0.0.1:8096 (loopback only, reach it with a port forward; page rewritten every 60s)
 ```
 
-Otherwise the line says `off (CP_DASHBOARD=false)` when the dashboard was turned off,
-`unavailable (...)` with what is missing, or a `WARNING`. The server logs to `dashboard.log` and the generator to `dashboard-generator.log`,
-both under `${CP_LOG_DIR}` (`/var/lib/control-plane/log` in the image). The generator log holds
-one timestamped summary line of the script per run, the same line as under
-[Running it](#running-it).
+Otherwise the line says one of these:
+
+- `off (CP_DASHBOARD=false)` when the dashboard was turned off with `false`.
+- `off (CP_DASHBOARD is neither true nor false)` when the variable holds any other value. The
+  supervisor's log then has a `WARNING` too.
+- `unavailable (...)` with what is missing, or a `WARNING`.
+
+The server logs to `dashboard.log` and the generator to `dashboard-generator.log`, both under
+`${CP_LOG_DIR}` (`/var/lib/control-plane/log` in the image). The generator log holds one
+timestamped summary line of the script per run, the same line as under [Running it](#running-it).
 
 ### Endpoint settings
 
@@ -383,7 +399,7 @@ Variables of the control-plane service. None is needed for the default behaviour
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `CP_DASHBOARD` | `true` | `true` or `false`. `CP_DASHBOARD=false` turns the dashboard off. |
+| `CP_DASHBOARD` | `true` | `true` turns the dashboard on, `false` turns it off. Any other value (for example `1` or `yes`) also leaves it off, with a `WARNING` in the supervisor's log and the banner `off (CP_DASHBOARD is neither true nor false)`. |
 | `CP_DASHBOARD_PORT` | `8096` | The loopback port, from 1024 to 65535. It must not be a port the plane already uses or one in the function port range. |
 | `CP_DASHBOARD_INTERVAL` | `60` | Seconds between two runs of the script, an integer, 10 or more. |
 | `CP_DASHBOARD_RUN_TIMEOUT` | `300` | Seconds one run of the script may take, 30 or more. A run that takes longer is stopped by `timeout -k 10`: a warning goes to the generator log, the previous page stays, and the loop continues. |
@@ -405,8 +421,9 @@ its `PATH`, and the image carries both:
 | GNU `timeout` (coreutils) | The deadline on one run (`CP_DASHBOARD_RUN_TIMEOUT`). | The same. |
 
 `pkill` is used when it is present: with it the supervisor kills what is left in the session of a
-dead dashboard process. Without it only the process group of the dead process is killed, and a
-run that a killed generator left behind ends at its own deadline at the latest.
+dead dashboard process, and of each dashboard process at shutdown. Without it only the process
+group is killed, and a run that a killed generator left behind ends at its own deadline at the
+latest.
 
 The server itself takes two flags, which the supervisor sets: `--listen` (default
 `127.0.0.1:8096`) and `--file` (the page, required).
@@ -485,7 +502,8 @@ that is not a loopback IP literal.
 
 **On the native harness.** `hack/native-cluster.sh verify` has 18 checks for the dashboard as the
 supervisor runs it, on port 18096 with an interval of 10 s and a restart delay of 2 s
-(`CP_DASHBOARD_RESTART_DELAY=2`; the image default is 60). Fourteen always run:
+(`CP_DASHBOARD_RESTART_DELAY=2`; the image default is 60). Fourteen always run (two of them only
+when the killed generator was replaced):
 
 - **The endpoint as it stands (eight checks).** The server is a child of the supervisor and
   answers `/healthz`; the served page shows a namespace that holds Workloads, with its headers;
@@ -498,7 +516,8 @@ supervisor runs it, on port 18096 with an interval of 10 s and a restart delay o
     still answers.
   - The generator's start environment holds no name outside the allow-list (the names are read,
     never the values).
-  - A killed generator is replaced, and no process is left in its session.
+  - A killed generator is replaced, and no process is left in its session. The session is looked
+    at once, at the moment the replacement is first seen.
   - The new generator rewrites the page, which still has mode 600.
   - Between two runs there is no temporary file beside the page and no run directory in the work
     directory.
@@ -534,6 +553,12 @@ not there to be reached: the deployed image does not carry it.
   `CP_DASHBOARD_RUN_TIMEOUT`, so the stop by `timeout -k 10` and its warning have not been seen.
 - **The work directory outside `/dev/shm`.** The fallback to `${CP_RUN_DIR}/dashboard/work` has
   not been run: no harness check makes `/dev/shm` unwritable.
+- **The session kill inside the image.** The image has no procps, so its `pkill` is busybox's, and
+  the `-s` option the supervisor uses was not tried there; the harness host uses procps. Without
+  it only the process group is killed, and an orphaned run ends at its own deadline.
+- **The size of `/dev/shm`.** Container runtimes often give it 64 MB, and the script may hold a
+  pod list of up to 20 MiB per cluster there while it reads it. If it fills, runs fail, a
+  `WARNING` is logged and the page goes stale. This was not tried.
 - **The 60 s default delay, and the back-off beyond two deaths.** The harness restarts with a 2 s
   first delay and sees it double once.
 - **The generator against a real target cluster inside the plane.** On the harness the only
@@ -680,8 +705,9 @@ inside the plane's container instead of on the admin's machine. That changes whe
   cluster each interval and holds one at a time in a private temporary file inside the container.
   - The file is in the supervisor's work directory: on tmpfs under `/dev/shm`, or on the
     container's ephemeral disk when `/dev/shm` is not writable, never on the volume.
-  - A run that is killed cannot remove its own directory. The supervisor removes it: after every
-    run, when it finds the generator dead (within one 5 s tick), and again before the restart.
+  - A run that is killed cannot remove its own directory. It is removed for it: by the generator
+    loop after every run, and by the supervisor when it finds the generator dead (within one 5 s
+    tick), again before the restart, and at shutdown.
   - What remains: a supervisor that is itself killed with SIGKILL removes nothing, and a
     kubeconfig is left only if a run was in flight at that moment. In a container the tmpfs and
     the run directory go with the container.
