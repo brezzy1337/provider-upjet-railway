@@ -11,8 +11,8 @@ It is for the admin of the plane only. There are two ways to get the page:
   Nothing is deployed for this.
 - **From the control plane itself**, which reruns the script on a timer and serves the page on the
   container's loopback address, reached with an SSH port forward
-  ([From the control plane, over SSH](#from-the-control-plane-over-ssh)). This was built on
-  2026-12-06 on the branch `phase-3/dashboard-endpoint`; it is not merged and not deployed.
+  ([From the control plane, over SSH](#from-the-control-plane-over-ssh)). This was merged on
+  2026-12-07 as `99fd1a2` and deployed to Railway the same day (deployment `3b54f47f`).
 
 Either way there is no public URL, no login and no new credential. The dashboard is not a kind
 either; it only reads the two product APIs that the [Platform APIs overview](overview.md)
@@ -27,8 +27,10 @@ native harness and by its own self-test against a stub kubectl. It was run twice
 Railway-hosted plane on 2026-12-06: once when that plane held no cluster and no Workload (the
 empty page), and once with one real DOKS cluster in `sfo3` and one Workload on it (one cluster
 row, one Workload card, two `Running` pod rows). No failure reason has been seen against a real
-failing cluster. The endpoint inside the control plane is proven on the native harness only; the
-SSH path to it on Railway is proven only as far as the port forward. See
+failing cluster. The endpoint inside the control plane is proven on the native harness, and on
+2026-12-07 its page was fetched from the Railway-hosted plane through the SSH port forward. That
+plane held no cluster and no Workload then, so the page was the empty one: the endpoint has not
+been shown with a real target cluster. See
 [What is proven](#what-is-proven) and
 [What is proven for the endpoint](#what-is-proven-for-the-endpoint).
 
@@ -262,8 +264,10 @@ are in the page title and in the summary line.
 
 ## From the control plane, over SSH
 
-**Status.** Built on 2026-12-06 on the branch `phase-3/dashboard-endpoint`. It is not merged and
-not deployed: the Railway-hosted plane does not have it yet.
+**Status.** Merged on 2026-12-07 as `99fd1a2`
+([PR #36](https://github.com/brezzy1337/provider-upjet-railway/pull/36)) and deployed to Railway
+the same day (deployment `3b54f47f`): the Railway-hosted plane has it. What was seen there, and
+what is still open, is under [What is proven for the endpoint](#what-is-proven-for-the-endpoint).
 
 The control plane can produce the page itself, so the admin needs no checkout, no `jq` and no
 kubeconfig on the local machine to look at it. The user asked for a web endpoint on 2026-12-06 and
@@ -430,7 +434,8 @@ The server itself takes two flags, which the supervisor sets: `--listen` (defaul
 
 ### Reaching the page
 
-This is the path as designed. On Railway it is proven only as far as the port forward
+Steps 1 and 2 were run against the Railway-hosted plane on 2026-12-07. In place of step 3 the
+page was fetched with curl through the forward; it was not opened in a browser
 (see [What is proven for the endpoint](#what-is-proven-for-the-endpoint)).
 
 1. Once, write the SSH configuration for the service with the Railway CLI:
@@ -537,32 +542,72 @@ in the
 the run before the fix round, when the step had 10 checks, is in the
 [2026-12-06 report](../reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane).
 
-**On Railway: the port forward only.** On 2026-12-06 a standard local forward (`ssh -L`) through
+**On Railway, 2026-12-06: the port forward only.** A standard local forward (`ssh -L`) through
 the `Host` block that `railway ssh config` wrote reached the API server port inside the running
-container: the API server answered HTTP 401, which shows that the forward works. The dashboard was
-not there to be reached: the deployed image does not carry it.
+container: the API server answered HTTP 401, which shows that the forward works. The image
+deployed that day did not carry the dashboard.
+
+**On Railway, 2026-12-07.** PR #36 was merged as `99fd1a2`, and `main` `99fd1a2` was deployed to
+the existing `control-plane` service as deployment `3b54f47f`. It was the first build of the
+image with the `dashboard` binary, the script and `jq`, and the build succeeded. The plane held
+no `KubernetesCluster` and no `Workload`, and no cluster was created. Times are UTC.
+
+- **The boot.** Railway reported SUCCESS and the supervisor logged `control plane UP` at
+  05:39:14. Its log had `starting dashboard`, `READY: dashboard /healthz`, the start of the
+  generator, a work directory under `/dev/shm/control-plane-dashboard.<random>`, and the banner
+  line as shown under [How the endpoint works](#how-the-endpoint-works), with port 8096 and
+  60 s. There was no dashboard `WARNING`.
+- **The page through the SSH forward.** `railway ssh config` wrote the `Host` block
+  `railway-control-plane`, and `ssh -N -L 127.0.0.1:8096:127.0.0.1:8096 railway-control-plane`
+  opened the forward. Through it:
+  - `GET /healthz` answered 200 with `ok`.
+  - `GET /` answered 200 with the page (3611 bytes) and the headers named under
+    [How the endpoint works](#how-the-endpoint-works). The `Content-Security-Policy` read
+    `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`.
+  - A foreign `Host` header got 421, a POST 405 and `/index.html` 404.
+  - After the forward was closed, `localhost:8096` no longer answered.
+
+  The page was fetched with curl, not opened in a browser.
+- **The page was the empty one.** The generator's log line read `(0 namespaces, 0 clusters,
+  0 workloads, 0 pods, 0 clusters could not be read, 0 pod lists could not be read)`.
+- **Read inside the container, over SSH.**
+  - The listener is on `127.0.0.1:8096` only.
+  - The page directory has mode 700 and the page mode 600. The page is on the container's
+    overlay filesystem, not on the volume, which is mounted at `/var/lib/control-plane/state`.
+  - The generator's work directory in `/dev/shm` has mode 700 and was empty between runs.
+  - `/dev/shm` is about 61 MB.
+  - `timeout` is GNU coreutils'.
+  - `pkill` and `pgrep` are BusyBox v1.37.0's. That `pkill` accepts `-s` (session), so the
+    session kill is available in the image. That `pgrep` has no `-g` option, so in the image the
+    supervisor's count of leftover processes comes from the session match alone.
+
+The record is in the
+[2026-12-07 report](../reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36).
 
 **Not proven:**
 
-- **The page through the SSH forward on Railway.** The steps under
-  [Reaching the page](#reaching-the-page) have not been run against a deployed dashboard.
-- **The image, built or deployed with this change.** Its `jq`, its `timeout`, its copy of the
-  script and its build of the server have not been run; the harness runs the script from the
-  checkout, with the host's `jq` and `timeout`.
+- **The generator against a real target cluster inside the plane.** On the harness the only
+  target is the plane itself, and the Railway-hosted plane was empty on 2026-12-07. The page has
+  not been shown from inside the plane with a real target cluster.
+- **The page in a browser.** Through the forward it was fetched with curl only.
 - **The run timeout firing.** No harness check makes a run of the script exceed
   `CP_DASHBOARD_RUN_TIMEOUT`, so the stop by `timeout -k 10` and its warning have not been seen.
 - **The work directory outside `/dev/shm`.** The fallback to `${CP_RUN_DIR}/dashboard/work` has
-  not been run: no harness check makes `/dev/shm` unwritable.
-- **The session kill inside the image.** The image has no procps, so its `pkill` is busybox's, and
-  the `-s` option the supervisor uses was not tried there; the harness host uses procps. Without
-  it only the process group is killed, and an orphaned run ends at its own deadline.
-- **The size of `/dev/shm`.** Container runtimes often give it 64 MB, and the script may hold a
-  pod list of up to 20 MiB per cluster there while it reads it. If it fills, runs fail, a
-  `WARNING` is logged and the page goes stale. This was not tried.
+  not been run: no harness check makes `/dev/shm` unwritable, and on Railway `/dev/shm` was
+  writable.
+- **A restart of a dashboard process on Railway.** No dashboard process died or was killed
+  there. The restart is proven on the harness only, with the 2 s delay. The image's `pkill` was
+  read to accept `-s`; a session kill by the supervisor has not been seen in the image.
+- **The line about stopped leftover processes.** The supervisor's log line for a sweep that
+  stopped leftover processes has not been seen on Railway, and it was not logged in the one
+  harness run made since the line exists (2026-12-07). The harness asserts it only when its kill
+  catches a `sleep` the generator had just started. In the image the count behind the line comes
+  from the session match alone, because BusyBox `pgrep` has no `-g`.
+- **`/dev/shm` filling up.** It is about 61 MB on Railway, and the script may hold a pod list of
+  up to 20 MiB per cluster there while it reads it. If it fills, runs fail, a `WARNING` is
+  logged and the page goes stale. This was not tried.
 - **The 60 s default delay, and the back-off beyond two deaths.** The harness restarts with a 2 s
   first delay and sees it double once.
-- **The generator against a real target cluster inside the plane.** On the harness the only
-  target is the plane itself.
 - **How fast the two processes stop at shutdown.** They are stopped with the other processes, and
   are expected to stop at once; this was not measured, and they are not counted in the recommended
   drain window.
@@ -676,8 +721,8 @@ header comment is the summary.
   exists and is writable. Remove it by hand after a kill.
 
 **When the control plane runs the script itself**
-([From the control plane, over SSH](#from-the-control-plane-over-ssh); built, not merged, not
-deployed), every risk above still holds, and the script now runs unattended, every interval,
+([From the control plane, over SSH](#from-the-control-plane-over-ssh); merged and deployed on
+2026-12-07), every risk above still holds, and the script now runs unattended, every interval,
 inside the plane's container instead of on the admin's machine. That changes where the risks land:
 
 - **Whoever can SSH into the service can read the page.** That is anyone with a Railway SSH key

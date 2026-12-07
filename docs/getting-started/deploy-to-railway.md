@@ -1,7 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-06 (the section on reaching the admin dashboard over SSH added, for a change
-that is not merged yet); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
+_Last updated 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, and the
+SSH path to its page run); before that 2026-12-06 (the section on reaching the admin dashboard
+over SSH added); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
 deployed; on 2026-11-28 the `DIGITALOCEAN_TOKEN` variable and the drain window at 100 s now that
 three more providers run in the container; on 2026-11-26 the window went to 70 s for the composition
@@ -193,6 +194,11 @@ Compositions at the end of boot, after Railway already reports the deployment SU
 deploy of `main` `d0b4f68` on 2026-12-06 (deployment `21e070ea`: uploaded at 20:29:53 UTC, SUCCESS
 by 20:31:35, `control plane UP` at 20:31:52), a read made about 15 s before `control plane UP`
 still showed the old CRD columns ([2026-12-06 report](../reports/2026-12-06.md)).
+`main` `99fd1a2` (PR #36, the admin dashboard endpoint) was deployed on 2026-12-07 as deployment
+`3b54f47f`: Railway reported SUCCESS, `control plane UP` at 05:39:14 UTC, no dashboard `WARNING`
+in the boot log, and the previous deployment `21e070ea` was removed. It was the first build of
+the image with the `dashboard` binary, the script and `jq`
+([2026-12-07 report](../reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36)).
 Changing the volume's mount path also redeploys, from the service's stored code snapshot rather
 than a new upload. Secrets rotation and the encryption-key rotation are described in the
 [Architecture](../architecture/control-plane.md) page; an etcd snapshot is taken on the volume at
@@ -208,8 +214,8 @@ existing kubeconfig only needs its server URL updated.
 
 ## Reaching the admin dashboard over SSH
 
-_Added 2026-12-06. Built on the branch `phase-3/dashboard-endpoint`; not merged, and not in the
-deployed image._
+_Added 2026-12-06. Merged on 2026-12-07 as `99fd1a2` (PR #36) and in the deployed image since
+that day (deployment `3b54f47f`)._
 
 The control plane can serve the [Admin dashboard](../platform/admin-dashboard.md) page itself, on
 the container's loopback address. It has no Railway domain, and the TCP proxy does not carry it.
@@ -218,7 +224,7 @@ The page is reached with an SSH port forward.
 - **On by default.** No setting is needed, and `CP_DASHBOARD=false` turns it off. After a boot,
   the `dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that
   cannot start is a `WARNING` in the boot log, never a failed boot.
-- **The steps**, and what was tried of them on Railway, are under
+- **The steps**, and what was run of them on Railway on 2026-12-07, are under
   [From the control plane, over SSH](../platform/admin-dashboard.md#from-the-control-plane-over-ssh).
 - **The settings** and their defaults are in the table under
   [Endpoint settings](../platform/admin-dashboard.md#endpoint-settings).
