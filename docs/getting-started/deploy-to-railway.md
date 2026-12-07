@@ -37,7 +37,9 @@ configured, deliberately: Railway's check is HTTP against the service port, and 
 etcd, and a volume pins a service to one instance (**to confirm**; the service ran with one replica
 throughout). The restart policy can stay at Railway's default (`ON_FAILURE` with 10 retries, as the
 service's manifest showed); the
-supervisor exits when a component dies and relies on being restarted. A boot that fails its
+supervisor exits when a component dies and relies on being restarted (the one exception is the
+two admin dashboard processes, which are not components: the supervisor restarts them in place
+and keeps running, see [Reaching the admin dashboard over SSH](#reaching-the-admin-dashboard-over-ssh)). A boot that fails its
 configuration checks therefore restarts about every two seconds until the retry cap, and the
 deployment's status stays `SUCCESS` the whole time, because that status means the container
 started, not that the application is up: read the deploy log, not the status. A boot that fails in
@@ -207,39 +209,21 @@ existing kubeconfig only needs its server URL updated.
 ## Reaching the admin dashboard over SSH
 
 _Added 2026-12-06. Built on the branch `phase-3/dashboard-endpoint`; not merged, and not in the
-deployed image. The steps are the design. On Railway only the port forward itself was tried._
+deployed image._
 
 The control plane can serve the [Admin dashboard](../platform/admin-dashboard.md) page itself, on
-the container's loopback address, port 8096. It has no Railway domain, and the TCP proxy does not
-carry it: the proxy's application port is 6443, the Kubernetes API, and stays as it is. The page
-is reached with an SSH port forward:
+the container's loopback address. It has no Railway domain, and the TCP proxy does not carry it.
+The page is reached with an SSH port forward.
 
-```bash
-railway ssh config                                    # once: writes an OpenSSH Host block
-ssh -N -L 8096:127.0.0.1:8096 railway-control-plane   # leave it running
-# then open http://localhost:8096/ in a browser
-```
-
-`railway ssh config` names the `Host` block `railway-control-plane` by default, for the host
-`ssh.railway.com`, and needs a Railway SSH key registered with the account.
-
-**What was tried.** On 2026-12-06 a local forward through that `Host` block reached the API server
-port inside the running container (the API server answered HTTP 401), so Railway's SSH accepts a
-standard `ssh -L`. The page itself has not been opened this way: the deployed image has no
-dashboard yet.
-
-**Settings.** None is needed. The dashboard is on by default, and `CP_DASHBOARD=0` turns it off.
-The others are `CP_DASHBOARD_PORT` (8096), `CP_DASHBOARD_INTERVAL` (60 s, 10 at least),
-`CP_DASHBOARD_BIN` and `CP_DASHBOARD_SCRIPT`; the table is under
-[Endpoint settings](../platform/admin-dashboard.md#endpoint-settings). After a boot, the
-`dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that cannot
-start is a `WARNING` in the boot log, never a failed boot.
-
-**Who can read it.** Anyone who can SSH into the service. As noted under
-[The first deploy](#the-first-deploy-with-the-cli), SSH access to the service is already access to
-its secrets, so the page adds no privilege; it does show the clusters, namespaces and pod names of
-every user of the plane. The full statement is under
-[Residual risks](../platform/admin-dashboard.md#residual-risks).
+- **On by default.** No setting is needed, and `CP_DASHBOARD=false` turns it off. After a boot,
+  the `dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that
+  cannot start is a `WARNING` in the boot log, never a failed boot.
+- **The steps**, and what was tried of them on Railway, are under
+  [From the control plane, over SSH](../platform/admin-dashboard.md#from-the-control-plane-over-ssh).
+- **The settings** and their defaults are in the table under
+  [Endpoint settings](../platform/admin-dashboard.md#endpoint-settings).
+- **Who can read the page**, and what the endpoint does not protect against, is under
+  [Residual risks](../platform/admin-dashboard.md#residual-risks).
 
 ## Publishing it as a template
 

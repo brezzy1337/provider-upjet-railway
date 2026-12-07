@@ -52,8 +52,10 @@ by tag and commit, built from source in the image and by the harness.
 Two more processes are an extra, not components (built on 2026-12-06 on the branch
 `phase-3/dashboard-endpoint`; not merged, not deployed): `dashboard`, a web server on
 `127.0.0.1:8096` for the admin dashboard page, and `dashboard-generator`, a loop that rewrites
-that page. Neither can stop the plane (see
-[The admin dashboard endpoint](#the-admin-dashboard-endpoint)).
+that page. The exit of any supervised component tears the plane down: the supervisor stops the
+rest and exits, and Railway restarts the container. These two are the one exception. They are
+restartable and non-critical: when one exits, the supervisor logs a `WARNING`, starts it again in
+place and keeps running (see [The admin dashboard endpoint](#the-admin-dashboard-endpoint)).
 
 There are no kubelets and no scheduler because nothing here runs pods: providers reconcile objects
 straight into cloud APIs. That is also why providers and composition functions run as processes
@@ -230,7 +232,7 @@ variable is fixed, the same trade as `CP_ENCRYPTION_KEY`. The credentials Secret
 built from the value by a builtin `printf` piped into `kubectl create secret
 --from-file=credentials=/dev/stdin` and written with server-side apply, so the token is on no
 command line, in no file, and not duplicated into a last-applied-configuration annotation; the
-character check is what makes the hand-built JSON safe (the image has no `jq`); the set is
+character check is what makes the hand-built JSON safe (the supervisor does not depend on `jq`; the image carries it only for the dashboard script); the set is
 deliberately wider than any one token format (see
 [Authentication](../getting-started/authentication.md)). From the Secret the supervisor writes a
 legacy `ProviderConfig/default` and a namespaced `ClusterProviderConfig/default` for each provider
@@ -535,7 +537,7 @@ the result of the strip: `objects.kubernetes.crossplane.io CRD has no webhook co
 stripped by the supervisor; strategy None or empty)`. Crossplane's own CRDs go through `crossplane
 core init` and are not touched.
 
-**Step 11, the plane's own API.** Last of all, once every provider is up, the supervisor applies,
+**Step 11, the plane's own API.** Last of the components, once every provider is up, the supervisor applies,
 with server-side apply so a reboot re-asserts the same objects, every file under
 `CP_COMPOSITIONS_DIR` (default `${CP_HOME}/compositions`, filled in the image from the repository's
 `cluster/compositions/`; the harness points it at the checkout; set empty, the step is skipped and
@@ -952,35 +954,57 @@ log under `CP_LOG_DIR`:
 | Process | Command | Listens on |
 |---------|---------|------------|
 | `dashboard` | `CP_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CP_DASHBOARD_PORT}` and `--file` | `127.0.0.1:8096` (harness 18096), loopback only, not in the image's `EXPOSE` list |
-| `dashboard-generator` | a bash loop that runs `CP_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CP_DASHBOARD_INTERVAL` seconds (60; harness 10) with the internal kubeconfig | nothing |
+| `dashboard-generator` | a bash loop that runs `CP_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CP_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CP_DASHBOARD_RUN_TIMEOUT` | nothing |
 
 The page is `${CP_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
 ephemeral run directory and never on the volume. The image gains `jq`, which the script needs; the
-supervisor itself still does not depend on it.
+supervisor itself still does not depend on it. GNU `timeout`, which bounds one run, comes with the
+coreutils the image already had.
 
 **It differs from a component in three ways.**
 
-- **Nothing in the step is fatal.** A missing binary, script or `jq`, a port or interval that
-  cannot be used, or a port that is also one of the plane's, is a `WARNING`, and the
+- **Nothing in the step is fatal.** A missing binary, script, `jq` or `timeout`, a port, interval,
+  run timeout or restart delay that cannot be used, or a port that is also one of the plane's, is a `WARNING`, and the
   `control plane UP` banner's `dashboard:` line says `unavailable (...)`. Unlike the function port
   range, a clash costs the dashboard, not the boot.
 - **A death is not a teardown.** The supervise loop treats the two slots differently: where any
   other component's exit takes the container down, an exit of one of these two is a `WARNING` and
-  a restart in the same slot, 60 s later at first, doubling up to 3600 s while the process keeps
-  dying within ten minutes of its start.
+  a restart in the same slot, after `CP_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
+  3600 s while the process keeps dying within ten minutes of its start. `dashboard_revive` runs
+  on the 5 s supervise tick. On the tick that finds the death it kills the process group and the
+  session of the dead process (`dashboard_sweep`; the session with `pkill`, when present) and, for
+  the generator, empties the work directory. On the first tick after the delay it clears the
+  leftover temporary files and starts the process again.
 - **They are not in the component count.** Both are stopped at shutdown, first, because they
   started last. They are not in the count behind the recommended drain window and not in the
   GOMEMLIMIT table. That they stop at once is by construction (a web server with nothing to
   flush, a bash loop); it was not measured.
 
-**No credential on a command line.** The generator's arguments are the paths of the script, the
-internal kubeconfig and the page, and the interval. Its environment is the supervisor's, from
-which both provider tokens and the encryption key were removed before anything started.
+**No credential on a command line, and an emptied environment.** The generator's arguments are
+paths (the script, the internal admin kubeconfig, the page, the work directory) and numbers of
+seconds. It starts under `env -i` with only `PATH`, `HOME`, `KUBECTL`, `XDG_RUNTIME_DIR` and, when
+they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It still reads the plane with
+the internal admin kubeconfig, because the script has to read Secrets.
+
+**A work directory the supervisor owns.** `XDG_RUNTIME_DIR` points the script's private directory
+at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:
+`/dev/shm/control-plane-dashboard.XXXXXXXX` on tmpfs, or `${CP_RUN_DIR}/dashboard/work` when
+`/dev/shm` is not writable, with one log line that says so. A run that is killed cannot remove
+its own directory, so the loop and `dashboard_work_sweep` do it: after every run, when the
+generator is found dead, before its restart, and the whole directory at a clean shutdown.
+
+**One run under GNU `timeout`.** The loop runs the script as `timeout -k 10` with
+`CP_DASHBOARD_RUN_TIMEOUT`. `timeout` puts the run in a process group of its own, so the TERM the
+supervisor sends to the generator's group at shutdown does not reach it: the loop traps TERM,
+passes it on to the run in flight and exits.
 
 **What the harness proves** is in step 9 of
-[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): ten checks, the last
-of which kills the server and requires the supervisor, `provider-helm` and the API server to be
-unaffected. The restart after the back-off, the image and the SSH path on Railway are not proven.
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 18 checks, 14 that
+always run and 4 that read the supervisor's log. Eight are the endpoint as it stands, the last of
+which kills the server and requires the supervisor, `provider-helm` and the API server to be
+unaffected. Six, added in the fix round of PR #36, are the restart path, with a restart delay of
+2 s on the harness. What is and is not proven is listed once, under
+[What is proven for the endpoint](../platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
 
 ## Capacity: etcd quota, snapshots and memory
 

@@ -269,7 +269,9 @@ ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION
 
 # bash: the supervisor uses arrays and process substitution.
 # openssl: PKI bootstrap. curl: readiness probes. iproute2: address discovery.
-# coreutils: GNU base64/hostname semantics the supervisor relies on.
+# coreutils: GNU base64/hostname semantics the supervisor relies on, and GNU
+# timeout (-k, own process group) for the deadline on one admin dashboard run
+# (CP_DASHBOARD_RUN_TIMEOUT).
 # su-exec: start as root to own the volume, then drop to CP_RUN_UID (see
 # control-plane.sh, Step -2).
 # jq: the admin dashboard script (admin-dashboard.sh) needs it; the supervisor

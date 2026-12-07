@@ -306,13 +306,16 @@ plane, was built on a branch the same day and is not merged:
     for a web endpoint and chose the option without a public URL: the supervisor reruns the
     script on a timer and serves the page on the container's loopback address (port 8096), and
     the admin reaches it with an SSH port forward. No Railway domain, no login and no new
-    credential. On Railway only the port forward itself was tried (to the API server port). The
-    full statement is on the
+    credential. On Railway only the port forward itself was tried (to the API server port). What
+    is not proven is listed once, under
+    [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
+    The full statement is on the
     [Admin dashboard](platform/admin-dashboard.md#from-the-control-plane-over-ssh) page; the
     record is
     [Session 6](reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane)
-    of the 2026-12-06 report.
-  - **Next:** the review of that branch, the merge, the deploy of `main` to Railway, and then the
+    of the 2026-12-06 report, and the review and its fix round are in the
+    [2026-12-07 report](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36).
+  - **Next:** the re-review of the fix round of that branch's PR (#36), the merge, the deploy of `main` to Railway, and then the
     proof of the SSH path on Railway: the page opened through the port forward. Each of the
     merge and the deploy is the user's decision.
 

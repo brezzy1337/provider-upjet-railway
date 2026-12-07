@@ -178,12 +178,14 @@
 # supervisor serves the page on 127.0.0.1:18096 (CP_DASHBOARD_PORT), rewritten
 # every 10 s here (CP_DASHBOARD_INTERVAL) by hack/admin-dashboard.sh from the
 # repo (CP_DASHBOARD_SCRIPT). `verify` checks the endpoint right after the
-# script (dashboard_endpoint_probe; eight checks, plus two on the supervisor's
-# own log lines when `up` was started with stderr in a file, as in
+# script (dashboard_endpoint_probe; fourteen checks, plus four on the
+# supervisor's own log lines when `up` was started with stderr in a file, as in
 # `hack/native-cluster.sh up >FILE 2>&1`); step 9 of the same README says what
-# each asserts. The last one kills the server, which the supervisor restarts
-# 60 s later at first, doubling each time it is killed again within ten
-# minutes.
+# each asserts. The last ones kill the server twice and the generator once and
+# require the supervisor to bring each back: 2 s later at first here
+# (CP_DASHBOARD_RESTART_DELAY; the image default is 60), doubling each time one
+# dies again within ten minutes of its start. The dashboard needs jq, GNU
+# timeout and pkill on the host (procps; verify uses pgrep everywhere anyway).
 #
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
@@ -254,11 +256,17 @@ export CP_FUNCTION_PORT_BASE="${CP_FUNCTION_PORT_BASE:-19450}"
 # to it is what the next generator run executes; the server binary is
 # $BIN/dashboard (build), which is the supervisor's default under CP_BIN_DIR.
 # The interval is the supervisor's minimum, so verify waits seconds, not a
-# minute, for a page that shows what the probes just created. CP_DASHBOARD is
-# exported only when the caller set it (anything but 1 turns the dashboard off
-# in the supervisor; give verify the same value and it prints one SKIP line).
+# minute, for a page that shows what the probes just created. The restart
+# delay is 2 s (the supervisor's default is 60): verify kills the server and
+# the generator and waits for the supervisor to bring them back, and the delay
+# doubles for every death within ten minutes of a start, so a second verify
+# soon after the first waits 8 s and 16 s where the default would make it wait
+# four and eight minutes. CP_DASHBOARD is exported only when the caller set it
+# (anything but `true` turns the dashboard off in the supervisor, which
+# documents `false`; give verify the same value and it prints one SKIP line).
 export CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-18096}"
 export CP_DASHBOARD_INTERVAL="${CP_DASHBOARD_INTERVAL:-10}"
+export CP_DASHBOARD_RESTART_DELAY="${CP_DASHBOARD_RESTART_DELAY:-2}"
 export CP_DASHBOARD_SCRIPT="${CP_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}"
 [ -z "${CP_DASHBOARD+set}" ] || export CP_DASHBOARD
 # Mirror of the supervisor's defaults, for verify: the function list, and the
@@ -278,12 +286,18 @@ say() { printf '\n=== %s\n' "$*" >&2; }
 sup_pid() { pgrep -f '^bash [^ ]*cluster/images/control-plane/control-plane\.sh$' | head -1; }
 # The pids of this work directory's dashboard generator loops, one per line.
 # The generator is `bash -c <loop> dashboard-generator <script> <kubeconfig>
-# <page> <interval>` (control-plane.sh, dashboard_launch): no path under $BIN
-# is on its command line, so the pattern `down` finds everything else by does
-# not find it. Matched on its exact arguments, never by a pattern: the name in
-# the fourth and this plane's internal kubeconfig in the sixth, which also
-# keeps the generator of a plane in another NATIVE_WORK out. A command line
-# that cannot be read (the process is gone, or is not ours) is skipped.
+# <page> <interval> <run timeout> <work directory>` (control-plane.sh,
+# dashboard_launch): no path under $BIN is on its command line, so the pattern
+# `down` finds everything else by does not find it. Matched on its exact
+# arguments, never by a pattern: the name in the fourth and this plane's
+# internal kubeconfig in the sixth, which also keeps the generator of a plane
+# in another NATIVE_WORK out; whatever follows the sixth is not looked at, so
+# an argument the supervisor adds at the end changes nothing here. A command
+# line that cannot be read (the process is gone, or is not ours) is skipped.
+# The loop's own short-lived subshells (a command substitution, a background
+# job before it execs) carry the same command line and are listed too: `down`
+# wants them, and verify takes the one whose parent is the supervisor
+# (dashboard_generator_pid).
 dashboard_generator_pids() {
   local f p
   local -a a
@@ -293,6 +307,151 @@ dashboard_generator_pids() {
     [ "${a[3]:-}" = dashboard-generator ] && [ "${a[5]:-}" = "${HOME_DIR}/kubeconfig" ] || continue
     p="${f#/proc/}"; printf '%s\n' "${p%/cmdline}"
   done
+}
+# dashboard_generator_pid SUP: the generator the supervisor SUP started, or
+# nothing. The parent is what tells it from its own subshells and from a
+# generator orphaned by an earlier, killed supervisor.
+dashboard_generator_pid() {
+  local p pp
+  [ -n "${1:-}" ] || return 0
+  for p in $(dashboard_generator_pids); do
+    pp="$(awk '/^PPid:/{print $2}' "/proc/${p}/status" 2>/dev/null || true)"
+    if [ "$pp" = "$1" ]; then printf '%s\n' "$p"; return 0; fi
+  done
+}
+# dashboard_generator_workdir PID: the generator's work directory, its tenth
+# argument (the script's private directories, admin-dashboard.*, are made
+# there); nothing when the supervisor gave it none or it is not an absolute
+# path.
+dashboard_generator_workdir() {
+  local -a a=()
+  mapfile -d '' -t a 2>/dev/null <"/proc/${1:-0}/cmdline" || return 0
+  case "${a[9]:-}" in /[!/]*) printf '%s\n' "${a[9]%/}" ;; esac
+}
+# The pids of the runs of the dashboard script for this plane's served page,
+# one per line: GNU timeout and, under it, the script, each with `--kubeconfig
+# <this plane's kubeconfig>` and `--output <the served page>` on its command
+# line. timeout puts the run in a process group of its own, so neither the
+# generator's group nor the $BIN pattern reaches these two (the script's
+# kubectl children are under $BIN, its jq is not); `down` needs them when the
+# generator died without passing its TERM on. Exact arguments again; the run
+# verify makes by hand writes another --output and is not matched.
+dashboard_run_pids() {
+  local f p i kc out
+  local -a a
+  local page="${CP_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
+  for f in /proc/[0-9]*/cmdline; do
+    a=()
+    mapfile -d '' -t a 2>/dev/null <"$f" || continue
+    kc=0; out=0
+    for i in "${!a[@]}"; do
+      if [ "${a[$i]}" = --kubeconfig ] && [ "${a[$((i+1))]:-}" = "${HOME_DIR}/kubeconfig" ]; then kc=1; fi
+      if [ "${a[$i]}" = --output ] && [ "${a[$((i+1))]:-}" = "$page" ]; then out=1; fi
+    done
+    [ "$kc" = 1 ] && [ "$out" = 1 ] || continue
+    p="${f#/proc/}"; printf '%s\n' "${p%/cmdline}"
+  done
+}
+# dashboard_server_pid SUP: the supervisor's child running $BIN/dashboard, or
+# nothing. Never fails (pgrep's "no match" would trip errexit in a caller).
+dashboard_server_pid() { pgrep -P "${1:-0}" -f "^${NATIVE_WORK}/bin/dashboard " 2>/dev/null | head -1 || true; }
+# dashboard_server_back SUP OLDPID PORT: the supervisor has a dashboard server
+# again, another process than OLDPID, and /healthz answers 200 'ok'.
+dashboard_server_back() {
+  local p
+  p="$(dashboard_server_pid "$1")"
+  [ -n "$2" ] && [ -n "$p" ] && [ "$p" != "$2" ] || return 1
+  [ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$3/healthz")" = 200 ] || return 1
+  [ "$(curl -sS --max-time 5 "http://127.0.0.1:$3/healthz")" = ok ]
+}
+# dashboard_restart_delay SUPLOG NAME PID: the restart delay, in seconds, the
+# supervisor logged for the death of NAME (pid PID), or nothing. The last such
+# line: a log appended to across boots can hold the same pid twice.
+dashboard_restart_delay() {
+  [ -n "${1:-}" ] && [ -n "${3:-}" ] || return 0
+  grep -aE "WARNING: $2 \(pid $3\) exited with status [0-9]+ after [0-9]+s\. .* Restarting it in [0-9]+s; " "$1" 2>/dev/null \
+    | tail -n 1 | sed -E 's/.* Restarting it in ([0-9]+)s; .*/\1/' || true
+}
+# dashboard_restart_budget SUPLOG NAME PID: how many seconds verify waits for
+# the supervisor to restart NAME after PID was killed. 40 s covers the 5 s
+# supervise tick twice (one to find the death, one to act on the delay) and a
+# delay of up to 16 s, which is the second kill of a second verify. The delay
+# doubles with every death within ten minutes of a start, so later runs
+# outgrow that; when the supervisor's log can be read (SUPLOG not empty) the
+# delay it announced is awaited instead, plus 20 s, 300 s at most. The line is
+# written at the first tick after the death, hence the 12 s it is awaited.
+dashboard_restart_budget() {
+  local d="" t
+  if [ -n "${1:-}" ]; then
+    for t in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      d="$(dashboard_restart_delay "$1" "$2" "$3")"
+      [ -z "$d" ] || break
+      sleep 1
+    done
+  fi
+  [[ "$d" =~ ^[0-9]+$ ]] || d=0
+  d=$(( d + 20 )); [ "$d" -ge 40 ] || d=40; [ "$d" -le 300 ] || d=300
+  printf '%s' "$d"
+}
+# dashboard_server_killed_again SUP PID PORT SUPLOG KUBECTL KUBECONFIG: KILL
+# the server PID (the supervisor's child, by pid), wait for the supervisor to
+# start another one that answers /healthz, and require the supervisor to be
+# the same process and the API server to answer after that.
+dashboard_server_killed_again() {
+  local budget
+  [ -n "$1" ] && [ -n "$2" ] && [ "$(sup_pid)" = "$1" ] && [ "$(dashboard_server_pid "$1")" = "$2" ] || return 1
+  kill -KILL "$2" || return 1
+  budget="$(dashboard_restart_budget "$4" dashboard "$2")"
+  wait_until "$budget" dashboard_server_back "$1" "$2" "$3" || return 1
+  [ "$(sup_pid)" = "$1" ] || return 1
+  "$5" --kubeconfig "$6" get --raw=/readyz >/dev/null
+}
+# dashboard_generator_replaced SUP OLDPID: the supervisor has a generator
+# again, another process than OLDPID, and nothing is left in OLDPID's session
+# (the supervisor started it with setsid, so the session is the generator, its
+# sleep and a run in flight under timeout: the script, kubectl, jq).
+dashboard_generator_replaced() {
+  local p
+  p="$(dashboard_generator_pid "$1")"
+  [ -n "$p" ] && [ "$p" != "$2" ] || return 1
+  [ -z "$(pgrep -s "$2" 2>/dev/null || true)" ]
+}
+# dashboard_generator_killed SUP PID SUPLOG: KILL the generator PID (bash, by
+# pid: no trap runs, so its sleep or its run in flight is orphaned) and wait
+# for the supervisor to clear what it left and start another.
+dashboard_generator_killed() {
+  local budget
+  [ -n "$1" ] && [ -n "$2" ] && [ "$(dashboard_generator_pid "$1")" = "$2" ] || return 1
+  kill -KILL "$2" || return 1
+  budget="$(dashboard_restart_budget "$3" dashboard-generator "$2")"
+  wait_until "$budget" dashboard_generator_replaced "$1" "$2"
+}
+# dashboard_no_leftovers PAGEDIR [WORKDIR]: no temporary page or loop output
+# (.admin-dashboard.*) beside the page and, when the generator has a work
+# directory, no private directory of a run (admin-dashboard.*) in it. True
+# between two runs; during one both exist, so callers poll.
+dashboard_no_leftovers() {
+  local f
+  [ -d "$1" ] || return 1
+  for f in "$1"/.admin-dashboard.*; do [ ! -e "$f" ] || return 1; done
+  [ -n "${2:-}" ] || return 0
+  for f in "$2"/admin-dashboard.*; do [ ! -e "$f" ] || return 1; done
+}
+# dashboard_env_names PID: the names, one per line and never the values, of
+# the environment PID was exec'd with. /proc/<pid>/environ is that block as
+# exec left it; what bash exports to its own children later is not in it.
+dashboard_env_names() {
+  local e
+  while IFS= read -r -d '' e; do printf '%s\n' "${e%%=*}"; done 2>/dev/null <"/proc/${1:-0}/environ" || true
+}
+# What dashboard_launch may put in the generator's environment (env -i).
+DASHBOARD_ENV_ALLOWED='PATH|HOME|KUBECTL|ADMIN_DASHBOARD_REQUEST_TIMEOUT|GOMEMLIMIT|XDG_RUNTIME_DIR'
+# dashboard_env_ok NAMES: PATH, HOME and KUBECTL are there (so an environment
+# that could not be read does not pass) and no name is outside the allow-list.
+dashboard_env_ok() {
+  local n
+  for n in PATH HOME KUBECTL; do grep -qx "$n" <<<"$1" || return 1; done
+  ! grep -qvxE "${DASHBOARD_ENV_ALLOWED}" <<<"$1"
 }
 # etcd requires a client certificate from its own CA; verify borrows the
 # supervisor's identity from the state root's PKI.
@@ -2188,8 +2347,8 @@ workload_probe() {
   # timer, served on loopback by cmd/dashboard. Here and not in a section of
   # verify's own because the served page is asserted on a namespace the plane
   # holds Workloads in, and this is the last point at which it does (section 7
-  # deletes them). It ends by killing the dashboard server; nothing below
-  # needs it.
+  # deletes them). It kills the dashboard server and the generator and waits
+  # for the supervisor to restart them; nothing below needs either.
   dashboard_endpoint_probe "$ns" "$dash_marks"
 
   # 7. Deletion must cascade on its own: XRs -> Objects and Releases -> the
@@ -2230,39 +2389,57 @@ workload_probe() {
 # its teardown and verify does not call it on its own. MARKS is what kubeconfig
 # material looks like (the caller's dash_marks).
 #
-# Eight checks, guarded on the first (no server, one FAIL). Two more read the
-# supervisor's own log lines, the UP banner and the WARNING after the kill. The
+# Fourteen checks, guarded on the first (no server, one FAIL): eight on the
+# endpoint as it stands, then six on the restart path. Four more read the
+# supervisor's own log lines: the UP banner, the WARNING after the first kill,
+# the doubled delay after the second, and the WARNING for the generator. The
 # supervisor logs to its stderr and keeps no file, so they can be read only
 # when `up` was started with stderr in a regular file (/proc/<pid>/fd/2 then
-# opens it); otherwise the two are one SKIP line and what they would have
+# opens it); otherwise the four are one SKIP line and what they would have
 # shown is asserted on the processes alone. One SKIP line for everything when
-# jq is not on the host (the supervisor starts no dashboard without it) or
-# when verify was told CP_DASHBOARD is not 1.
+# jq or timeout is not on the host (the supervisor starts no dashboard without
+# them) or when verify was told CP_DASHBOARD is not `true`.
 #
-# The last check kills the server, so nothing after this probe may need it.
-# The supervisor restarts it 60 s later at first and doubles the delay each
-# time it dies again within ten minutes of its start; the first check waits
-# 90 s for /healthz so that a second verify shortly after the first still
-# finds it. The restart itself is not asserted. Runs inside verify (it uses
-# `check` and `fails`).
+# The restart path, in this order: the server is killed and must come back
+# (another pid, /healthz 200), is killed again and must come back again with
+# the API server still answering; the generator's exec-time environment holds
+# only the names of the supervisor's allow-list; the generator is killed and
+# must be replaced with nothing left in its session; the new one rewrites the
+# page; and between two runs no temporary file is left beside the page or in
+# the generator's work directory. The last two are run only when the generator
+# was replaced (its FAIL is the cause of theirs).
+#
+# The harness sets CP_DASHBOARD_RESTART_DELAY=2, and the supervisor doubles
+# the delay each time a process dies again within ten minutes of its start:
+# 2 s and 4 s for the server in a first verify, 8 s and 16 s in a second one
+# soon after. Each wait is 40 s, or the delay the supervisor logged plus 20 s
+# when that is longer and the log can be read (dashboard_restart_budget);
+# without the log a third verify within ten minutes outgrows the 40 s, and
+# `down` and `up` reset it. The probe leaves the server and the generator
+# running. Needs pgrep and pkill (procps) besides jq and GNU timeout. Runs
+# inside verify (it uses `check` and `fails`).
 dashboard_endpoint_probe() {
   local ns="$1" marks="$2"
   local port="${CP_DASHBOARD_PORT}" interval="${CP_DASHBOARD_INTERVAL}"
   local url="http://127.0.0.1:${CP_DASHBOARD_PORT}"
   local page="${CP_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
   local genlog="${CP_LOG_DIR}/dashboard-generator.log"
-  local what="admin dashboard endpoint on 127.0.0.1:${port}: /healthz, the served page and its headers, the 421, 405 and 404 refusals, the loopback-only listener, the refused 0.0.0.0 listen address, file modes, the generator log, and the plane surviving a killed server"
-  local sup="" suplog="" dash="" dpid="" port2 page_wait
-  if [ "${CP_DASHBOARD:-1}" != 1 ]; then
-    printf 'SKIP  %s (CP_DASHBOARD is not 1 for verify: the dashboard is turned off)\n' "$what"
+  local what="admin dashboard endpoint on 127.0.0.1:${port}: /healthz, the served page and its headers, the 421, 405 and 404 refusals, the loopback-only listener, the refused 0.0.0.0 listen address, file modes, the generator log, the plane surviving a killed server, and the restart of the server (twice) and of the generator with its environment and leftovers"
+  local sup="" suplog="" dash="" dpid="" dpid2="" gpid="" gpid2="" gwork="" genv="" budget d1 d2 port2 page_wait
+  if [ "${CP_DASHBOARD:-true}" != true ]; then
+    printf 'SKIP  %s (CP_DASHBOARD is not true for verify: the dashboard is turned off)\n' "$what"
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
     printf 'SKIP  %s (jq is not installed on this host; the supervisor starts no dashboard without it)\n' "$what"
     return 0
   fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    printf 'SKIP  %s (timeout is not installed on this host, GNU coreutils; the supervisor starts no dashboard without it)\n' "$what"
+    return 0
+  fi
 
-  check "admin dashboard server runs from \$BIN as a child of the supervisor with --listen 127.0.0.1:${port} and answers /healthz with 200 'ok' on loopback (awaited up to 90 s: a server killed by an earlier verify comes back after 60 s at first)" \
+  check "admin dashboard server runs from \$BIN as a child of the supervisor with --listen 127.0.0.1:${port} and answers /healthz with 200 'ok' on loopback (awaited up to 90 s: a server that an interrupted verify left killed comes back after its restart delay)" \
     wait_until 90 bash -c "$(declare -f sup_pid)"'
       sup=$(sup_pid); [ -n "$sup" ] || exit 1
       p=$(pgrep -P "$sup" -f "^$1/bin/dashboard " | head -1); [ -n "$p" ] || exit 1
@@ -2285,7 +2462,7 @@ dashboard_endpoint_probe() {
       l=$(grep -aE "\[control-plane\] +dashboard: " "$1" | tail -n 1); [ -n "$l" ] || exit 1
       printf "%s\n" "$l" | grep -qE " dashboard: +http://127\.0\.0\.1:$2 \(loopback only"' _ "$suplog" "$port"
   else
-    printf 'SKIP  supervisor log lines about the dashboard: the UP banner naming http://127.0.0.1:%s and the WARNING after the server is killed (the supervisor'"'"'s stderr is not a regular file verify can read; start the plane with: %s up >FILE 2>&1)\n' "$port" "$0"
+    printf 'SKIP  supervisor log lines about the dashboard: the UP banner naming http://127.0.0.1:%s, the WARNING after the server is killed, the doubled restart delay after it is killed again and the WARNING after the generator is killed (the supervisor'"'"'s stderr is not a regular file verify can read; start the plane with: %s up >FILE 2>&1)\n' "$port" "$0"
   fi
 
   dash="$(mktemp -d "${NATIVE_WORK}/dashboard-endpoint.XXXXXX")" || dash=""
@@ -2348,14 +2525,16 @@ dashboard_endpoint_probe() {
     [ -s "$3" ] || exit 1
     ! grep -qE "$4" "$1" "$3"' _ "$genlog" "$page" "$dash/page.body" "$marks"
 
-  # Last: the server's death must cost the dashboard and nothing else. The pid
-  # is the supervisor's own child running $BIN/dashboard, never a pattern
-  # kill. SIGKILL, so it is a death and not a clean stop. The supervise loop
-  # ticks every 5 s, so 12 s later it has seen the death at least once: a
-  # teardown would have taken the supervisor's pid or, first of the real
-  # components (they stop in reverse start order), provider-helm.
-  dpid="$(pgrep -P "${sup:-0}" -f "^${NATIVE_WORK}/bin/dashboard " | head -1 || true)"
-  check "killing the dashboard server (SIGKILL to the supervisor's child running \$BIN/dashboard) leaves the plane up 12 s later: the server is gone, the supervisor and provider-helm are the same processes as before and the API server answers /readyz (the restart, 60 s later at first, is not asserted)" bash -c "$(declare -f sup_pid)"'
+  # From here on: the restart path. First the server's death must cost the
+  # dashboard and nothing else. The pid is the supervisor's own child running
+  # $BIN/dashboard, never a pattern kill. SIGKILL, so it is a death and not a
+  # clean stop. The supervise loop ticks every 5 s, so 12 s later it has seen
+  # the death at least once: a teardown would have taken the supervisor's pid
+  # or, first of the real components (they stop in reverse start order),
+  # provider-helm. "Gone" is the killed pid; with the harness's 2 s restart
+  # delay its successor is usually there already.
+  dpid="$(dashboard_server_pid "$sup")"
+  check "killing the dashboard server (SIGKILL to the supervisor's child running \$BIN/dashboard) leaves the plane up 12 s later: the server is gone, the supervisor and provider-helm are the same processes as before and the API server answers /readyz (the restart is the next check)" bash -c "$(declare -f sup_pid)"'
     [ -n "$2" ] && [ -n "$3" ] && [ "$(sup_pid)" = "$3" ] || exit 1
     helm=$(pgrep -f "^$1/bin/provider-helm " | head -1); [ -n "$helm" ] || exit 1
     kill -KILL "$2" || exit 1
@@ -2367,6 +2546,73 @@ dashboard_endpoint_probe() {
   if [ -n "$suplog" ]; then
     check "supervisor logged the WARNING that dashboard (the killed pid) exited, that only the admin dashboard is affected and that the control plane keeps running (within 20 s of the kill check)" \
       wait_until 20 grep -qaE "WARNING: dashboard \(pid ${dpid:-none}\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running" "$suplog"
+  fi
+
+  # The restart of the killed server: a new child of the supervisor, in the
+  # same slot, answering on the same port.
+  budget="$(dashboard_restart_budget "$suplog" dashboard "$dpid")"
+  check "the supervisor restarts the killed dashboard server: another child running \$BIN/dashboard (not the killed pid) answers /healthz with 200 'ok' (awaited up to 40 s, or the restart delay the supervisor logged plus 20 s when that is longer, 300 s at most)" \
+    wait_until "$budget" dashboard_server_back "$sup" "$dpid" "$port"
+  [ "${_check_ok}" = 1 ] || printf 'the dashboard server did not come back within %s s; the delay is in the supervisor'"'"'s "WARNING: dashboard (pid %s) exited" line and doubles with every death within ten minutes of a start (CP_DASHBOARD_RESTART_DELAY=%s at first): %s down, then up, resets it\n' \
+    "$budget" "${dpid:-?}" "${CP_DASHBOARD_RESTART_DELAY}" "$0" >&2
+  # Again, at once: a death seconds after a start, which is the case the
+  # back-off is for (the second delay is twice the first), and the plane must
+  # not care this time either.
+  dpid2="$(dashboard_server_pid "$sup")"
+  [ "$dpid2" != "$dpid" ] || dpid2=""
+  check "killing the restarted dashboard server a second time (SIGKILL, by pid) brings a third one back on /healthz with 200 'ok' (same wait, the delay has doubled), with the supervisor the same process and the API server answering /readyz after it" \
+    dashboard_server_killed_again "$sup" "$dpid2" "$port" "$suplog" "$BIN/kubectl" "$KC"
+  if [ -n "$suplog" ]; then
+    d1="$(dashboard_restart_delay "$suplog" dashboard "$dpid")"
+    d2="$(dashboard_restart_delay "$suplog" dashboard "$dpid2")"
+    check "supervisor logged the WARNING for the second killed server with a restart delay twice the first one's (3600 s at most) and the hint that CP_DASHBOARD=false turns the dashboard off" bash -c '
+      [[ "$1" =~ ^[0-9]+$ ]] && [[ "$2" =~ ^[0-9]+$ ]] || exit 1
+      want=$(( $1 * 2 )); [ "$want" -le 3600 ] || want=3600
+      [ "$2" -eq "$want" ] || exit 1
+      grep -qaE "WARNING: dashboard \(pid $3\) exited with status [0-9]+ after [0-9]+s\. .* Restarting it in $2s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$4"' \
+      _ "$d1" "$d2" "${dpid2:-none}" "$suplog"
+  fi
+
+  # The generator. Its environment first, on the process as the supervisor
+  # started it: env -i with an allow-list, so nothing of the supervisor's
+  # environment (which can hold the admin token and whatever the platform
+  # injected) reaches the script, kubectl or jq. Names only, here and in the
+  # message below: no value leaves dashboard_env_names.
+  gpid="$(dashboard_generator_pid "$sup")"
+  genv="$(dashboard_env_names "${gpid:-0}")"
+  check "the dashboard generator (the supervisor's child, found by its arguments) was started with an environment of PATH, HOME and KUBECTL and nothing outside the allow-list (those three, XDG_RUNTIME_DIR, ADMIN_DASHBOARD_REQUEST_TIMEOUT, GOMEMLIMIT), read as names from /proc/<pid>/environ" \
+    dashboard_env_ok "$genv"
+  [ "${_check_ok}" = 1 ] || printf 'dashboard generator pid %s, environment variable names: %s\n' "${gpid:-not found}" "$(printf '%s' "$genv" | tr '\n' ' ')" >&2
+  # SIGKILL to the generator's bash: its TERM trap does not run, so the sleep
+  # or the run in flight (timeout, the script, kubectl, jq) is orphaned in the
+  # generator's session, and the supervisor has to clear that before it starts
+  # the next one (dashboard_sweep).
+  gwork="$(dashboard_generator_workdir "${gpid:-0}")"
+  check "killing the dashboard generator (SIGKILL to the supervisor's child, by pid) makes the supervisor start another one (not the killed pid) and leaves no process in the killed generator's session (awaited up to 40 s, or the restart delay the supervisor logged plus 20 s when that is longer, 300 s at most)" \
+    dashboard_generator_killed "$sup" "$gpid" "$suplog"
+  if [ "${_check_ok}" = 1 ]; then
+    # Newer than a file made now, with the new generator already running: a
+    # run of the killed generator cannot have written it (its session is
+    # empty), so the new one did. Its first run may be over already; the next
+    # starts one interval later.
+    gpid2="$(dashboard_generator_pid "$sup")"
+    : >"$dash/restarted"
+    page_wait=$(( interval * 3 + 30 ))
+    check "the restarted generator rewrites the served page: run/dashboard/index.html is newer than the restart (awaited up to ${page_wait} s) and still has mode 600" \
+      wait_until "$page_wait" bash -c '[ "$1" -nt "$2" ] && [ "$(stat -c %a "$1")" = 600 ]' _ "$page" "$dash/restarted"
+    # Between two runs: the loop removes them after every run, the supervisor
+    # before it starts a generator again. During a run they exist, hence the
+    # polling (a run takes seconds, the pause between two is the interval).
+    [ -n "$gwork" ] || gwork="$(dashboard_generator_workdir "${gpid2:-0}")"
+    check "after a run of the restarted generator no temporary file is left beside the page (.admin-dashboard.*) and no private directory of a run in the generator's work directory (admin-dashboard.*; awaited up to 30 s)" \
+      wait_until 30 dashboard_no_leftovers "${page%/*}" "$gwork"
+  else
+    printf 'the dashboard generator (pid %s) was not replaced; see the supervisor'"'"'s "WARNING: dashboard-generator (pid ...) exited" line and %s (pkill on the host? the supervisor clears the session with it). The checks of the rewritten page and of the leftovers were not run\n' \
+      "${gpid:-not found}" "$genlog" >&2
+  fi
+  if [ -n "$suplog" ]; then
+    check "supervisor logged the WARNING that dashboard-generator (the killed pid) exited, that only the admin dashboard is affected, the restart delay and the hint that CP_DASHBOARD=false turns the dashboard off (within 20 s of the kill check)" \
+      wait_until 20 grep -qaE "WARNING: dashboard-generator \(pid ${gpid:-none}\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running\. Restarting it in [0-9]+s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$suplog"
   fi
   rm -rf "$dash"
 }
@@ -2773,25 +3019,58 @@ down() {
   # killed supervisor it would go on running the script every interval against
   # a plane that is gone; it leads its own process group (the supervisor
   # starts it with setsid), so the group is signalled and the script, kubectl
-  # or sleep it is waiting on goes with it.
-  local pids gens g
+  # or sleep it is waiting on goes with it. A run of the script is not in that
+  # group either: GNU timeout gives it one of its own, and the generator's
+  # TERM trap passes the signal on, but a generator that was KILLed (or is,
+  # below) passes nothing, so the runs are found by their arguments as well
+  # (dashboard_run_pids) and signalled as a group where the pid leads one
+  # (timeout) and alone where it does not (the script).
+  #
+  # Everything is found by what it runs, at the moment of asking, never by a
+  # pid recorded earlier: a server or generator the supervisor restarted (a
+  # new pid, after verify killed the old one) is found like the first.
+  # Both passes ask again, and a last look after the KILL says what is still
+  # there instead of "stopped": `clean` must not remove the state under a
+  # process that is still running, and the next `up` would fail on its port.
+  local pids gens runs g w i left works=""
   pids="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)"
   gens="$(dashboard_generator_pids | tr '\n' ' ' || true)"
-  [ -n "${pids// /}${gens// /}" ] || { say "nothing running"; return 0; }
-  say "stopping: ${pids}${gens}"
+  runs="$(dashboard_run_pids | tr '\n' ' ' || true)"
+  [ -n "${pids// /}${gens// /}${runs// /}" ] || { say "nothing running"; return 0; }
+  say "stopping: ${pids}${gens}${runs}"
+  # The generator's work directory, while its command line can still be read:
+  # the supervisor removes it at a clean shutdown; one that was KILLed leaves
+  # it in /dev/shm, with the kubeconfig of a target cluster in it when a run
+  # was in flight. Only that shape is ever removed here (the fallback under
+  # the run directory goes with `clean`).
+  for g in $gens; do
+    w="$(dashboard_generator_workdir "$g")"
+    if [[ "$w" =~ ^/dev/shm/control-plane-dashboard\.[A-Za-z0-9]+$ ]]; then works="${works}${w} "; fi
+  done
   # shellcheck disable=SC2086
   kill -TERM $pids 2>/dev/null || true
-  for g in $gens; do kill -TERM -- "-$g" 2>/dev/null || kill -TERM "$g" 2>/dev/null || true; done
-  local i
+  for g in $gens $runs; do kill -TERM -- "-$g" 2>/dev/null || kill -TERM "$g" 2>/dev/null || true; done
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -f "${NATIVE_WORK}/bin/" >/dev/null 2>&1 || [ -n "$(dashboard_generator_pids)" ] || break
+    pgrep -f "${NATIVE_WORK}/bin/" >/dev/null 2>&1 || [ -n "$(dashboard_generator_pids)" ] || [ -n "$(dashboard_run_pids)" ] || break
     sleep 1
   done
   pids="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)"
   gens="$(dashboard_generator_pids | tr '\n' ' ' || true)"
+  runs="$(dashboard_run_pids | tr '\n' ' ' || true)"
   # shellcheck disable=SC2086
   [ -z "${pids// /}" ] || kill -KILL $pids 2>/dev/null || true
-  for g in $gens; do kill -KILL -- "-$g" 2>/dev/null || kill -KILL "$g" 2>/dev/null || true; done
+  for g in $gens $runs; do kill -KILL -- "-$g" 2>/dev/null || kill -KILL "$g" 2>/dev/null || true; done
+  # A KILL is not instant either; 5 s is far more than it takes.
+  for i in 1 2 3 4 5; do
+    left="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)$(dashboard_generator_pids | tr '\n' ' ' || true)$(dashboard_run_pids | tr '\n' ' ' || true)"
+    [ -n "${left// /}" ] || break
+    sleep 1
+  done
+  if [ -n "${left// /}" ]; then
+    echo "still running after KILL: ${left}(components under ${NATIVE_WORK}/bin, dashboard generators or runs of the dashboard script of this plane). They belong to another user or cannot be signalled from here; stop them as their owner (ps -o pid,user,args -p <pid>), then run: $0 down" >&2
+    return 1
+  fi
+  for w in $works; do rm -rf -- "$w" 2>/dev/null || true; done
   say "stopped"
 }
 
