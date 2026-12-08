@@ -34,6 +34,9 @@ import (
 )
 
 const (
+	// loopbackIPv4 is the loopback address the Host check accepts.
+	loopbackIPv4 = "127.0.0.1"
+
 	// maxPageBytes bounds what one request reads into memory.
 	maxPageBytes = 32 << 20
 	// pageCSP is no weaker than the meta tag the generator writes
@@ -183,7 +186,7 @@ func readPassword(path string) ([]byte, error) {
 // attacker's name to 127.0.0.1 still sends that name in Host, and is refused.
 func hostAllowed(host string) bool {
 	switch strings.ToLower(host) {
-	case "localhost", "127.0.0.1", "[::1]":
+	case "localhost", loopbackIPv4, "[::1]":
 		return true
 	}
 	h, port, err := net.SplitHostPort(host)
@@ -194,7 +197,7 @@ func hostAllowed(host string) bool {
 		return false
 	}
 	h = strings.ToLower(h)
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	return h == "localhost" || h == loopbackIPv4 || h == "::1"
 }
 
 // publicHostAllowed matches the Host header against the configured DNS names,
