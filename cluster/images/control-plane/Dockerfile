@@ -4,7 +4,9 @@
 # composition functions + provider-upjet-railway + provider-upjet-digitalocean +
 # provider-kubernetes + provider-helm, supervised in one container, plus the
 # admin dashboard (hack/admin-dashboard.sh regenerated on a timer and served by
-# cmd/dashboard on the container's loopback only).
+# cmd/dashboard on the container's loopback, or with Basic auth on the opt-in
+# public listener when CP_DASHBOARD_PUBLIC is on and a Railway domain targets
+# CP_DASHBOARD_PUBLIC_PORT).
 #
 # FULLY SELF-CONTAINED. The build context is nothing but this git tree, and
 # every binary is compiled or fetched inside the image, so Railway (or any
@@ -310,9 +312,9 @@ COPY --from=provider-build    /out/provider   /usr/local/bin/provider
 COPY --from=functions-build   /out/           /usr/local/bin/
 COPY --from=providers-build   /out/bin/       /usr/local/bin/
 COPY cluster/images/control-plane/control-plane.sh /usr/local/bin/control-plane.sh
-# The admin dashboard (control-plane.sh, start_dashboard): the loopback web
-# server and the script that writes the page it serves. The supervisor finds
-# them as CP_BIN_DIR/dashboard and CP_BIN_DIR/admin-dashboard.sh.
+# The admin dashboard (control-plane.sh, start_dashboard): the web server and
+# the script that writes the page it serves. The supervisor finds them as
+# CP_BIN_DIR/dashboard and CP_BIN_DIR/admin-dashboard.sh.
 COPY --from=provider-build    /out/dashboard  /usr/local/bin/dashboard
 COPY hack/admin-dashboard.sh                  /usr/local/bin/admin-dashboard.sh
 
@@ -361,9 +363,12 @@ RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_S
 # 9444), which its v1.5.0 binary binds on all interfaces with no way to turn it
 # off; nothing routes to it and it is deliberately not exposed (control-plane.sh,
 # start_provider_helm).
-# The admin dashboard (CP_DASHBOARD_PORT, 8096) is deliberately not exposed
-# either: it listens on 127.0.0.1 only, has no login of its own, and is reached
-# through a port forward into the container, never through a Railway domain.
+# The admin dashboard's loopback listener (CP_DASHBOARD_PORT, 8096) is
+# deliberately not exposed either: it listens on 127.0.0.1 only and is reached
+# through a port forward into the container. Its optional public listener
+# (CP_DASHBOARD_PUBLIC=true, CP_DASHBOARD_PUBLIC_PORT 8097) needs no EXPOSE
+# line: a Railway domain targets a port inside the container and terminates
+# TLS at its edge, which is why that listener serves plain HTTP behind it.
 EXPOSE 6443 8080 8081 8090
 
 ENTRYPOINT ["/usr/local/bin/control-plane.sh"]

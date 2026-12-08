@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-07._
+_Last updated 2026-12-08._
 
 ## End goal
 
@@ -286,11 +286,13 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     once with one real DOKS cluster (two `Running` pod rows); no failure reason seen against a
     real failing cluster.** Its form
     was decided by the user on 2026-12-06: a generated static page, written by the script
-    `hack/admin-dashboard.sh` from the plane's admin kubeconfig, with no second Railway service,
-    no login, no new credential and no deploy of its own. A live service is deferred until someone
-    other than the admin needs it, because the credential it would hold reads cluster-admin
-    kubeconfigs. Not decided: per-cluster metrics. How to run it, what the page shows, the
-    security notes and what is and is not proven are on the
+    `hack/admin-dashboard.sh` from the plane's admin kubeconfig, with no second Railway service
+    and no deploy of its own. It was unauthenticated, with no new credential, until 2026-12-07, when the
+    owner added a public URL behind one shared password
+    ([Public URL](platform/admin-dashboard.md#public-url)). A live service for other people is
+    deferred until someone other than the admin needs it, because the credential it would hold
+    reads cluster-admin kubeconfigs. Not decided: per-cluster metrics. How to run it, what the
+    page shows, the security notes and what is and is not proven are on the
     [Admin dashboard](platform/admin-dashboard.md) page; the records are in the 2026-12-06 report
     ([Session 3](reports/2026-12-06.md#session-3-2026-12-06-admin-dashboard-script),
     [Session 4](reports/2026-12-06.md#session-4-2026-12-06-deploy-of-main-and-read-back)).
@@ -308,23 +310,33 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     2 SKIP with the fake tokens), and the page fetched from the live plane through the SSH port
     forward on 2026-12-07, when that plane was empty (the empty page); not shown with a real
     target cluster.** The user asked
-    for a web endpoint and chose the option without a public URL: the supervisor reruns the
-    script on a timer and serves the page on the container's loopback address (port 8096), and
-    the admin reaches it with an SSH port forward. No Railway domain, no login and no new
-    credential. What is and is not proven is listed once, under
+    for a web endpoint and first chose the option without a public address: the supervisor reruns
+    the script on a timer and serves the page on the container's loopback address (port 8096), and
+    the admin reaches it with an SSH port forward. On 2026-12-07 the owner reversed that half of
+    the decision: the same server also gets a public Railway URL behind HTTP Basic auth (user
+    `admin`, one password set as a service variable, TLS terminated at Railway's edge), on a
+    second listener. That public listener is built on the branch of
+    [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), in review (fix round 1
+    on 2026-12-08), not deployed and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
+    proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the
-    [Admin dashboard](platform/admin-dashboard.md#from-the-control-plane-over-ssh) page; the
-    record of the build is
+    [Admin dashboard](platform/admin-dashboard.md#from-the-control-plane-over-ssh) page, with the
+    public listener under [Public URL](platform/admin-dashboard.md#public-url); the record of the
+    build is
     [Session 6](reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane)
     of the 2026-12-06 report, and the 2026-12-07 report has the review and its fix round
-    ([Session 1](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36)) and
-    the merge, the deploy and the SSH proof
-    ([Session 2](reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36)).
-  - **Next:** two decisions of the owner, and a live check when the owner says so. The decisions:
-    whether the generator gets a read-only identity, and whether the generator becomes a Go
-    program or the script moves out of `hack/`. The live check: the in-plane dashboard with one
-    real cluster in `sfo3`.
+    ([Session 1](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36)), the
+    merge, the deploy and the SSH proof
+    ([Session 2](reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36)),
+    and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard));
+    the review and fix round of PR #38 are in the
+    [2026-12-08 report](reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
+  - **Next:** the public URL (PR #38, in review) built but not deployed: an image build, a deploy and a browser sign-in
+    wait for the owner's yes. Two decisions of the owner remain: whether the generator gets a
+    read-only identity, and whether the generator becomes a Go program or the script moves out of
+    `hack/`. A live check of the in-plane dashboard with one real cluster in `sfo3` also waits for
+    the owner.
 
 ### Phase 4: more clouds
 
