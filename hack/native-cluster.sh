@@ -297,7 +297,8 @@ export RAILWAY_PUBLIC_DOMAIN="${RAILWAY_PUBLIC_DOMAIN:-control-plane.test}"
 # removes it. A CP_DASHBOARD_PASSWORD the caller exported wins and no file is
 # written.
 HARNESS_DASHBOARD_PASSWORD_FILE="${HOME_DIR}/dashboard-harness.password"
-harness_dashboard_password() { # MODE: new (up) or read (verify)
+# harness_dashboard_password MODE: new (up) or read (verify).
+harness_dashboard_password() {
   [ -z "${CP_DASHBOARD_PASSWORD:-}" ] || { export CP_DASHBOARD_PASSWORD; return 0; }
   [ "${CP_DASHBOARD_PUBLIC}" = true ] || return 0
   if [ "$1" = new ]; then
@@ -2722,18 +2723,19 @@ dashboard_endpoint_probe() {
     # value (the one Railway's edge appends; nothing is in front of the
     # listener here, so it is the one curl sends), a made-up address that
     # differs per run, so every other check (keyed on 127.0.0.1) is unaffected
-    # and a second verify soon after does not start inside a lockout. The right
-    # password ends the lockout, so nothing is left locked afterwards.
+    # and a second verify soon after does not start inside a lockout (the kill
+    # checks that follow restart the server, which also empties the in-memory
+    # table).
     local pubxff="203.0.113.$(( RANDOM % 254 + 1 ))"
-    check "ten password failures from one client (X-Forwarded-For ${pubxff}) answer 401 and the eleventh 429, the right password still answers 200 during the lockout and ends it (the next wrong one is 401 again), and /healthz from 127.0.0.1 answers 200 throughout" bash -c '
+    check "ten password failures from one client (X-Forwarded-For ${pubxff}) answer 401, then that client gets 429 for a wrong password and for the right one alike, while the right password from 127.0.0.1 and /healthz still answer 200" bash -c '
       code() { curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" -H "X-Forwarded-For: $5" "$2/"; }
       for i in 1 2 3 4 5 6 7 8 9 10; do
         [ "$(printf "user = \"admin:wrong-%s\"\n" "$i" | code "$@")" = 401 ] || exit 1
       done
       [ "$(printf "user = \"admin:wrong-11\"\n" | code "$@")" = 429 ] || exit 1
       [ "$(curl -sS --max-time 5 -H "Host: $1" -o /dev/null -w "%{http_code}" "$2/healthz")" = 200 ] || exit 1
-      [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | code "$@")" = 200 ] || exit 1
-      [ "$(printf "user = \"admin:wrong-12\"\n" | code "$@")" = 401 ]' _ "$pubhost" "$puburl" "$dash" "$pubpwfile" "$pubxff"
+      [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | code "$@")" = 429 ] || exit 1
+      [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" "$2/")" = 200 ]' _ "$pubhost" "$puburl" "$dash" "$pubpwfile" "$pubxff"
   else
     printf 'SKIP  the dashboard public listener (CP_DASHBOARD_PUBLIC, RAILWAY_PUBLIC_DOMAIN and CP_DASHBOARD_PASSWORD must all be set for verify to exercise it; the harness sets them)\n'
   fi

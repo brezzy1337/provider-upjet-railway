@@ -211,8 +211,8 @@ unset _dup
 # always on and is reached with a port forward into the container: the page has
 # no login of its own, so it is never published directly, and the binary
 # refuses any --listen address that is not loopback. CP_DASHBOARD_PUBLIC opts in
-# to a second listener on 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, published through a
-# Railway domain with HTTP Basic auth (user admin, CP_DASHBOARD_PASSWORD) and
+# to a second listener on CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT
+# (0.0.0.0 in the image), published through a Railway domain with HTTP Basic auth (user admin, CP_DASHBOARD_PASSWORD) and
 # TLS terminated at Railway's edge; with it off (the default), the dashboard is
 # loopback only, as before. When it is true but the domain or the password is
 # missing or wrong, only the public listener is off and the loopback one keeps
@@ -240,7 +240,7 @@ CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-8097}"
 # the local network; the public listener is still exercised end to end through
 # loopback.
 CP_DASHBOARD_PUBLIC_BIND="${CP_DASHBOARD_PUBLIC_BIND:-0.0.0.0}"
-# The public listener's Basic auth password for user admin: 16 characters at
+# The public listener's Basic auth password for user admin: 16 bytes at
 # least, no control characters. It has no default here; it comes from
 # CP_DASHBOARD_PASSWORD in the environment (a Railway service variable). It is
 # never logged and never put on a command line: main() takes it out of the
@@ -2104,7 +2104,7 @@ apply_compositions() {
 #                        127.0.0.1:CP_DASHBOARD_PORT (GET / and GET /healthz;
 #                        503 until the page exists) and, when
 #                        CP_DASHBOARD_PUBLIC is on, a second listener on
-#                        0.0.0.0:CP_DASHBOARD_PUBLIC_PORT behind Basic auth
+#                        CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT behind Basic auth
 #                        (--public-listen, --public-host, --password-file);
 #   dashboard-generator  a bash loop that runs CP_DASHBOARD_SCRIPT every
 #                        CP_DASHBOARD_INTERVAL seconds with the in-container
@@ -2195,7 +2195,7 @@ DASHBOARD_DIR="${CP_RUN_DIR}/dashboard"
 DASHBOARD_PAGE="${DASHBOARD_DIR}/index.html"
 DASHBOARD_WORK=""
 # Extra arguments for the server when the public listener is on (--public-listen
-# 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, --public-host RAILWAY_PUBLIC_DOMAIN,
+# CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT, --public-host RAILWAY_PUBLIC_DOMAIN,
 # --password-file ${DASHBOARD_DIR}/dashboard.password); empty otherwise, so
 # dashboard_launch appends nothing. Set by start_dashboard and kept for the
 # restarts dashboard_revive does.
@@ -2537,6 +2537,9 @@ dashboard_revive() {
   unset "PIDS[${last}]" "NAMES[${last}]"
 }
 
+# dashboard_public_host_valid NAME: true only for a plain DNS name, the shape
+# the server accepts for --public-host (labels of letters, digits and inner
+# hyphens, 63 bytes each, 253 in all, and not a dotted quad).
 dashboard_public_host_valid() {
   local host="$1" label
   local -a labels=()
@@ -2582,7 +2585,7 @@ start_dashboard() {
   local dashboard_password="${DASHBOARD_PASSWORD:-}"
   # The server counts bytes (len), not characters: count the same way here, so
   # a multibyte password the server would refuse cannot pass this check and
-  # then fail the server's startup (LC_ALL=C makes ${#} count bytes).
+  # then fail the server's startup (wc -c counts bytes, as the server does).
   local dashboard_password_bytes=0
   if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
     missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"

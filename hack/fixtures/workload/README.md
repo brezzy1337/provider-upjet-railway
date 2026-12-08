@@ -464,16 +464,15 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       has mode 600.
    14. The lockout: ten password failures from one client key (the last `X-Forwarded-For`
       value, the one Railway's edge appends; here a made-up `203.0.113.<n>` that differs per
-      run) answer 401, the eleventh failure answers 429, `/healthz` from 127.0.0.1 still answers
-      200, the right password still answers 200 during the lockout (a lockout must not keep the
-      owner out) and ends it, and the next wrong password is 401 again. Run last among the
-      public checks; the made-up key keeps every other check unaffected.
+      run) answer 401; that client then gets 429 for a wrong password and for the right one
+      alike (a correct guess cannot be told apart during the lockout), while `/healthz` and the
+      right password from 127.0.0.1 still answer 200. Run last among the public checks; the
+      made-up key keeps every other check unaffected.
    15. Resilience. `verify` takes the pid of the supervisor's child running
       `.work/native/bin/dashboard` (never a pattern kill), sends it SIGKILL, waits 12 s (the
       supervise loop ticks every 5 s) and requires: that pid is gone, the supervisor is the same
       process, `provider-helm` is the same process (it is the first real component a teardown
       would stop) and the API server answers `/readyz`.
-
    16. The restart. The supervisor has a child running `.work/native/bin/dashboard` again, with
       another pid than the killed one, and `GET /healthz` answers 200 with `ok`. Awaited up to
       40 s: the supervisor finds the death at its next 5 s tick and starts the server again at

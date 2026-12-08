@@ -236,8 +236,10 @@ const (
 
 // throttle is a best-effort lockout for the public listener. It never affects
 // /healthz and it is not the real defence: the long password is. It keys
-// clients by clientKey. A request with the right password is never refused by
-// it, so a lockout cannot keep the owner out.
+// clients by clientKey. A locked client gets 429 whatever it sends, the right
+// password included, so guessing stops for the lockout; the key is the address
+// Railway's edge appends, which a client cannot choose, so a stranger cannot
+// lock someone else's address out.
 type throttle struct {
 	now func() time.Time
 
@@ -497,10 +499,15 @@ func (h *handler) authorized(w http.ResponseWriter, r *http.Request) bool {
 
 // authorize checks the credentials and updates the lockout state. Missing and
 // wrong credentials share one result so the refusal cannot tell them apart.
-// The right credentials always pass, even from a locked-out client: the lockout
-// only slows guessing, and must not let a stranger lock the owner out.
+// A locked-out client is refused before its credentials are looked at, so a
+// correct guess cannot be told from a wrong one during the lockout, and
+// refusals during it are not counted (the lockout does not extend itself).
 func (h *handler) authorize(r *http.Request) authResult {
 	key := clientKey(r)
+	if h.throttle != nil && h.throttle.locked(key) {
+		h.logOnce("locked", "refused a request from %q while it is locked out after repeated failed authentication", key)
+		return authLocked
+	}
 	user, pass, ok := r.BasicAuth()
 	if ok {
 		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(h.user)) == 1
@@ -512,14 +519,9 @@ func (h *handler) authorize(r *http.Request) authResult {
 			return authOK
 		}
 	}
-	if h.throttle == nil {
-		return authDenied
+	if h.throttle != nil {
+		h.throttle.fail(key)
 	}
-	if h.throttle.locked(key) {
-		h.logOnce("locked", "refused a request from %q while it is locked out after repeated failed authentication", key)
-		return authLocked
-	}
-	h.throttle.fail(key)
 	return authDenied
 }
 

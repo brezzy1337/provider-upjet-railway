@@ -455,8 +455,8 @@ log names the variable. A public listener value that cannot be used costs the pu
 alone. The loopback listen
 address is not a setting. It is always `127.0.0.1`, and the server binary refuses to start it on
 anything that is not a loopback IP literal (exit status 2), a host name such as `localhost`
-included. Exit status 2 is only for a refused loopback configuration, and exit status 1 only for a
-loopback listener or server failure. The public listener binds `CP_DASHBOARD_PUBLIC_BIND`
+included. Exit status 2 is only for a refused loopback configuration or a usage error, and exit
+status 1 only for a loopback listener or server failure. The public listener binds `CP_DASHBOARD_PUBLIC_BIND`
 (`0.0.0.0` by default) on `CP_DASHBOARD_PUBLIC_PORT`, and its host names come from
 `RAILWAY_PUBLIC_DOMAIN` ([Public URL](#public-url)). A refused public flag, or a public port the
 server cannot bind, is logged and the server runs with the loopback listener alone.
@@ -568,8 +568,8 @@ control character, and no value echoed in an error); the lockout after ten failu
 during it, its expiry, and the reset by a success; and the refusal of a malformed public
 configuration. These tests are part of this PR; they are not a live proof. The fix round of
 PR #38 on 2026-12-08 changed and added tests: `TestPublicThrottleLocksOutClient` now asserts that
-a locked-out client still gets 429 for a wrong or missing password while the right password
-answers 200 and ends the lockout; `TestThrottleExpiredLockoutStartsAFreshWindow`,
+a locked-out client gets 429 for a wrong, a missing and the right password alike, another client
+is unaffected, and the right password answers 200 once the lockout has expired; `TestThrottleExpiredLockoutStartsAFreshWindow`,
 `TestThrottleEvictsUnlockedEntriesFirst` and `TestClientKey` (the last `X-Forwarded-For` value)
 are new; `TestBadPublicConfigurationKeepsLoopback` replaces
 `TestRunRefusesBadPublicConfiguration` (a refused public flag keeps the loopback configuration);
@@ -626,8 +626,8 @@ and a foreign Host gets 421 even on `/healthz`; `GET /` without credentials gets
 body, and `admin` with the password 200 with the page, the CSP and HSTS; the password is in no
 argv and in no component's environment, and the supervisor's file has mode 600; ten failures from
 one client key (a made-up last `X-Forwarded-For` value that differs per run) answer 401 and the
-eleventh 429, `/healthz` still answers, the right password still answers 200 during the lockout
-and ends it, and the next wrong password is 401 again; and the UP banner names the public URL.
+client then gets 429 for a wrong and for the right password alike, while `/healthz` and the right
+password from 127.0.0.1 still answer 200; and the UP banner names the public URL.
 The supervisor's `WARNING` paths (a missing or invalid `RAILWAY_PUBLIC_DOMAIN`, a missing, short
 or malformed password, a bad `CP_DASHBOARD_PUBLIC_PORT` or `CP_DASHBOARD_PUBLIC_BIND`) are not
 exercised by the harness, which always sets valid values; the removal of the password file at
@@ -748,8 +748,8 @@ is not a plain IP literal and port, a host that is not a plain DNS name, or a pa
 cannot be read or is too short. It logs the refusal and serves on the loopback listener alone. A
 public port that cannot be bound, or a public listener that stops, is logged the same way and
 never ends the process, so the supervisor's restart backoff never takes the SSH path down for a
-public-side fault. Only a refused loopback configuration (exit status 2) or a loopback listener
-or server failure (exit status 1) ends the server.
+public-side fault. Only a refused loopback configuration or a usage error (exit status 2) or a
+loopback listener or server failure (exit status 1) ends the server.
 
 **The password.** The supervisor reads `CP_DASHBOARD_PASSWORD` in `main()` and removes it from the
 environment before any component starts, the same path the provider tokens take. Just before the
@@ -769,8 +769,10 @@ password. A missing password and a wrong password get the same 401 and the same
 time.
 
 **The lockout.** After ten failed attempts from one client within ten minutes, the client gets 429
-for a wrong or missing password for five minutes; `/healthz` is exempt. The right password is
-never refused by the lockout, and it clears it, so a stranger cannot lock the owner out. A failure
+for every request but `/healthz` for five minutes, the right password included, so a correct
+guess cannot be told from a wrong one during the lockout; refusals during it are not counted. A
+success resets the client's count. Other clients are unaffected: the key is an address the client
+cannot choose (below), so a stranger cannot lock someone else's address out. A failure
 after a lockout has expired starts a fresh ten-minute window. The client key is the last
 `X-Forwarded-For` value when present, otherwise the remote address: the last value is the one
 Railway's edge appends, assuming exactly one trusted proxy hop in front of the listener; earlier
@@ -820,13 +822,14 @@ Kubernetes API's TCP proxy on 6443 is unaffected. The full deploy sequence is un
 - **The throttle is best-effort.** It keys a client on the last `X-Forwarded-For` value, which
   assumes exactly one trusted proxy hop (Railway's edge) in front of the listener; a request that
   reaches the port without passing the edge, from the project's private network, can set that
-  value itself. It is held in memory, so it resets with the container. The right password is never
-  refused by it, so it cannot lock the owner out. It slows guessing; the long password is what
-  makes it impractical.
+  value itself. It is held in memory, so it resets with the container. It caps one client at ten
+  guesses per lockout period; the long password is what makes guessing impractical. Someone who
+  shares the owner's public address (the same NAT) can lock the owner out for five minutes at a
+  time; the SSH port forward still works then.
 - **No cap on concurrent connections.** The server limits each connection with its read, header,
   write and idle timeouts, but not the number of connections open at once. A client that opens
   many connections is bounded by those timeouts and by the container's resources only.
-- **TLS ends at Railway's edge.** The container speaks HTTP on `0.0.0.0:CP_DASHBOARD_PUBLIC_PORT`,
+- **TLS ends at Railway's edge.** The container speaks HTTP on `CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image),
   so anything in the project's Railway private network can reach the login prompt. It cannot read
   the page without the password.
 - **The password must be a sealed variable.** Sealed, it cannot be read back from Railway's UI,

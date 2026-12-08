@@ -1036,13 +1036,13 @@ or `127.0.0.1` (`dashboard_public_problem` checks both). A bad public value, or 
 `RAILWAY_PUBLIC_DOMAIN` that is not a valid DNS name, turns off the public listener alone, with a
 `WARNING`; the loopback listener keeps serving. The server isolates the two the same way: a
 refused public flag or a public port it cannot bind is logged and it serves on loopback alone;
-exit status 2 is only for a refused loopback configuration and 1 only for a loopback listener or
-server failure, so the supervisor's restart backoff never takes the SSH path down for a
+exit status 2 is only for a refused loopback configuration or a usage error and 1 only for a
+loopback listener or server failure, so the supervisor's restart backoff never takes the SSH path down for a
 public-side fault. The public listener checks the `Host` against `RAILWAY_PUBLIC_DOMAIN` first
 (421 otherwise, `/healthz` included), answers `/healthz` without auth, and requires HTTP Basic
 auth (`admin` and the password) on every other path. Missing and wrong credentials share one 401;
-ten failures from one client in ten minutes give 429 for wrong or missing credentials for five
-minutes, with `/healthz` exempt, while the right password always passes and clears the lockout.
+ten failures from one client in ten minutes give 429 for five minutes for everything but
+`/healthz`, the right password included, so a correct guess is not visible during the lockout.
 The client key is the last `X-Forwarded-For` value, the one Railway's edge appends (one trusted
 proxy hop assumed), or else the remote address; the throttle is best-effort, and there is no cap
 on concurrent connections beyond the server's timeouts. Every public response carries HSTS. A

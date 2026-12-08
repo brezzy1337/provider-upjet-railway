@@ -503,10 +503,24 @@ func TestPublicThrottleLocksOutClient(t *testing.T) {
 		t.Errorf("/healthz during the lockout = %d, want 200", rec.Code)
 	}
 
-	// The right password is never refused by the lockout, and it clears it.
-	owner := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
-	if owner.Code != http.StatusOK {
-		t.Fatalf("correct credentials during the lockout: status = %d, want 200", owner.Code)
+	// A correct guess during the lockout looks like any other: 429.
+	if rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("correct credentials during the lockout: status = %d, want 429", rec.Code)
+	}
+	// Another client is unaffected.
+	other := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+	other.Host = publicHost
+	other.RemoteAddr = "192.0.2.200:1234"
+	other.SetBasicAuth(authUser, testPassword)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, other)
+	if rec.Code != http.StatusOK {
+		t.Errorf("another client during the lockout: status = %d, want 200", rec.Code)
+	}
+
+	now = now.Add(lockoutDuration + time.Second)
+	if rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword); rec.Code != http.StatusOK {
+		t.Fatalf("after the lockout expired: status = %d, want 200", rec.Code)
 	}
 	if rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, "wrong password"); rec.Code != http.StatusUnauthorized {
 		t.Errorf("after a successful reset: status = %d, want 401", rec.Code)
