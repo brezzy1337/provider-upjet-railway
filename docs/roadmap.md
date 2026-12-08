@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-07._
+_Last updated 2026-12-08._
 
 ## End goal
 
@@ -315,8 +315,9 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     the admin reaches it with an SSH port forward. On 2026-12-07 the owner reversed that half of
     the decision: the same server also gets a public Railway URL behind HTTP Basic auth (user
     `admin`, one password set as a service variable, TLS terminated at Railway's edge), on a
-    second listener. That public listener is built on the branch of this PR, not deployed and not
-    proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
+    second listener. That public listener is built on the branch of
+    [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), in review (fix round 1
+    on 2026-12-08), not deployed and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
     proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the
@@ -328,8 +329,10 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     ([Session 1](reports/2026-12-07.md#session-1-2026-12-07-review-and-fix-round-of-pr-36)), the
     merge, the deploy and the SSH proof
     ([Session 2](reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36)),
-    and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard)).
-  - **Next:** the public URL built but not deployed: an image build, a deploy and a browser sign-in
+    and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard));
+    the review and fix round of PR #38 are in the
+    [2026-12-08 report](reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
+  - **Next:** the public URL (PR #38, in review) built but not deployed: an image build, a deploy and a browser sign-in
     wait for the owner's yes. Two decisions of the owner remain: whether the generator gets a
     read-only identity, and whether the generator becomes a Go program or the script moves out of
     `hack/`. A live check of the in-plane dashboard with one real cluster in `sfo3` also waits for

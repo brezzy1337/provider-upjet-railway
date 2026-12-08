@@ -84,9 +84,10 @@
 # webhook on all interfaces at CP_PROVIDER_HELM_WEBHOOK_PORT (19444 here, 9444
 # in the image); nothing routes to it, and the provider CRDs go in with their
 # conversion stanza stripped. `verify` asserts that this port is the only
-# non-loopback listener of the whole plane's new processes, apart from the
-# dashboard's public listener, which the harness turns on deliberately
-# (CP_DASHBOARD_PUBLIC=true, 18097, behind the fake password).
+# non-loopback listener of the whole plane's new processes. The dashboard's
+# public listener, which the harness turns on deliberately, is not one either:
+# the harness binds it on loopback (CP_DASHBOARD_PUBLIC=true,
+# 127.0.0.1:18097, behind a random per-run password).
 #
 # KubernetesCluster round trip: `verify` applies hack/fixtures/kubernetescluster
 # (one XR `probe`, spec.provider digitalocean) against the plane's own XRD and
@@ -180,9 +181,10 @@
 # supervisor serves the page on 127.0.0.1:18096 (CP_DASHBOARD_PORT), rewritten
 # every 10 s here (CP_DASHBOARD_INTERVAL) by hack/admin-dashboard.sh from the
 # repo (CP_DASHBOARD_SCRIPT). It also starts the opt-in public listener the
-# harness turns on: 0.0.0.0:18097 (CP_DASHBOARD_PUBLIC_PORT) behind HTTP Basic
-# auth for user admin, Host-checked against RAILWAY_PUBLIC_DOMAIN
-# (control-plane.test here) and passworded with a fake CP_DASHBOARD_PASSWORD.
+# harness turns on: 127.0.0.1:18097 (CP_DASHBOARD_PUBLIC_BIND and
+# CP_DASHBOARD_PUBLIC_PORT; the image binds 0.0.0.0) behind HTTP Basic auth for
+# user admin, Host-checked against RAILWAY_PUBLIC_DOMAIN (control-plane.test
+# here) and passworded with a random per-run CP_DASHBOARD_PASSWORD.
 # `verify` checks both endpoints right after the script
 # (dashboard_endpoint_probe; twenty-one checks, plus four on the supervisor's
 # own log lines when `up` was started with stderr in a file, as in
@@ -278,16 +280,41 @@ export CP_DASHBOARD_RESTART_DELAY="${CP_DASHBOARD_RESTART_DELAY:-2}"
 export CP_DASHBOARD_SCRIPT="${CP_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}"
 [ -z "${CP_DASHBOARD+set}" ] || export CP_DASHBOARD
 # The public listener is on in the harness, so the standard boot proves it:
-# 18097 on all interfaces, the Host allow-list a plain DNS test name, and a
-# fake password (as fake as the tokens; a real one is 16 characters at least,
-# this one is 35). The supervisor takes CP_DASHBOARD_PASSWORD out of the
-# environment before any component starts and moves it into a mode 600 file;
-# no check ever puts it on a command line (the password is read from a file
-# under $dash, and curl takes its credentials on stdin).
+# 18097 bound on loopback only (CP_DASHBOARD_PUBLIC_BIND; the image binds
+# 0.0.0.0 for Railway's edge), so an `up` on a shared host never shows the page
+# to the local network, and the Host allow-list a plain DNS test name. The
+# password is random per `up` (harness_dashboard_password), never a value in
+# the repo. The supervisor takes CP_DASHBOARD_PASSWORD out of the environment
+# before any component starts and moves it into a mode 600 file; no check ever
+# puts it on a command line (the password is read from a file under $dash, and
+# curl takes its credentials on stdin).
 export CP_DASHBOARD_PUBLIC="${CP_DASHBOARD_PUBLIC:-true}"
 export CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-18097}"
+export CP_DASHBOARD_PUBLIC_BIND="${CP_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
 export RAILWAY_PUBLIC_DOMAIN="${RAILWAY_PUBLIC_DOMAIN:-control-plane.test}"
-export CP_DASHBOARD_PASSWORD="${CP_DASHBOARD_PASSWORD:-fake_dashboard_password-for-harness}"
+# up and verify are separate processes, so the per-run password lives in a mode
+# 600 file under $HOME_DIR: `up` writes a fresh one, `verify` reads it, `down`
+# removes it. A CP_DASHBOARD_PASSWORD the caller exported wins and no file is
+# written.
+HARNESS_DASHBOARD_PASSWORD_FILE="${HOME_DIR}/dashboard-harness.password"
+harness_dashboard_password() { # MODE: new (up) or read (verify)
+  [ -z "${CP_DASHBOARD_PASSWORD:-}" ] || { export CP_DASHBOARD_PASSWORD; return 0; }
+  [ "${CP_DASHBOARD_PUBLIC}" = true ] || return 0
+  if [ "$1" = new ]; then
+    mkdir -p "${HOME_DIR}"
+    # The file is made mode 600 while still empty, before the value goes in
+    # (an explicit chmod, not only umask). 96 random bytes in base64 hold far
+    # more than 32 alphanumerics, and head reads a finite input, so nothing in
+    # the pipe dies of SIGPIPE under pipefail.
+    ( umask 077; rm -f -- "${HARNESS_DASHBOARD_PASSWORD_FILE}"
+      : > "${HARNESS_DASHBOARD_PASSWORD_FILE}" && chmod 600 "${HARNESS_DASHBOARD_PASSWORD_FILE}"
+      head -c 96 /dev/urandom | base64 -w0 | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32 | tr -d '\n' >> "${HARNESS_DASHBOARD_PASSWORD_FILE}" )
+    [ "$(wc -c < "${HARNESS_DASHBOARD_PASSWORD_FILE}")" -eq 32 ] || { echo "could not generate the dashboard harness password" >&2; return 1; }
+  fi
+  [ -s "${HARNESS_DASHBOARD_PASSWORD_FILE}" ] || return 0
+  CP_DASHBOARD_PASSWORD="$(cat "${HARNESS_DASHBOARD_PASSWORD_FILE}")"
+  export CP_DASHBOARD_PASSWORD
+}
 # Mirror of the supervisor's defaults, for verify: the function list, and the
 # port of the function at index i (0-based) in that list.
 functions_list() { printf '%s' "${CP_FUNCTIONS-function-go-templating function-auto-ready}"; }
@@ -2473,13 +2500,13 @@ workload_probe() {
 # its teardown and verify does not call it on its own. MARKS is what kubeconfig
 # material looks like (the caller's dash_marks).
 #
-# Twenty-five checks, guarded on the first (no server, one FAIL): eight on the
+# Twenty-one checks, guarded on the first (no server, one FAIL): seven on the
 # loopback endpoint as it stands, seven on the public listener (on in the
-# harness: CP_DASHBOARD_PUBLIC=true, 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, Host
-# checked against RAILWAY_PUBLIC_DOMAIN, /healthz without auth, the page behind
-# Basic auth for user admin, the fake CP_DASHBOARD_PASSWORD never on a command
-# line or in a component's environment, and the per-client lockout), then six
-# on the restart path. Four more read the supervisor's own log lines: the UP
+# harness: CP_DASHBOARD_PUBLIC=true, CP_DASHBOARD_PUBLIC_BIND:
+# CP_DASHBOARD_PUBLIC_PORT, Host checked against RAILWAY_PUBLIC_DOMAIN,
+# /healthz without auth, the page behind Basic auth for user admin, the per-run
+# CP_DASHBOARD_PASSWORD never on a command line or in a component's
+# environment, and the per-client lockout), then seven on the restart path. Four more read the supervisor's own log lines: the UP
 # banner (with the public URL when the public listener is on), the WARNING
 # after the first kill, the doubled delay after the second, and the WARNING for
 # the generator (with the line that the sweep stopped leftover processes, when
@@ -2635,13 +2662,13 @@ dashboard_endpoint_probe() {
     ! grep -qE "$4" "$1" "$3"' _ "$genlog" "$page" "$dash/page.body" "$marks"
 
   # The public listener (CP_DASHBOARD_PUBLIC=true in the harness):
-  # 0.0.0.0:CP_DASHBOARD_PUBLIC_PORT, the Host header checked against
+  # CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT, the Host header checked against
   # RAILWAY_PUBLIC_DOMAIN, /healthz without auth, everything else behind Basic
-  # auth for user admin. The password is a fake harness value; it is written to
+  # auth for user admin. The password is the harness's per-run value; it is written to
   # a mode 600 file under $dash and never appears on a command line (curl takes
   # its credentials on stdin via -K -, and the file is the pattern file for
   # the grep that must not find it).
-  local pubport="${CP_DASHBOARD_PUBLIC_PORT:-18097}"
+  local pubport="${CP_DASHBOARD_PUBLIC_PORT:-18097}" pubbind="${CP_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
   local pubhost="${RAILWAY_PUBLIC_DOMAIN:-}"
   local puburl="http://127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT:-18097}"
   local pubpass="${page%/*}/dashboard.password" pubpwfile="${dash}/public.password" pubdash=0
@@ -2649,9 +2676,9 @@ dashboard_endpoint_probe() {
     if ( umask 077; printf '%s' "${CP_DASHBOARD_PASSWORD}" > "${pubpwfile}" ); then pubdash=1; fi
   fi
   if [ "${pubdash}" = 1 ]; then
-    check "the dashboard's public listener is bound on 0.0.0.0:${pubport} (ss -ltn, netstat -ltn without ss)" bash -c '
+    check "the dashboard's public listener is bound on ${pubbind}:${pubport} and nowhere else on that port (ss -ltn, netstat -ltn without ss)" bash -c '
       l=$({ ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null; } | awk "{print \$4}" | grep -E "[:.]$1\$") || exit 1
-      printf "%s\n" "$l" | grep -qE "^(0\.0\.0\.0|\*|\[::\]|::):$1$"' _ "$pubport"
+      [ "$l" = "$2:$1" ]' _ "$pubport" "$pubbind"
     check "GET /healthz on the public listener with Host ${pubhost} answers 200 'ok' without a password" bash -c '
       [ "$(curl -sS --max-time 5 -H "Host: $1" -o /dev/null -w "%{http_code}" "$2/healthz")" = 200 ] || exit 1
       [ "$(curl -sS --max-time 5 -H "Host: $1" "$2/healthz")" = ok ]' _ "$pubhost" "$puburl"
@@ -2691,17 +2718,22 @@ dashboard_endpoint_probe() {
         tr "\0" "\n" < "/proc/$q/environ" | grep -q "^CP_DASHBOARD_PASSWORD=" && exit 1
       done
       exit 0' _ "${NATIVE_WORK}" "$pubpass" "$pubpwfile"
-    # Last among the public checks: it locks one client out for five minutes.
-    # The client key is the first X-Forwarded-For value, so a made-up address
-    # keeps every other check (keyed on 127.0.0.1) unaffected.
-    check "ten password failures from one client (X-Forwarded-For 203.0.113.9) answer 401 and the eleventh 429 even with the right password, while /healthz from 127.0.0.1 still answers 200" bash -c '
+    # Last among the public checks. The client key is the last X-Forwarded-For
+    # value (the one Railway's edge appends; nothing is in front of the
+    # listener here, so it is the one curl sends), a made-up address that
+    # differs per run, so every other check (keyed on 127.0.0.1) is unaffected
+    # and a second verify soon after does not start inside a lockout. The right
+    # password ends the lockout, so nothing is left locked afterwards.
+    local pubxff="203.0.113.$(( RANDOM % 254 + 1 ))"
+    check "ten password failures from one client (X-Forwarded-For ${pubxff}) answer 401 and the eleventh 429, the right password still answers 200 during the lockout and ends it (the next wrong one is 401 again), and /healthz from 127.0.0.1 answers 200 throughout" bash -c '
+      code() { curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" -H "X-Forwarded-For: $5" "$2/"; }
       for i in 1 2 3 4 5 6 7 8 9 10; do
-        printf "user = \"admin:wrong-%s\"\n" "$i" | curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" -H "X-Forwarded-For: 203.0.113.9" "$2/" > "$3/c"
-        [ "$(cat "$3/c")" = 401 ] || exit 1
+        [ "$(printf "user = \"admin:wrong-%s\"\n" "$i" | code "$@")" = 401 ] || exit 1
       done
-      printf "user = \"admin:%s\"\n" "$(cat "$4")" | curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" -H "X-Forwarded-For: 203.0.113.9" "$2/" > "$3/l"
-      [ "$(cat "$3/l")" = 429 ] || exit 1
-      [ "$(curl -sS --max-time 5 -H "Host: $1" -o /dev/null -w "%{http_code}" "$2/healthz")" = 200 ]' _ "$pubhost" "$puburl" "$dash" "$pubpwfile"
+      [ "$(printf "user = \"admin:wrong-11\"\n" | code "$@")" = 429 ] || exit 1
+      [ "$(curl -sS --max-time 5 -H "Host: $1" -o /dev/null -w "%{http_code}" "$2/healthz")" = 200 ] || exit 1
+      [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | code "$@")" = 200 ] || exit 1
+      [ "$(printf "user = \"admin:wrong-12\"\n" | code "$@")" = 401 ]' _ "$pubhost" "$puburl" "$dash" "$pubpwfile" "$pubxff"
   else
     printf 'SKIP  the dashboard public listener (CP_DASHBOARD_PUBLIC, RAILWAY_PUBLIC_DOMAIN and CP_DASHBOARD_PASSWORD must all be set for verify to exercise it; the harness sets them)\n'
   fi
@@ -3236,6 +3268,7 @@ down() {
   # there instead of "stopped": `clean` must not remove the state under a
   # process that is still running, and the next `up` would fail on its port.
   local pids gens runs g w i left works=""
+  rm -f -- "${HARNESS_DASHBOARD_PASSWORD_FILE}"
   pids="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)"
   gens="$(dashboard_generator_pids | tr '\n' ' ' || true)"
   runs="$(dashboard_run_pids | tr '\n' ' ' || true)"
@@ -3285,8 +3318,8 @@ clean() {
 
 case "${1:-up}" in
   build)  build ;;
-  up)     up ;;
-  verify) verify ;;
+  up)     harness_dashboard_password new; up ;;
+  verify) harness_dashboard_password read; verify ;;
   down)   down ;;
   clean)  clean ;;
   *) echo "usage: $0 {build|up|verify|down|clean}" >&2; exit 1 ;;

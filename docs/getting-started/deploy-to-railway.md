@@ -1,6 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
+_Last updated 2026-12-08 (the public URL runbook: seal `CP_DASHBOARD_PASSWORD`, the fourth and
+optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
+that 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
 path to its page run, and the public URL added to the runbook); before that 2026-12-06 (the section on reaching the admin dashboard
 over SSH added); before that 2026-12-05 (the `DIGITALOCEAN_TOKEN` scopes corrected after the first live cluster,
 the live service's drain window set to 100 s, `main` `5d26702` deployed and then `main` `9153a8d`
@@ -14,7 +16,9 @@ date it was checked in Railway's documentation, unless marked **to confirm**._
 
 The control plane is one Railway service built from this repository's Dockerfile, with one volume
 and one TCP proxy. Everything the service needs to know about its network, Railway tells it; the
-only secrets a person supplies are three, plus three ordinary settings.
+only secrets a person supplies are three, plus three ordinary settings. A fourth secret,
+`CP_DASHBOARD_PASSWORD`, is optional and needed only with `CP_DASHBOARD_PUBLIC=true` (see
+[Reaching the admin dashboard over a public URL](#reaching-the-admin-dashboard-over-a-public-url)).
 
 ## What the service needs
 
@@ -111,7 +115,7 @@ Two things seen on the first deploy: a variable edited or deleted, by the dashbo
 not redeploy the service by itself (`railway service redeploy --yes` reuses the built image and
 takes about a minute to a running container), and a `railway ssh` shell receives every service
 variable, sealed ones included, in its environment, so SSH access to the service is access to all
-three secrets.
+three secrets (four with `CP_DASHBOARD_PASSWORD`).
 
 Deploy the working tree from a clean, committed checkout, so the deployed code is a known commit
 (the build compiles Crossplane, the provider and the patched Terraform provider from source; the
@@ -240,7 +244,8 @@ change that documents it: the public listener is not built into an image, not de
 proven live._
 
 The public listener adds a second, opt-in listener to the same `dashboard` binary. It binds
-`0.0.0.0:CP_DASHBOARD_PUBLIC_PORT` and serves the page only for the `Host` in
+`CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image; leave
+`CP_DASHBOARD_PUBLIC_BIND` unset on Railway, the edge needs all interfaces) and serves the page only for the `Host` in
 `RAILWAY_PUBLIC_DOMAIN`, behind HTTP Basic auth with the user `admin` and one password. Railway
 terminates TLS at its edge and forwards plain HTTP to the container. The full statement of how it
 works, its settings and its security notes is under
@@ -256,10 +261,17 @@ works, its settings and its security notes is under
    In the Railway dashboard it is the service's Settings, then Networking. The domain targets
    exactly one port, so the Kubernetes API's TCP proxy on 6443 is unaffected.
 2. Set `CP_DASHBOARD_PUBLIC=true` as a service variable.
-3. Set `CP_DASHBOARD_PASSWORD` to a value from `openssl rand -base64 24`. Set this one in the
-   Railway dashboard, not with `railway variable set`: the CLI would leave the value in the shell
-   history. The value must be at least 16 characters with no control characters.
-4. Deploy, then open `https://<domain>/` and sign in as `admin`.
+3. Generate the password locally with `openssl rand -base64 24` (32 characters) and paste it into
+   the Railway dashboard as `CP_DASHBOARD_PASSWORD` (service, Variables, add). Never pass it on a
+   command line to `railway variables` or `railway variable set`: the value would land in the
+   process list and the shell history. The value must be at least 16 bytes with no control
+   characters.
+4. **Seal** `CP_DASHBOARD_PASSWORD` in the Railway dashboard (the variable's menu, Seal). A sealed
+   variable is write-only: Railway never shows its value again, in the UI, the API or the CLI, and
+   the container still receives it. Confirm the variable shows as sealed before deploying. If it
+   was ever saved unsealed, even briefly, treat the value as exposed and rotate it: set a new
+   value from `openssl rand -base64 24`, seal it, and redeploy.
+5. Deploy, then open `https://<domain>/` and sign in as `admin`.
 
 Changing the domain later changes `RAILWAY_PUBLIC_DOMAIN`, which the container reads at boot, so it
 needs a redeploy. A domain that is added, changed or removed also means the public listener's Host
@@ -267,9 +279,10 @@ allow-list changes with it. Rotation of the password needs a redeploy too: the s
 password once at startup, and the supervisor writes it from the service variable just before the
 server starts.
 
-If `CP_DASHBOARD_PUBLIC` is `true` but the domain or the password is missing or unusable, the
-public listener stays off with one `WARNING` in the boot log, and the loopback listener keeps
-serving. The `dashboard:` line of the `control plane UP` banner says whether the public URL is on
+If `CP_DASHBOARD_PUBLIC` is `true` but the domain or the password is missing or unusable, or
+`CP_DASHBOARD_PUBLIC_PORT` or `CP_DASHBOARD_PUBLIC_BIND` is invalid, the public listener stays off
+with one `WARNING` in the boot log, and the loopback listener keeps serving. The same holds when
+the public port cannot be bound at run time: only the public listener is lost. The `dashboard:` line of the `control plane UP` banner says whether the public URL is on
 (see [Where to look](../platform/admin-dashboard.md#how-the-endpoint-works)).
 
 ## Publishing it as a template

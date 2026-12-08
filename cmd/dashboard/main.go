@@ -236,8 +236,8 @@ const (
 
 // throttle is a best-effort lockout for the public listener. It never affects
 // /healthz and it is not the real defence: the long password is. It keys
-// clients by the first X-Forwarded-For value when present (Railway's edge sets
-// it) and otherwise by the RemoteAddr IP.
+// clients by clientKey. A request with the right password is never refused by
+// it, so a lockout cannot keep the owner out.
 type throttle struct {
 	now func() time.Time
 
@@ -267,7 +267,8 @@ func (t *throttle) fail(key string) {
 	defer t.mu.Unlock()
 	now := t.now()
 	e, ok := t.clients[key]
-	if !ok || now.Sub(e.windowStart) >= failureWindow {
+	expired := ok && !e.lockedUntil.IsZero() && !now.Before(e.lockedUntil)
+	if !ok || expired || now.Sub(e.windowStart) >= failureWindow {
 		e = &clientAttempts{windowStart: now}
 		t.clients[key] = e
 	}
@@ -278,16 +279,29 @@ func (t *throttle) fail(key string) {
 	if len(t.clients) > maxThrottleEntries {
 		t.pruneLocked(now)
 		for len(t.clients) > maxThrottleEntries {
-			var oldestKey string
-			var oldest time.Time
-			for key, client := range t.clients {
-				if oldestKey == "" || client.windowStart.Before(oldest) {
-					oldestKey, oldest = key, client.windowStart
-				}
-			}
-			delete(t.clients, oldestKey)
+			delete(t.clients, t.evictionCandidate(now))
 		}
 	}
+}
+
+// evictionCandidate picks the entry to drop when the map is full: the oldest
+// one that is not locked out, and only when every entry is locked, the oldest
+// lockout. Flooding the map with new keys therefore cannot clear a lockout
+// while unlocked entries remain. The caller holds t.mu.
+func (t *throttle) evictionCandidate(now time.Time) string {
+	var key string
+	var oldest time.Time
+	locked := true
+	for k, e := range t.clients {
+		isLocked := now.Before(e.lockedUntil)
+		better := key == "" ||
+			(locked && !isLocked) ||
+			(locked == isLocked && e.windowStart.Before(oldest))
+		if better {
+			key, oldest, locked = k, e.windowStart, isLocked
+		}
+	}
+	return key
 }
 
 func (t *throttle) reset(key string) {
@@ -306,13 +320,18 @@ func (t *throttle) pruneLocked(now time.Time) {
 	}
 }
 
-// clientKey identifies the caller for throttling.
+// clientKey identifies the caller for throttling: the last X-Forwarded-For
+// value when present, else the RemoteAddr IP. The last value is the one the
+// proxy in front of the listener appended (Railway's edge, one trusted hop);
+// earlier values come from the client and could be rotated to dodge a lockout
+// or set to someone else's address. Every X-Forwarded-For line counts, in order.
 func clientKey(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			xff = xff[:i]
+	if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
+		last := lines[len(lines)-1]
+		if i := strings.LastIndexByte(last, ','); i >= 0 {
+			last = last[i+1:]
 		}
-		if key := strings.TrimSpace(xff); key != "" {
+		if key := strings.TrimSpace(last); key != "" {
 			return key
 		}
 	}
@@ -478,12 +497,10 @@ func (h *handler) authorized(w http.ResponseWriter, r *http.Request) bool {
 
 // authorize checks the credentials and updates the lockout state. Missing and
 // wrong credentials share one result so the refusal cannot tell them apart.
+// The right credentials always pass, even from a locked-out client: the lockout
+// only slows guessing, and must not let a stranger lock the owner out.
 func (h *handler) authorize(r *http.Request) authResult {
 	key := clientKey(r)
-	if h.throttle != nil && h.throttle.locked(key) {
-		h.logOnce("locked", "refused a request from %q while it is locked out after repeated failed authentication", key)
-		return authLocked
-	}
 	user, pass, ok := r.BasicAuth()
 	if ok {
 		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(h.user)) == 1
@@ -495,9 +512,14 @@ func (h *handler) authorize(r *http.Request) authResult {
 			return authOK
 		}
 	}
-	if h.throttle != nil {
-		h.throttle.fail(key)
+	if h.throttle == nil {
+		return authDenied
 	}
+	if h.throttle.locked(key) {
+		h.logOnce("locked", "refused a request from %q while it is locked out after repeated failed authentication", key)
+		return authLocked
+	}
+	h.throttle.fail(key)
 	return authDenied
 }
 
@@ -576,43 +598,47 @@ func loadConfig(args []string) *config {
 	}
 	cfg := &config{file: *file, listen: *listen}
 	if *publicListen != "" && !configurePublic(cfg, *publicListen, *publicHost, *passwordFile) {
-		return nil
+		logger.Print("the public listener stays off; the loopback listener serves alone")
 	}
 	return cfg
 }
 
 // configurePublic validates the public flags and fills cfg. It reports whether
-// the configuration was accepted.
+// the configuration was accepted; a refusal leaves cfg without a public
+// listener and never stops the loopback one.
 func configurePublic(cfg *config, listen, host, passwordFile string) bool {
 	if err := validatePublicListen(listen); err != nil {
-		logger.Printf("refusing to start: %v", err)
+		logger.Printf("public listener refused: %v", err)
 		return false
 	}
 	if host == "" {
-		logger.Print("refusing to start: --public-host is required with --public-listen")
+		logger.Print("public listener refused: --public-host is required with --public-listen")
 		return false
 	}
 	hosts, err := validatePublicHost(host)
 	if err != nil {
-		logger.Printf("refusing to start: %v", err)
+		logger.Printf("public listener refused: %v", err)
 		return false
 	}
 	if passwordFile == "" {
-		logger.Print("refusing to start: --password-file is required with --public-listen")
+		logger.Print("public listener refused: --password-file is required with --public-listen")
 		return false
 	}
 	password, err := readPassword(passwordFile)
 	if err != nil {
-		logger.Printf("refusing to start: %v", err)
+		logger.Printf("public listener refused: %v", err)
 		return false
 	}
 	cfg.publicAddr, cfg.publicHosts, cfg.password = listen, hosts, password
 	return true
 }
 
-// serve opens both listeners and serves until a signal or a server failure. It
-// returns the process exit code: 0 after a signal, 1 when a listener or the
-// server fails.
+// serve opens both listeners and serves until a signal or a loopback failure.
+// It returns the process exit code: 0 after a signal, 1 when the loopback
+// listener or its server fails. The public listener never ends the process: a
+// bind or serve failure there is logged and the loopback listener carries on,
+// so the supervisor's restart backoff never takes the SSH path down for a
+// public-side fault.
 func serve(ctx context.Context, cfg *config) int {
 	loopLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.listen)
 	if err != nil {
@@ -623,27 +649,28 @@ func serve(ctx context.Context, cfg *config) int {
 	listeners := []net.Listener{loopLn}
 	logger.Printf("serving %s on http://%s", cfg.file, loopLn.Addr())
 
-	if cfg.publicAddr != "" {
-		publicLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.publicAddr)
-		if err != nil {
-			logger.Printf("cannot listen on %s: %v", cfg.publicAddr, err)
-			_ = loopLn.Close()
-			return 1
-		}
-		servers = append(servers, newServer(newPublicHandler(cfg.file, cfg.publicHosts, cfg.password)))
-		listeners = append(listeners, publicLn)
-		logger.Printf("serving %s on http://%s for %s (HTTP Basic auth, user %q)", cfg.file, publicLn.Addr(), strings.Join(cfg.publicHosts, ","), authUser)
+	if srv, ln := listenPublic(ctx, cfg); srv != nil {
+		servers = append(servers, srv)
+		listeners = append(listeners, ln)
 	}
 
-	// Either listener failing is fatal for the process: the supervisor
-	// restarts it without stopping the rest of the plane.
-	failed := make(chan error, len(servers))
-	for i := range servers {
-		go func(srv *http.Server, ln net.Listener) { failed <- srv.Serve(ln) }(servers[i], listeners[i])
+	// Only the loopback server (index 0) failing ends the process; the
+	// supervisor restarts it without stopping the rest of the plane.
+	failed := make(chan error, 1)
+	go func() { failed <- servers[0].Serve(listeners[0]) }()
+	for i := 1; i < len(servers); i++ {
+		go func(srv *http.Server, ln net.Listener) {
+			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+				logger.Printf("public listener stopped: %v; the loopback listener keeps serving", err)
+			}
+		}(servers[i], listeners[i])
 	}
 	select {
 	case err := <-failed:
 		logger.Printf("server stopped: %v", err)
+		for _, srv := range servers[1:] {
+			_ = srv.Close()
+		}
 		return 1
 	case <-ctx.Done():
 	}
@@ -657,8 +684,24 @@ func serve(ctx context.Context, cfg *config) int {
 	return 0
 }
 
+// listenPublic binds the public listener when one is configured. It returns
+// nils when there is none or its bind fails; a failure is logged and never
+// ends the process.
+func listenPublic(ctx context.Context, cfg *config) (*http.Server, net.Listener) {
+	if cfg.publicAddr == "" {
+		return nil, nil
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.publicAddr)
+	if err != nil {
+		logger.Printf("cannot listen on %s: %v; the public listener stays off and the loopback listener serves alone", cfg.publicAddr, err)
+		return nil, nil
+	}
+	logger.Printf("serving %s on http://%s for %s (HTTP Basic auth, user %q)", cfg.file, ln.Addr(), strings.Join(cfg.publicHosts, ","), authUser)
+	return newServer(newPublicHandler(cfg.file, cfg.publicHosts, cfg.password)), ln
+}
+
 // run returns the process exit code: 0 after a signal, 2 for a refused
-// configuration, 1 when a listener or the server fails.
+// loopback configuration, 1 when the loopback listener or its server fails.
 func run(args []string) int {
 	cfg := loadConfig(args)
 	if cfg == nil {

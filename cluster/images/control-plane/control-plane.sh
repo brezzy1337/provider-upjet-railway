@@ -226,14 +226,20 @@ CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-8096}"
 # true adds the second, public listener above; false (or any other value, said
 # so once) leaves it off.
 CP_DASHBOARD_PUBLIC="${CP_DASHBOARD_PUBLIC:-false}"
-# The port the public listener binds on all interfaces and the port a Railway
-# domain must target (railway domain --port ... --service ...). A port from
-# 1024 to 65535, distinct from CP_DASHBOARD_PORT, from every PLANE_PORT_VARS
-# entry and from the function port range (dashboard_config_problem); a bad one
-# costs the whole dashboard, as a bad CP_DASHBOARD_PORT does. Unused while
+# The port the public listener binds and the port a Railway domain must
+# target (railway domain --port ... --service ...). A port from 1024 to 65535,
+# distinct from CP_DASHBOARD_PORT, from every PLANE_PORT_VARS entry and from
+# the function port range (dashboard_public_problem); a bad one turns off the
+# public listener alone, with a WARNING. Unused while
 # CP_DASHBOARD_PUBLIC is false. No EXPOSE line is needed: a Railway domain
 # targets the port inside the container.
 CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-8097}"
+# The address the public listener binds on, 0.0.0.0 or 127.0.0.1: 0.0.0.0 in the
+# image, where Railway's edge is the only way in. The native harness sets
+# 127.0.0.1 so an ordinary `up` on a shared dev host cannot expose the page to
+# the local network; the public listener is still exercised end to end through
+# loopback.
+CP_DASHBOARD_PUBLIC_BIND="${CP_DASHBOARD_PUBLIC_BIND:-0.0.0.0}"
 # The public listener's Basic auth password for user admin: 16 characters at
 # least, no control characters. It has no default here; it comes from
 # CP_DASHBOARD_PASSWORD in the environment (a Railway service variable). It is
@@ -2298,29 +2304,9 @@ dashboard_config_problem() {
       printf 'CP_DASHBOARD_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${lo}" "${hi}"; return 0
     fi
   fi
-  # An invalid CP_DASHBOARD_PUBLIC is not a problem here: start_dashboard warns
-  # and leaves the public listener off, so only the exact value true asks for
-  # the checks below.
-  if [ "${CP_DASHBOARD_PUBLIC}" = "true" ]; then
-    if ! [[ "${CP_DASHBOARD_PUBLIC_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -gt 65535 ]; then
-      printf 'CP_DASHBOARD_PUBLIC_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
-    fi
-    if [ "${CP_DASHBOARD_PUBLIC_PORT}" -eq "${CP_DASHBOARD_PORT}" ]; then
-      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also CP_DASHBOARD_PORT; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
-    fi
-    for v in ${PLANE_PORT_VARS}; do
-      [[ "${!v}" =~ ^[0-9]+$ ]] || continue
-      if [ "${!v}" -eq "${CP_DASHBOARD_PUBLIC_PORT}" ]; then
-        printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also %s; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${v}"; return 0
-      fi
-    done
-    if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
-      lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
-      if [ "${CP_DASHBOARD_PUBLIC_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PUBLIC_PORT}" -le "${hi}" ]; then
-        printf 'CP_DASHBOARD_PUBLIC_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${lo}" "${hi}"; return 0
-      fi
-    fi
-  fi
+  # The public listener's own settings are checked by dashboard_public_problem
+  # in start_dashboard: a bad one costs that listener alone, never the loopback
+  # dashboard.
   # The two process names are also their log files; a function of the same
   # name would write into the same file.
   for f in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
@@ -2332,6 +2318,37 @@ dashboard_config_problem() {
   for f in dashboard dashboard-generator; do
     v="$(gomemlimit_share "${f}")" || { printf '%s must be a percentage (0-100)' "${v}"; return 0; }
   done
+  return 0
+}
+
+# dashboard_public_problem: print why the public listener's port or bind
+# address cannot be used, or nothing. Called only with CP_DASHBOARD_PUBLIC=true
+# and after dashboard_config_problem has accepted the loopback settings.
+dashboard_public_problem() {
+  local v lo hi
+  if ! [[ "${CP_DASHBOARD_PUBLIC_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -gt 65535 ]; then
+    printf 'CP_DASHBOARD_PUBLIC_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+  fi
+  # All interfaces for Railway's edge, or loopback for the native harness.
+  case "${CP_DASHBOARD_PUBLIC_BIND}" in
+    0.0.0.0|127.0.0.1) ;;
+    *) printf 'CP_DASHBOARD_PUBLIC_BIND must be 0.0.0.0 or 127.0.0.1 (got "%s")' "${CP_DASHBOARD_PUBLIC_BIND}"; return 0 ;;
+  esac
+  if [ "${CP_DASHBOARD_PUBLIC_PORT}" -eq "${CP_DASHBOARD_PORT}" ]; then
+    printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also CP_DASHBOARD_PORT; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+  fi
+  for v in ${PLANE_PORT_VARS}; do
+    [[ "${!v}" =~ ^[0-9]+$ ]] || continue
+    if [ "${!v}" -eq "${CP_DASHBOARD_PUBLIC_PORT}" ]; then
+      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also %s; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${v}"; return 0
+    fi
+  done
+  if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
+    lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+    if [ "${CP_DASHBOARD_PUBLIC_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PUBLIC_PORT}" -le "${hi}" ]; then
+      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${lo}" "${hi}"; return 0
+    fi
+  fi
   return 0
 }
 
@@ -2520,6 +2537,22 @@ dashboard_revive() {
   unset "PIDS[${last}]" "NAMES[${last}]"
 }
 
+dashboard_public_host_valid() {
+  local host="$1" label
+  local -a labels=()
+  [[ "${host}" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  [ "${#host}" -le 253 ] || return 1
+  [[ "${host}" != .* && "${host}" != *. && "${host}" != *..* ]] || return 1
+  [[ ! "${host}" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
+  IFS=. read -r -a labels <<< "${host}"
+  [ "${#labels[@]}" -gt 0 ] || return 1
+  for label in "${labels[@]}"; do
+    [ "${#label}" -le 63 ] || return 1
+    [[ "${label}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+  done
+  return 0
+}
+
 start_dashboard() {
   # true is on and false is off. Anything else (1, yes, TRUE) is off as well,
   # but said so: an operator who wrote it most likely meant on, and a banner
@@ -2543,10 +2576,14 @@ start_dashboard() {
     *)
       log "WARNING: CP_DASHBOARD_PUBLIC must be true or false (got \"${CP_DASHBOARD_PUBLIC}\"); the public admin dashboard listener is off and the loopback listener keeps serving" ;;
   esac
-  local missing="" detail="" problem public_listener=0
+  local missing="" detail="" problem public_problem public_listener=0
   # main() already took CP_DASHBOARD_PASSWORD out of the environment before the
   # first component started (see the note there); this is the copy it kept.
   local dashboard_password="${DASHBOARD_PASSWORD:-}"
+  # The server counts bytes (len), not characters: count the same way here, so
+  # a multibyte password the server would refuse cannot pass this check and
+  # then fail the server's startup (LC_ALL=C makes ${#} count bytes).
+  local dashboard_password_bytes=0
   if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
     missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
   fi
@@ -2589,8 +2626,13 @@ start_dashboard() {
   # WARNING that names the fix; the loopback listener below starts regardless.
   if [ "${CP_DASHBOARD_PUBLIC}" = "true" ]; then
     DASHBOARD_PUBLIC_HOST="${RAILWAY_PUBLIC_DOMAIN:-}"
-    if [ -z "${DASHBOARD_PUBLIC_HOST}" ]; then
+    public_problem="$(dashboard_public_problem)" || public_problem="its settings could not be checked"
+    if [ -n "${public_problem}" ]; then
+      log "WARNING: admin dashboard public URL unavailable: ${public_problem}; the loopback listener keeps serving"
+    elif [ -z "${DASHBOARD_PUBLIC_HOST}" ]; then
       log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not set. Create a domain for port ${CP_DASHBOARD_PUBLIC_PORT} (railway domain --port ${CP_DASHBOARD_PUBLIC_PORT} --service <service>) and redeploy; the loopback listener keeps serving"
+    elif ! dashboard_public_host_valid "${DASHBOARD_PUBLIC_HOST}"; then
+      log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not a valid DNS name; the loopback listener keeps serving"
     else
       # The server strips trailing CR/LF too; doing it here means the length
       # and the control-character check see what the server will use.
@@ -2601,15 +2643,17 @@ start_dashboard() {
           *) break ;;
         esac
       done
+      # wc -c counts bytes whatever the locale, which is what the server does.
+      dashboard_password_bytes="$(printf '%s' "${dashboard_password}" | wc -c | tr -d ' ')"
       if [ -z "${dashboard_password}" ]; then
-        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is not set (set it as a service variable, 16 characters at least); the loopback listener keeps serving"
-      elif [ "${#dashboard_password}" -lt 16 ]; then
-        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is shorter than 16 characters (set it as a service variable, 16 characters at least); the loopback listener keeps serving"
+        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is not set (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
+      elif [ "${dashboard_password_bytes}" -lt 16 ]; then
+        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is shorter than 16 bytes (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
       elif [[ "${dashboard_password}" == *[[:cntrl:]]* ]]; then
         log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD contains a control character (set it as a service variable, printable characters only); the loopback listener keeps serving"
       elif printf '%s' "${dashboard_password}" > "${DASHBOARD_DIR}/dashboard.password" \
            && chmod 600 "${DASHBOARD_DIR}/dashboard.password"; then
-        DASHBOARD_PUBLIC_SERVER_ARGS=( --public-listen "0.0.0.0:${CP_DASHBOARD_PUBLIC_PORT}" --public-host "${DASHBOARD_PUBLIC_HOST}" --password-file "${DASHBOARD_DIR}/dashboard.password" )
+        DASHBOARD_PUBLIC_SERVER_ARGS=( --public-listen "${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}" --public-host "${DASHBOARD_PUBLIC_HOST}" --password-file "${DASHBOARD_DIR}/dashboard.password" )
         public_listener=1
       else
         # Never leave a file of unknown mode behind, and never start the public

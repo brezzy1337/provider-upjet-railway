@@ -43,6 +43,7 @@
 * [Development reports](reports/README.md)
   * [Phase 2 review](reports/phase-2-review.md)
   * [Phase 1 review](reports/phase-1-review.md)
+  * [2026-12-08](reports/2026-12-08.md)
   * [2026-12-07](reports/2026-12-07.md)
   * [2026-12-06](reports/2026-12-06.md)
   * [2026-12-05](reports/2026-12-05.md)

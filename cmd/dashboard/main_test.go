@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -395,6 +398,8 @@ func TestPublicHostHeader(t *testing.T) {
 		{"www." + publicHost, false},
 		{publicHost + ":", false},
 		{publicHost + ":0", false},
+		{"127.0.0.1", false},
+		{"[::1]", false},
 		{"", false},
 	}
 	for _, tc := range cases {
@@ -484,21 +489,96 @@ func TestPublicThrottleLocksOutClient(t *testing.T) {
 			t.Fatalf("failure %d: status = %d, want 401", i, rec.Code)
 		}
 	}
-	locked := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
-	if locked.Code != http.StatusTooManyRequests || locked.Body.String() != msgTooManyAttempts {
-		t.Fatalf("after %d failures: got %d %q, want 429 %q", maxFailedAttempts, locked.Code, locked.Body.String(), msgTooManyAttempts)
+	for name, pass := range map[string]string{"wrong password": "wrong password", "no password": ""} {
+		user := authUser
+		if pass == "" {
+			user = ""
+		}
+		locked := publicRequest(t, h, http.MethodGet, "/", publicHost, user, pass)
+		if locked.Code != http.StatusTooManyRequests || locked.Body.String() != msgTooManyAttempts {
+			t.Fatalf("%s after %d failures: got %d %q, want 429 %q", name, maxFailedAttempts, locked.Code, locked.Body.String(), msgTooManyAttempts)
+		}
 	}
 	if rec := publicRequest(t, h, http.MethodGet, "/healthz", publicHost, "", ""); rec.Code != http.StatusOK {
 		t.Errorf("/healthz during the lockout = %d, want 200", rec.Code)
 	}
 
-	now = now.Add(lockoutDuration + time.Minute)
-	unlocked := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
-	if unlocked.Code != http.StatusOK {
-		t.Fatalf("after the lockout expired: status = %d, want 200", unlocked.Code)
+	// The right password is never refused by the lockout, and it clears it.
+	owner := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, testPassword)
+	if owner.Code != http.StatusOK {
+		t.Fatalf("correct credentials during the lockout: status = %d, want 200", owner.Code)
 	}
 	if rec := publicRequest(t, h, http.MethodGet, "/", publicHost, authUser, "wrong password"); rec.Code != http.StatusUnauthorized {
 		t.Errorf("after a successful reset: status = %d, want 401", rec.Code)
+	}
+}
+
+func TestThrottleExpiredLockoutStartsAFreshWindow(t *testing.T) {
+	now := time.Unix(0, 0)
+	th := newThrottle()
+	th.now = func() time.Time { return now }
+	for range maxFailedAttempts {
+		th.fail("a")
+	}
+	if !th.locked("a") {
+		t.Fatal("not locked after the maximum failures")
+	}
+	// Still inside the failure window, but past the lockout.
+	now = now.Add(lockoutDuration + time.Second)
+	if th.locked("a") {
+		t.Fatal("still locked after the lockout expired")
+	}
+	th.fail("a")
+	if th.locked("a") {
+		t.Error("one failure after an expired lockout locked the client again")
+	}
+}
+
+func TestThrottleEvictsUnlockedEntriesFirst(t *testing.T) {
+	now := time.Unix(0, 0)
+	th := newThrottle()
+	th.now = func() time.Time { return now }
+	for range maxFailedAttempts {
+		th.fail("victim")
+	}
+	for i := range maxThrottleEntries + 50 {
+		now = now.Add(time.Millisecond)
+		th.fail(fmt.Sprintf("flood-%d", i))
+	}
+	if len(th.clients) > maxThrottleEntries {
+		t.Errorf("throttle holds %d entries, want at most %d", len(th.clients), maxThrottleEntries)
+	}
+	if !th.locked("victim") {
+		t.Error("flooding the throttle with new keys cleared an active lockout")
+	}
+}
+
+// edgeAddr stands for the address Railway's edge appends to X-Forwarded-For.
+const edgeAddr = "198.51.100.7"
+
+func TestClientKey(t *testing.T) {
+	cases := []struct {
+		name string
+		xff  []string
+		want string
+	}{
+		{"no header", nil, "192.0.2.1"},
+		{"one value", []string{edgeAddr}, edgeAddr},
+		{"client-supplied prefix", []string{"203.0.113.9, 198.51.100.7"}, edgeAddr},
+		{"several lines", []string{"203.0.113.9", edgeAddr}, edgeAddr},
+		{"empty last value", []string{"203.0.113.9, "}, "192.0.2.1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+			req.RemoteAddr = "192.0.2.1:4321"
+			for _, v := range c.xff {
+				req.Header.Add("X-Forwarded-For", v)
+			}
+			if got := clientKey(req); got != c.want {
+				t.Errorf("clientKey = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -558,7 +638,7 @@ func TestValidatePublicHost(t *testing.T) {
 	}
 }
 
-func TestRunRefusesBadPublicConfiguration(t *testing.T) {
+func TestBadPublicConfigurationKeepsLoopback(t *testing.T) {
 	page := writePage(t, t.TempDir(), testPage)
 	pw := filepath.Join(t.TempDir(), "password")
 	if err := os.WriteFile(pw, []byte(testPassword+"\n"), 0o600); err != nil {
@@ -573,9 +653,64 @@ func TestRunRefusesBadPublicConfiguration(t *testing.T) {
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
-			if code := run(args); code != 2 {
-				t.Errorf("run(%v) = %d, want 2", args, code)
+			cfg := loadConfig(args)
+			if cfg == nil {
+				t.Fatalf("loadConfig(%v) refused the whole configuration; want the loopback listener kept", args)
+			}
+			if cfg.publicAddr != "" || cfg.password != nil {
+				t.Errorf("loadConfig(%v) kept a public listener (%q); want none", args, cfg.publicAddr)
 			}
 		})
+	}
+}
+
+func TestPublicBindFailureKeepsLoopback(t *testing.T) {
+	var lc net.ListenConfig
+	busy, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	free, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopAddr := free.Addr().String()
+	_ = free.Close()
+
+	cfg := &config{
+		file:        writePage(t, t.TempDir(), testPage),
+		listen:      loopAddr,
+		publicAddr:  busy.Addr().String(),
+		publicHosts: []string{publicHost},
+		password:    []byte(testPassword),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan int, 1)
+	go func() { done <- serve(ctx, cfg) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case code := <-done:
+			t.Fatalf("serve exited with %d after the public bind failed; want the loopback listener kept", code)
+		default:
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+loopAddr+"/healthz", http.NoBody)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("loopback /healthz = %d, want 200", resp.StatusCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the loopback listener never answered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Errorf("serve after cancel = %d, want 0", code)
 	}
 }

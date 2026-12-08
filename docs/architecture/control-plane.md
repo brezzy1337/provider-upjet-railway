@@ -267,9 +267,11 @@ listener is on, `start_dashboard` writes it just before the server starts to
 the volume, and passes the server `--password-file` with that path, so the value is never on a
 command line and never in a log line. The server reads the first line once at startup, so a
 changed variable needs a redeploy. The file is removed at shutdown, and the next boot removes any
-left from a previous run before the server starts. A missing, short (under 16 characters) or
+left from a previous run before the server starts. A missing, short (under 16 bytes) or
 control-character value turns off the public listener alone, with one `WARNING`; the loopback
-listener keeps serving.
+listener keeps serving. On Railway the variable is set in the dashboard and sealed, so its value
+cannot be read back from Railway's UI, API or CLI (the steps are under
+[Public URL](../platform/admin-dashboard.md#turning-it-on)).
 
 **One identity for every provider.** The four supervised providers run as the same uid and start
 with the same cluster-admin kubeconfig (`admin-internal`), so each can read every Secret on the
@@ -972,7 +974,7 @@ log under `CP_LOG_DIR`:
 
 | Process | Command | Listens on |
 |---------|---------|------------|
-| `dashboard` | `CP_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CP_DASHBOARD_PORT}` and `--file`, plus, when `CP_DASHBOARD_PUBLIC` is `true`, `--public-listen 0.0.0.0:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CP_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
+| `dashboard` | `CP_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CP_DASHBOARD_PORT}` and `--file`, plus, when `CP_DASHBOARD_PUBLIC` is `true`, `--public-listen ${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CP_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` (harness `127.0.0.1:18097`) behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
 | `dashboard-generator` | a bash loop that runs `CP_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CP_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CP_DASHBOARD_RUN_TIMEOUT` | nothing |
 
 The page is `${CP_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
@@ -985,7 +987,8 @@ coreutils the image already had.
 - **Nothing in the step is fatal.** A missing binary, script, `jq` or `timeout`, a port, interval,
   run timeout or restart delay that cannot be used, or a port that is also one of the plane's, is a `WARNING`, and the
   `control plane UP` banner's `dashboard:` line says `unavailable (...)`. Unlike the function port
-  range, a clash costs the dashboard, not the boot.
+  range, a clash costs the dashboard, not the boot. These are the loopback and generator
+  settings; a public listener setting that cannot be used costs the public listener alone.
 - **A death is not a teardown.** The supervise loop treats the two slots differently: where any
   other component's exit takes the container down, an exit of one of these two is a `WARNING` and
   a restart in the same slot, after `CP_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
@@ -1025,29 +1028,42 @@ logs one line when such a sweep stopped leftover processes.
 
 **The public listener, opt-in.** With `CP_DASHBOARD_PUBLIC` exactly `true` (any other value leaves
 it off, said once with a `WARNING`), `start_dashboard` adds a second listener to the same server:
-`--public-listen 0.0.0.0:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and
-`--password-file ${CP_RUN_DIR}/dashboard/dashboard.password`. `CP_DASHBOARD_PUBLIC_PORT` defaults
-to 8097 and is held to the same rules as `CP_DASHBOARD_PORT`, plus a clash with it; a bad value
-costs the whole dashboard, as a bad loopback port does. The public listener checks the `Host`
-against `RAILWAY_PUBLIC_DOMAIN` first (421 otherwise, `/healthz` included), answers `/healthz`
-without auth, and requires HTTP Basic auth (`admin` and the password) on every other path. Missing
-and wrong credentials share one 401; ten failures from one client in ten minutes give 429 for five
-minutes, with `/healthz` exempt, and the client key is the first `X-Forwarded-For` value or else
-the remote address (best-effort). Every public response carries HSTS. A missing domain, or a
-missing, short or malformed password, turns off only the public listener, with one `WARNING`, and
-the loopback listener keeps serving. The public listener was decided by the owner on 2026-12-07 and
-is not proven live; the operator page is
+`--public-listen ${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host
+${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CP_RUN_DIR}/dashboard/dashboard.password`.
+`CP_DASHBOARD_PUBLIC_PORT` defaults to 8097 and is held to the same rules as `CP_DASHBOARD_PORT`,
+plus a clash with it; `CP_DASHBOARD_PUBLIC_BIND` defaults to `0.0.0.0` and accepts only `0.0.0.0`
+or `127.0.0.1` (`dashboard_public_problem` checks both). A bad public value, or a
+`RAILWAY_PUBLIC_DOMAIN` that is not a valid DNS name, turns off the public listener alone, with a
+`WARNING`; the loopback listener keeps serving. The server isolates the two the same way: a
+refused public flag or a public port it cannot bind is logged and it serves on loopback alone;
+exit status 2 is only for a refused loopback configuration and 1 only for a loopback listener or
+server failure, so the supervisor's restart backoff never takes the SSH path down for a
+public-side fault. The public listener checks the `Host` against `RAILWAY_PUBLIC_DOMAIN` first
+(421 otherwise, `/healthz` included), answers `/healthz` without auth, and requires HTTP Basic
+auth (`admin` and the password) on every other path. Missing and wrong credentials share one 401;
+ten failures from one client in ten minutes give 429 for wrong or missing credentials for five
+minutes, with `/healthz` exempt, while the right password always passes and clears the lockout.
+The client key is the last `X-Forwarded-For` value, the one Railway's edge appends (one trusted
+proxy hop assumed), or else the remote address; the throttle is best-effort, and there is no cap
+on concurrent connections beyond the server's timeouts. Every public response carries HSTS. A
+missing domain, or a missing, short or malformed password, turns off only the public listener,
+with one `WARNING`, and the loopback listener keeps serving. The public listener was decided by
+the owner on 2026-12-07 and is not proven live; the operator page is
 [Public URL](../platform/admin-dashboard.md#public-url).
 
 **What the harness proves** is in step 9 of
-[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 18 checks, 14 that
-always run (two of them only when the killed generator was replaced) and 4 that read the
-supervisor's log. Eight are the endpoint as it stands, the last of
-which kills the server and requires the supervisor, `provider-helm` and the API server to be
-unaffected. Six, added in the fix round of PR #36, are the restart path, with a restart delay of
-2 s on the harness. The public listener is covered by the checks added in this PR (2026-12-07),
-which run the supervisor with `CP_DASHBOARD_PUBLIC=true`; their figure belongs in
-[Session 3 of the 2026-12-07 report](../reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard).
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 21 checks plus 4
+that read the supervisor's log. In the order they run: checks 1 to 7 are the loopback endpoint as
+it stands; checks 8 to 14 the public listener, which the harness turns on with
+`CP_DASHBOARD_PUBLIC=true`, bound on `127.0.0.1:18097` (`CP_DASHBOARD_PUBLIC_BIND`) and behind a
+random 32-character password generated by each `up` (a mode 600 file under `.work/native/home`,
+removed by `down`); checks 15 to 21 the kill and restart path, the first of which kills the server
+and requires the supervisor, `provider-helm` and the API server to be unaffected, the other six,
+added in the fix round of PR #36, with a restart delay of 2 s on the harness. The first run with
+the public listener is in
+[Session 3 of the 2026-12-07 report](../reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard),
+the run after the PR #38 fix round in the
+[2026-12-08 report](../reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
 What is and is not proven is listed once, under
 [What is proven for the endpoint](../platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
 

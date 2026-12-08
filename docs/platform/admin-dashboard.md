@@ -295,7 +295,7 @@ Compositions. It starts two processes:
 
 | Process | What it does |
 |---------|--------------|
-| `dashboard` | A small web server, built from [`cmd/dashboard`](../../cmd/dashboard/main.go) with the Go standard library only. It serves one file on `127.0.0.1:8096` and, when `CP_DASHBOARD_PUBLIC` is `true`, a second listener on `0.0.0.0:CP_DASHBOARD_PUBLIC_PORT` behind HTTP Basic auth (see [Public URL](#public-url)). |
+| `dashboard` | A small web server, built from [`cmd/dashboard`](../../cmd/dashboard/main.go) with the Go standard library only. It serves one file on `127.0.0.1:8096` and, when `CP_DASHBOARD_PUBLIC` is `true`, a second listener on `CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` by default) behind HTTP Basic auth (see [Public URL](#public-url)). |
 | `dashboard-generator` | A loop that runs this page's script every interval, with the plane's internal admin kubeconfig, over all namespaces. The script replaces the page file atomically. |
 
 The interval and the other values named below are settings; their defaults are in the table under
@@ -371,6 +371,10 @@ that allows inline style only, no weaker than the one inside the page.
 
 - A missing server binary, script, `jq` or `timeout`, or a setting that cannot be used, is one
   `WARNING` in the boot log. The plane boots without the dashboard.
+- A problem that concerns only the public listener (a bad `CP_DASHBOARD_PUBLIC_PORT` or
+  `CP_DASHBOARD_PUBLIC_BIND`, a missing or invalid `RAILWAY_PUBLIC_DOMAIN`, a missing or unusable
+  password, or a public port the server cannot bind) costs the public listener alone, with a
+  `WARNING`. The loopback listener and the SSH port forward keep serving.
 - When one of the two processes dies, the supervisor logs a `WARNING` and starts it again in
   place, after the restart delay (`CP_DASHBOARD_RESTART_DELAY`). The delay doubles, up to 3600 s,
   while the process keeps dying within ten minutes of its start. Every other supervised process
@@ -431,8 +435,9 @@ Variables of the control-plane service. None is needed for the default behaviour
 | `CP_DASHBOARD` | `true` | `true` turns the dashboard on, `false` turns it off. Any other value (for example `1` or `yes`) also leaves it off, with a `WARNING` in the supervisor's log and the banner `off (CP_DASHBOARD is neither true nor false)`. |
 | `CP_DASHBOARD_PORT` | `8096` | The loopback port, from 1024 to 65535. It must not be a port the plane already uses or one in the function port range. |
 | `CP_DASHBOARD_PUBLIC` | `false` | `true` turns on the public listener behind HTTP Basic auth ([Public URL](#public-url)). `false`, and any other value (for example `1` or `yes`), leaves it off; a value that is neither `true` nor `false` also logs one `WARNING`. The loopback listener is unaffected either way. |
-| `CP_DASHBOARD_PUBLIC_PORT` | `8097` | The public port, from 1024 to 65535. It must differ from `CP_DASHBOARD_PORT`, must not be a port the plane already uses and must be outside the function port range. A value that cannot be used makes the whole dashboard unavailable, with a `WARNING`, as a bad `CP_DASHBOARD_PORT` does. Unused while `CP_DASHBOARD_PUBLIC` is `false`. |
-| `CP_DASHBOARD_PASSWORD` | none | The public listener's password, at least 16 characters with no control characters, set as a Railway service variable. A missing, short or malformed value disables only the public listener, with one `WARNING` that names the problem; the loopback listener keeps serving. The value is never logged and never on a command line (see [Public URL](#public-url)). |
+| `CP_DASHBOARD_PUBLIC_PORT` | `8097` | The public port, from 1024 to 65535. It must differ from `CP_DASHBOARD_PORT`, must not be a port the plane already uses and must be outside the function port range. A value that cannot be used turns off the public listener alone, with a `WARNING`; the loopback listener keeps serving. Unused while `CP_DASHBOARD_PUBLIC` is `false`. |
+| `CP_DASHBOARD_PUBLIC_BIND` | `0.0.0.0` | The address the public listener binds on: `0.0.0.0` (the image default, needed behind Railway's edge) or `127.0.0.1` (the native harness). Any other value turns off the public listener alone, with a `WARNING`; the loopback listener keeps serving. Unused while `CP_DASHBOARD_PUBLIC` is `false`. |
+| `CP_DASHBOARD_PASSWORD` | none | The public listener's password, at least 16 bytes with no control characters, set as a **sealed** Railway service variable. A missing, short or malformed value disables only the public listener, with one `WARNING` that names the problem; the loopback listener keeps serving. The value is never logged and never on a command line (see [Public URL](#public-url)). |
 | `CP_DASHBOARD_INTERVAL` | `60` | Seconds between two runs of the script, an integer, 10 or more. |
 | `CP_DASHBOARD_RUN_TIMEOUT` | `300` | Seconds one run of the script may take, 30 or more. A run that takes longer is stopped by `timeout -k 10`: a warning goes to the generator log, the previous page stays, and the loop continues. |
 | `CP_DASHBOARD_RESTART_DELAY` | `60` | Seconds before the first restart of a dashboard process that died, from 1 to 3600. The delay doubles while the process keeps dying within ten minutes of its start, capped at 3600. A restart happens on the supervisor's 5 s tick, so the effective delay is this value rounded up to the next tick, plus up to 5 s. |
@@ -440,15 +445,21 @@ Variables of the control-plane service. None is needed for the default behaviour
 | `CP_DASHBOARD_SCRIPT` | `${CP_BIN_DIR}/admin-dashboard.sh` | The script. |
 
 `RAILWAY_PUBLIC_DOMAIN` is not set by hand: it is Railway's own variable for the service's public
-domain. When it is empty and `CP_DASHBOARD_PUBLIC` is `true`, the supervisor skips the public
-listener with a `WARNING` that names the fix, and the loopback listener keeps serving.
+domain. When it is empty, or not a valid DNS name, and `CP_DASHBOARD_PUBLIC` is `true`, the
+supervisor skips the public listener with a `WARNING` that names the fix, and the loopback listener
+keeps serving.
 
-A value that cannot be used (a port, an interval, a timeout or a delay outside its range, a port
-that clashes) costs the dashboard, not the boot: the log names the variable. The loopback listen
+A loopback or generator value that cannot be used (`CP_DASHBOARD_PORT`, an interval, a timeout or
+a delay outside its range, a loopback port that clashes) costs the dashboard, not the boot: the
+log names the variable. A public listener value that cannot be used costs the public listener
+alone. The loopback listen
 address is not a setting. It is always `127.0.0.1`, and the server binary refuses to start it on
 anything that is not a loopback IP literal (exit status 2), a host name such as `localhost`
-included. The public listener binds `0.0.0.0` on `CP_DASHBOARD_PUBLIC_PORT`, and its host names come
-from `RAILWAY_PUBLIC_DOMAIN` ([Public URL](#public-url)).
+included. Exit status 2 is only for a refused loopback configuration, and exit status 1 only for a
+loopback listener or server failure. The public listener binds `CP_DASHBOARD_PUBLIC_BIND`
+(`0.0.0.0` by default) on `CP_DASHBOARD_PUBLIC_PORT`, and its host names come from
+`RAILWAY_PUBLIC_DOMAIN` ([Public URL](#public-url)). A refused public flag, or a public port the
+server cannot bind, is logged and the server runs with the loopback listener alone.
 
 **Prerequisites.** Besides the server binary and the script, the supervisor needs two programs on
 its `PATH`, and the image carries both:
@@ -469,7 +480,7 @@ The server takes these flags:
 |------|---------|
 | `--listen IP:PORT` | The loopback listener, default `127.0.0.1:8096`. Only a loopback IP literal is accepted. |
 | `--file FILE` | The page, required. |
-| `--public-listen IP:PORT` | The public listener. Opt in; empty, the default, leaves it off. Any plain IP literal and port are accepted, and the supervisor passes `0.0.0.0:CP_DASHBOARD_PUBLIC_PORT`. |
+| `--public-listen IP:PORT` | The public listener. Opt in; empty, the default, leaves it off. Any plain IP literal and port are accepted, and the supervisor passes `CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT`. A value the server refuses, or a port it cannot bind, leaves the public listener off; the loopback listener serves alone. |
 | `--public-host NAMES` | Comma-separated DNS names allowed in the public listener's `Host` header. Required with `--public-listen`; IP literals are refused. |
 | `--password-file FILE` | The file whose first line is the public listener's password. Required with `--public-listen`. |
 
@@ -555,19 +566,29 @@ either case, and 421 for a foreign or an IP-literal `Host`; HSTS on the page, on
 421 and on `/healthz`; the password file rules (first line, CRLF stripped, 16 bytes minimum, no
 control character, and no value echoed in an error); the lockout after ten failures, `/healthz`
 during it, its expiry, and the reset by a success; and the refusal of a malformed public
-configuration. These tests are part of this PR; they are not a live proof.
+configuration. These tests are part of this PR; they are not a live proof. The fix round of
+PR #38 on 2026-12-08 changed and added tests: `TestPublicThrottleLocksOutClient` now asserts that
+a locked-out client still gets 429 for a wrong or missing password while the right password
+answers 200 and ends the lockout; `TestThrottleExpiredLockoutStartsAFreshWindow`,
+`TestThrottleEvictsUnlockedEntriesFirst` and `TestClientKey` (the last `X-Forwarded-For` value)
+are new; `TestBadPublicConfigurationKeepsLoopback` replaces
+`TestRunRefusesBadPublicConfiguration` (a refused public flag keeps the loopback configuration);
+and `TestPublicBindFailureKeepsLoopback` shows a public port that cannot be bound leaves the
+loopback listener answering `/healthz`.
 
-**On the native harness.** `hack/native-cluster.sh verify` has 18 checks for the loopback listener
-as the supervisor runs it, on port 18096 with an interval of 10 s and a restart delay of 2 s
-(`CP_DASHBOARD_RESTART_DELAY=2`; the image default is 60). Fourteen always run (two of them only
-when the killed generator was replaced):
+**On the native harness.** `hack/native-cluster.sh verify` has 21 checks for the dashboard
+endpoint as the supervisor runs it, plus 4 checks on the supervisor's log lines. The loopback
+listener is on port 18096 with an interval of 10 s and a restart delay of 2 s
+(`CP_DASHBOARD_RESTART_DELAY=2`; the image default is 60). In the order they run:
 
-- **The endpoint as it stands (eight checks).** The server is a child of the supervisor and
-  answers `/healthz`; the served page shows a namespace that holds Workloads, with its headers;
+- **The loopback endpoint as it stands (checks 1 to 7).** The server is a child of the supervisor
+  and answers `/healthz`; the served page shows a namespace that holds Workloads, with its headers;
   the 421, 405 and 404 refusals; the listener is bound to `127.0.0.1` only; the binary refuses
-  `0.0.0.0`; the file modes; the generator log, and no kubeconfig material in the log or the page;
-  and a killed server leaves the supervisor, `provider-helm` and the API server as they were.
-- **The restart path (six checks, since the fix round of PR #36).**
+  `0.0.0.0`; the file modes; the generator log, and no kubeconfig material in the log or the page.
+- **The public listener (checks 8 to 14).** Described under the next heading. They are one SKIP
+  line when the public listener is not configured; the harness always configures it.
+- **The kill and the restart path (checks 15 to 21).** A killed server leaves the supervisor,
+  `provider-helm` and the API server as they were (check 15), then, since the fix round of PR #36:
   - The killed server is restarted and answers `/healthz` again.
   - That server is killed in turn, a third one answers `/healthz`, and the plane's API server
     still answers.
@@ -595,17 +616,25 @@ the run before the fix round, when the step had 10 checks, is in the
 [2026-12-06 report](../reports/2026-12-06.md#session-6-2026-12-06-dashboard-endpoint-inside-the-control-plane).
 
 **The public listener, on the native harness.** The harness turns the public listener on
-(port 18097, Host `control-plane.test`, a fake password) and its checks assert: the listener is
-bound on `0.0.0.0:18097`; `/healthz` there answers `ok` without a password when the Host matches,
+(`CP_DASHBOARD_PUBLIC_BIND=127.0.0.1`, port 18097, Host `control-plane.test`, and a random
+32-character password generated by each `up`, kept in a mode 600 file under `.work/native/home`
+for `verify` and removed by `down`; no password is in the repository) and its checks assert: the
+listener is bound on `127.0.0.1:18097` and nowhere else on that port, so a harness run on a shared
+host does not show the page to the local network; `/healthz` there answers `ok` without a password when the Host matches,
 and a foreign Host gets 421 even on `/healthz`; `GET /` without credentials gets one 401 with
 `WWW-Authenticate: Basic realm="admin dashboard"`, a wrong password the same 401 with the same
 body, and `admin` with the password 200 with the page, the CSP and HSTS; the password is in no
 argv and in no component's environment, and the supervisor's file has mode 600; ten failures from
-one client answer 401 and the eleventh 429 while `/healthz` still answers; and the UP banner names
-the public URL. The supervisor's `WARNING` paths (a missing `RAILWAY_PUBLIC_DOMAIN`, a missing,
-short or malformed password) are not exercised by the harness, which always sets both; the
-removal of the password file at shutdown was checked by hand after a `down`. The figures are in
-[Session 3 of the 2026-12-07 report](../reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard).
+one client key (a made-up last `X-Forwarded-For` value that differs per run) answer 401 and the
+eleventh 429, `/healthz` still answers, the right password still answers 200 during the lockout
+and ends it, and the next wrong password is 401 again; and the UP banner names the public URL.
+The supervisor's `WARNING` paths (a missing or invalid `RAILWAY_PUBLIC_DOMAIN`, a missing, short
+or malformed password, a bad `CP_DASHBOARD_PUBLIC_PORT` or `CP_DASHBOARD_PUBLIC_BIND`) are not
+exercised by the harness, which always sets valid values; the removal of the password file at
+shutdown was checked by hand after a `down`. The figures of the first run are in
+[Session 3 of the 2026-12-07 report](../reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard),
+and the run after the fix round of PR #38 is in the
+[2026-12-08 report](../reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
 
 **On Railway, 2026-12-06: the port forward only.** A standard local forward (`ssh -L`) through
 the `Host` block that `railway ssh config` wrote reached the API server port inside the running
@@ -699,21 +728,28 @@ under [Endpoint settings](#endpoint-settings).
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `CP_DASHBOARD_PUBLIC` | `false` | `true` turns the public listener on. `false`, and any other value, leaves it off; a value that is neither `true` nor `false` also logs one `WARNING`. The loopback listener is unaffected. |
-| `CP_DASHBOARD_PUBLIC_PORT` | `8097` | The port the public listener binds on all interfaces and the port the Railway domain must target. From 1024 to 65535, distinct from `CP_DASHBOARD_PORT`, not a port the plane uses and outside the function port range. A value that cannot be used makes the whole dashboard unavailable, with a `WARNING`, not the boot. |
-| `CP_DASHBOARD_PASSWORD` | none | The password for the user `admin`, at least 16 characters with no control characters. Missing, short or malformed, it disables only the public listener, with a `WARNING`, and the loopback listener keeps serving. |
+| `CP_DASHBOARD_PUBLIC_PORT` | `8097` | The port the public listener binds and the port the Railway domain must target. From 1024 to 65535, distinct from `CP_DASHBOARD_PORT`, not a port the plane uses and outside the function port range. A value that cannot be used turns off the public listener alone, with a `WARNING`; the loopback listener keeps serving. |
+| `CP_DASHBOARD_PUBLIC_BIND` | `0.0.0.0` | The address the public listener binds on. Only `0.0.0.0` (the image default; Railway's edge needs it) and `127.0.0.1` (what the native harness sets) are accepted. Any other value turns off the public listener alone, with a `WARNING`. Leave it unset on Railway. |
+| `CP_DASHBOARD_PASSWORD` | none | The password for the user `admin`, at least 16 bytes (counted in bytes, not characters) with no control characters, set as a sealed Railway service variable ([Turning it on](#turning-it-on)). Missing, short or malformed, it disables only the public listener, with a `WARNING`, and the loopback listener keeps serving. |
 
 `RAILWAY_PUBLIC_DOMAIN` is Railway's own variable for the service's public domain, not one set by
-hand. When it is empty and `CP_DASHBOARD_PUBLIC` is `true`, the supervisor skips the public listener
-with a `WARNING`, and the loopback listener keeps serving.
+hand. When it is empty or not a valid DNS name and `CP_DASHBOARD_PUBLIC` is `true`, the supervisor
+skips the public listener with a `WARNING`, and the loopback listener keeps serving.
 
 ### How the public listener works
 
-When `CP_DASHBOARD_PUBLIC` is `true` and `RAILWAY_PUBLIC_DOMAIN` is set, the supervisor starts the
-same `dashboard` binary with a second listener. The flags it adds are `--public-listen
-0.0.0.0:CP_DASHBOARD_PUBLIC_PORT`, `--public-host RAILWAY_PUBLIC_DOMAIN` and `--password-file
-${CP_RUN_DIR}/dashboard/dashboard.password`. The binary refuses to start with a malformed public
-configuration: a listen address that is not a plain IP literal and port, a host that is not a plain
-DNS name, or a password file that cannot be read or is too short.
+When `CP_DASHBOARD_PUBLIC` is `true`, the public settings pass the supervisor's checks and
+`RAILWAY_PUBLIC_DOMAIN` is a valid DNS name, the supervisor starts the same `dashboard` binary with
+a second listener. The flags it adds are `--public-listen
+CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT`, `--public-host RAILWAY_PUBLIC_DOMAIN` and
+`--password-file ${CP_RUN_DIR}/dashboard/dashboard.password`. The binary refuses the public
+listener, and only the public listener, for a malformed public configuration: a listen address that
+is not a plain IP literal and port, a host that is not a plain DNS name, or a password file that
+cannot be read or is too short. It logs the refusal and serves on the loopback listener alone. A
+public port that cannot be bound, or a public listener that stops, is logged the same way and
+never ends the process, so the supervisor's restart backoff never takes the SSH path down for a
+public-side fault. Only a refused loopback configuration (exit status 2) or a loopback listener
+or server failure (exit status 1) ends the server.
 
 **The password.** The supervisor reads `CP_DASHBOARD_PASSWORD` in `main()` and removes it from the
 environment before any component starts, the same path the provider tokens take. Just before the
@@ -730,16 +766,27 @@ foreign `Host` gets 421, `/healthz` included. An allowed request for `/healthz` 
 `ok`, without a password. Every other path requires HTTP Basic auth with the user `admin` and the
 password. A missing password and a wrong password get the same 401 and the same
 `WWW-Authenticate` header, so the refusal cannot tell them apart, and the comparison is constant
-time. After ten failed attempts from one client within ten minutes, the client gets 429 for five
-minutes; `/healthz` is exempt. The client key is the first `X-Forwarded-For` value when present,
-otherwise the remote address. The throttle is best-effort and in memory; it is not the defence, the
-long password is. Every public response carries `Strict-Transport-Security: max-age=31536000`, and
+time.
+
+**The lockout.** After ten failed attempts from one client within ten minutes, the client gets 429
+for a wrong or missing password for five minutes; `/healthz` is exempt. The right password is
+never refused by the lockout, and it clears it, so a stranger cannot lock the owner out. A failure
+after a lockout has expired starts a fresh ten-minute window. The client key is the last
+`X-Forwarded-For` value when present, otherwise the remote address: the last value is the one
+Railway's edge appends, assuming exactly one trusted proxy hop in front of the listener; earlier
+values come from the client and are ignored. The table holds at most 1024 clients; when it is
+full, entries that are not locked out are evicted before locked ones, so flooding it with new keys
+does not clear a lockout while unlocked entries remain. The throttle is best-effort and in memory;
+it is not the defence, the long password is.
+
+Every public response carries `Strict-Transport-Security: max-age=31536000`, and
 the page carries the same Content-Security-Policy and the other headers as the loopback listener.
 Requests for an allowed `Host` with accepted credentials answer as in the loopback table under
 [How the endpoint works](#how-the-endpoint-works).
 
-TLS ends at Railway's edge. The container speaks plain HTTP on `0.0.0.0:CP_DASHBOARD_PUBLIC_PORT`
-behind it, and the domain targets exactly that port.
+TLS ends at Railway's edge. The container speaks plain HTTP on
+`CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image) behind it, and
+the domain targets exactly that port.
 
 ### Turning it on
 
@@ -750,9 +797,16 @@ These steps need the owner's yes at deploy time. None of them was run for this c
    `railway domain --port 8097 --service control-plane`. In the dashboard it is the service's
    Settings, then Networking.
 2. Set `CP_DASHBOARD_PUBLIC=true` as a service variable.
-3. Set `CP_DASHBOARD_PASSWORD` to a value from `openssl rand -base64 24`. Set this one in the
-   Railway dashboard, not on a command line: the CLI would leave it in the shell history.
-4. Deploy, then open `https://<domain>/` and sign in as `admin`.
+3. Generate the password locally with `openssl rand -base64 24` and paste it into the Railway
+   dashboard as `CP_DASHBOARD_PASSWORD` (service, Variables, add). Never pass it on a command line
+   to `railway variables` or `railway variable set`: the value would land in the process list and
+   the shell history.
+4. **Seal** `CP_DASHBOARD_PASSWORD` in the Railway dashboard (the variable's menu, Seal). A sealed
+   variable is write-only: Railway never shows its value again, in the UI, the API or the CLI, and
+   the container still receives it. Confirm that the variable shows as sealed before deploying.
+   If it was ever saved unsealed, rotate it: set a new value from `openssl rand -base64 24`, seal
+   it, and redeploy.
+5. Deploy, then open `https://<domain>/` and sign in as `admin`.
 
 A domain created this way changes `RAILWAY_PUBLIC_DOMAIN`, which the container reads at boot, so a
 domain added or changed later needs a redeploy. The domain targets exactly one port, so the
@@ -763,12 +817,22 @@ Kubernetes API's TCP proxy on 6443 is unaffected. The full deploy sequence is un
 
 - **The page is reachable over the internet behind one shared password.** There is no per-person
   access, and no audit of who viewed the page. Everyone who holds the password is `admin`.
-- **The throttle is best-effort.** It keys a client on `X-Forwarded-For`, a header a client can
-  spoof behind Railway's edge, and it is held in memory, so it resets with the container. It slows
-  guessing; the long password is what makes it impractical.
+- **The throttle is best-effort.** It keys a client on the last `X-Forwarded-For` value, which
+  assumes exactly one trusted proxy hop (Railway's edge) in front of the listener; a request that
+  reaches the port without passing the edge, from the project's private network, can set that
+  value itself. It is held in memory, so it resets with the container. The right password is never
+  refused by it, so it cannot lock the owner out. It slows guessing; the long password is what
+  makes it impractical.
+- **No cap on concurrent connections.** The server limits each connection with its read, header,
+  write and idle timeouts, but not the number of connections open at once. A client that opens
+  many connections is bounded by those timeouts and by the container's resources only.
 - **TLS ends at Railway's edge.** The container speaks HTTP on `0.0.0.0:CP_DASHBOARD_PUBLIC_PORT`,
   so anything in the project's Railway private network can reach the login prompt. It cannot read
   the page without the password.
+- **The password must be a sealed variable.** Sealed, it cannot be read back from Railway's UI,
+  API or CLI; unsealed, anyone with access to the project's variables can read it. A value that
+  was ever saved unsealed is rotated: a new value, sealed, then a redeploy. It is generated
+  locally and pasted into the dashboard, never passed on a command line.
 - **The password lives in a Railway variable and in the supervisor's exec-time environment block.**
   As with the provider tokens, `unset` does not scrub `/proc/<supervisor pid>/environ`, so that copy
   stays for the life of the container. Only `main()` and `start_dashboard` read the value, and no
