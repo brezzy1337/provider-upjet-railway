@@ -771,8 +771,9 @@ time.
 **The lockout.** After ten failed attempts from one client within ten minutes, the client gets 429
 for every request but `/healthz` for five minutes, the right password included, so a correct
 guess cannot be told from a wrong one during the lockout; refusals during it are not counted. A
-success resets the client's count. Other clients are unaffected: the key is an address the client
-cannot choose (below), so a stranger cannot lock someone else's address out. A failure
+success resets the client's count. Other clients are unaffected: the key is an address a client coming
+through Railway's edge cannot choose (below), so such a stranger cannot lock someone else's address
+out; a request from the project's private network, which skips the edge, can. A failure
 after a lockout has expired starts a fresh ten-minute window. The client key is the last
 `X-Forwarded-For` value when present, otherwise the remote address: the last value is the one
 Railway's edge appends, assuming exactly one trusted proxy hop in front of the listener; earlier

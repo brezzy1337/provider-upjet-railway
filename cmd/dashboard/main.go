@@ -238,8 +238,9 @@ const (
 // /healthz and it is not the real defence: the long password is. It keys
 // clients by clientKey. A locked client gets 429 whatever it sends, the right
 // password included, so guessing stops for the lockout; the key is the address
-// Railway's edge appends, which a client cannot choose, so a stranger cannot
-// lock someone else's address out.
+// Railway's edge appends, which a client coming through the edge cannot choose,
+// so such a stranger cannot lock someone else's address out (a request from the
+// project's private network, which skips the edge, can).
 type throttle struct {
 	now func() time.Time
 
