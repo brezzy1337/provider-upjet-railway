@@ -340,6 +340,8 @@ CONTROL_PLANE_READY_TIMEOUT="${CONTROL_PLANE_READY_TIMEOUT:-180}"
 KUBECONFIG_INTERNAL="${CONTROL_PLANE_HOME}/kubeconfig"
 KUBECONFIG_EXTERNAL="${CONTROL_PLANE_HOME}/kubeconfig-external"
 KUBECONFIG_EXTERNAL_TOKEN="${CONTROL_PLANE_HOME}/kubeconfig-external-token"
+# The admin dashboard generator's read-only identity (step 12); never exported.
+KUBECONFIG_DASHBOARD="${CONTROL_PLANE_HOME}/kubeconfig-dashboard"
 
 # ------------------------------------------------------------------------------
 # Helpers
@@ -849,9 +851,17 @@ bootstrap_pki() {
   # Crossplane, provider, controller manager); minted fresh every boot and never
   # exported, so their lifetime is irrelevant to anything outside the container
   # and a long-running container never loses its own credentials.
+  # dashboard-reader: the admin dashboard generator (step 12), the one
+  #   in-container client that is NOT system:masters. A bug or an exploited flaw
+  #   in the script, kubectl or jq must not be able to change the plane, so its
+  #   group is bound to a read-only ClusterRole (start_dashboard) and to one
+  #   Role per KubernetesCluster that reads that cluster's kubeconfig Secret by
+  #   name (the KubernetesCluster Composition); never to the provider token
+  #   Secrets. Minted every boot and never exported, like admin-internal.
   issue_client_cert admin              "control-plane-admin"            "system:masters" "${CONTROL_PLANE_CLIENT_CERT_DAYS}"
   issue_client_cert admin-internal     "control-plane-internal"         "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
   issue_client_cert controller-manager "system:kube-controller-manager" "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
+  issue_client_cert dashboard-reader   "control-plane-dashboard-reader" "control-plane:dashboard-readers" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
 
   # ---- static bearer token --------------------------------------------------
   # Convenient for clients that cannot carry a client certificate. NEVER
@@ -2107,8 +2117,24 @@ apply_compositions() {
 #                        CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT behind Basic auth
 #                        (--public-listen, --public-host, --password-file);
 #   dashboard-generator  a bash loop that runs CONTROL_PLANE_DASHBOARD_SCRIPT every
-#                        CONTROL_PLANE_DASHBOARD_INTERVAL seconds with the in-container
-#                        kubeconfig; the script replaces the page atomically.
+#                        CONTROL_PLANE_DASHBOARD_INTERVAL seconds with the read-only
+#                        dashboard-reader kubeconfig (KUBECONFIG_DASHBOARD, below);
+#                        the script replaces the page atomically.
+# The generator's identity. The script, kubectl and jq parse what users of the
+# plane wrote (ProviderConfigs, target kubeconfigs), so they run as
+# dashboard-reader (CN control-plane-dashboard-reader, O
+# control-plane:dashboard-readers), never as the admin-internal superuser:
+#   * ClusterRole and ClusterRoleBinding control-plane-dashboard-reader, applied
+#     here before anything starts (dashboard_rbac_apply): get and list on
+#     kubernetesclusters and workloads (platform.railway.crossplane.io), get on
+#     providerconfigs (kubernetes.m.crossplane.io), nothing on Secrets;
+#   * one Role and RoleBinding <xr-name>-dashboard-reader per KubernetesCluster,
+#     composed in its namespace by the Composition: get on that cluster's
+#     kubeconfig Secret, by name. A cluster-wide read of Secrets would include
+#     the Railway and DigitalOcean provider tokens.
+# Discovery is allowed to every authenticated user by the default RBAC. If the
+# ClusterRole cannot be applied the dashboard is unavailable: it never falls
+# back to the admin kubeconfig.
 # The page is derived data, so it lives under the ephemeral run dir, never on
 # the volume: CONTROL_PLANE_RUN_DIR/dashboard (mode 700), index.html (mode 600, set by the
 # script). The page of an earlier boot is removed first, so the server answers
@@ -2207,7 +2233,7 @@ DASHBOARD_SLOTS=()
 DASHBOARD_STARTED=()
 DASHBOARD_DIED=()
 DASHBOARD_DELAY=()
-# $1 the script, $2 the plane's kubeconfig, $3 the page, $4 the interval, $5
+# $1 the script, $2 the plane's read-only kubeconfig (dashboard-reader), $3 the page, $4 the interval, $5
 # the deadline of one run, $6 the work directory (also the XDG_RUNTIME_DIR of
 # this loop's environment, which is how the script finds it). The script's
 # stdout is its one summary line, logged with a timestamp; its stderr goes to
@@ -2379,7 +2405,7 @@ dashboard_launch() {
        fi
        start_bg dashboard-generator env -i "${genv[@]}" \
          bash -c "${DASHBOARD_GENERATOR_LOOP}" dashboard-generator \
-         "${CONTROL_PLANE_DASHBOARD_SCRIPT}" "${KUBECONFIG_INTERNAL}" "${DASHBOARD_PAGE}" \
+         "${CONTROL_PLANE_DASHBOARD_SCRIPT}" "${KUBECONFIG_DASHBOARD}" "${DASHBOARD_PAGE}" \
          "${CONTROL_PLANE_DASHBOARD_INTERVAL}" "${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT}" \
          "${DASHBOARD_WORK}" ;;
   esac
@@ -2556,7 +2582,67 @@ dashboard_public_host_valid() {
   return 0
 }
 
+# dashboard_rbac_apply: write the generator's read-only kubeconfig and
+# server-side apply the cluster-wide half of its permissions (see the step 12
+# comment). Returns 1 on any failure, and the caller reports the dashboard
+# unavailable: running the generator as admin-internal instead would undo the
+# point of the identity. The manifest is inline, not under
+# CONTROL_PLANE_COMPOSITIONS_DIR, so the dashboard does not depend on that
+# directory being set. Applied by the supervisor (admin-internal) on every
+# boot with --force-conflicts, so a rule added by hand is overwritten (rules
+# is an atomic list) and the role is exactly this one. Nothing here grants
+# Secrets: the per-cluster Roles of the KubernetesCluster Composition do that,
+# by name. The request timeout keeps a stuck API server from holding up the
+# UP banner. kubectl's diagnostics go to the log; the manifest holds no secret.
+dashboard_rbac_apply() {
+  rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
+  if ! { write_kubeconfig "${KUBECONFIG_DASHBOARD}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" dashboard-reader \
+         && [ -s "${KUBECONFIG_DASHBOARD}" ]; } 2>/dev/null; then
+    rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
+    log "WARNING: admin dashboard: the read-only kubeconfig ${KUBECONFIG_DASHBOARD} could not be written from ${CONTROL_PLANE_PKI_DIR}/dashboard-reader.{crt,key} by uid $(id -u); check CONTROL_PLANE_HOME and the PKI dir"
+    return 1
+  fi
+  if ! kc apply --server-side --force-conflicts --request-timeout=30s -f - >/dev/null <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: control-plane-dashboard-reader
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+rules:
+- apiGroups: ["platform.railway.crossplane.io"]
+  resources: ["kubernetesclusters", "workloads"]
+  verbs: ["get", "list"]
+- apiGroups: ["kubernetes.m.crossplane.io"]
+  resources: ["providerconfigs"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: control-plane-dashboard-reader
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: control-plane-dashboard-reader
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: control-plane:dashboard-readers
+EOF
+  then
+    log "WARNING: admin dashboard: ClusterRole/ClusterRoleBinding control-plane-dashboard-reader could not be applied (kubectl's diagnostics above); the generator never falls back to the admin kubeconfig"
+    return 1
+  fi
+  return 0
+}
+
 start_dashboard() {
+  # A kubeconfig of an earlier boot must not linger when the dashboard is off
+  # or unavailable this time; dashboard_rbac_apply writes it afresh.
+  rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
   # true is on and false is off. Anything else (1, yes, TRUE) is off as well,
   # but said so: an operator who wrote it most likely meant on, and a banner
   # reading CONTROL_PLANE_DASHBOARD=false would send them looking in the wrong place.
@@ -2610,6 +2696,13 @@ start_dashboard() {
     log "WARNING: admin dashboard unavailable: ${problem}. The control plane runs without it"
     return 0
   fi
+  # Before anything starts: without its read-only identity the generator does
+  # not run at all (dashboard_rbac_apply).
+  dashboard_rbac_apply || {
+    DASHBOARD_STATUS="unavailable (no read-only identity for the generator, see log)"
+    log "WARNING: admin dashboard unavailable: the generator's read-only identity could not be set up (see the WARNING above). The control plane runs without it"
+    return 0
+  }
   mkdir -p "${DASHBOARD_DIR}" && chmod 700 "${DASHBOARD_DIR}" \
     && rm -f "${DASHBOARD_PAGE}" "${DASHBOARD_DIR}/dashboard.password" "${DASHBOARD_DIR}"/.admin-dashboard.* \
     && [ -w "${DASHBOARD_DIR}" ] \

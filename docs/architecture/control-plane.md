@@ -1005,10 +1005,12 @@ coreutils the image already had.
   flush, a bash loop); it was not measured.
 
 **No credential on a command line, and an emptied environment.** The generator's arguments are
-paths (the script, the internal admin kubeconfig, the page, the work directory) and numbers of
+paths (the script, the read-only kubeconfig, the page, the work directory) and numbers of
 seconds. It starts under `env -i` with only `PATH`, `HOME`, `KUBECTL`, `XDG_RUNTIME_DIR` and, when
-they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It still reads the plane with
-the internal admin kubeconfig, because the script has to read Secrets.
+they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It reads the plane with a read-only
+identity since 2026-12-09 (`control-plane:dashboard-readers`: the platform objects and
+`ProviderConfig`s, and each `KubernetesCluster`'s kubeconfig Secret through a Role that cluster
+composes; see [What the generator holds](../platform/admin-dashboard.md)).
 
 **A work directory the supervisor owns.** `XDG_RUNTIME_DIR` points the script's private directory
 at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:

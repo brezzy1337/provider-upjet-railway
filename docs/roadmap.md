@@ -340,10 +340,14 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard));
     the review and fix round of PR #38 are in the
     [2026-12-08 report](reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
-  - **Next:** two decisions of the owner remain: whether the generator gets a
-    read-only identity, and whether the generator becomes a Go program or the script moves out of
-    `hack/`. A live check of the in-plane dashboard with one real cluster in `sfo3` also waits for
-    the owner.
+  - **Decided 2026-12-09:** the generator gets a read-only identity (built and harness-proven on
+    the branch of this change, 2026-12-09); the page moves to a Go collector writing a JSON snapshot
+    and a static TypeScript UI compiled by esbuild used as a Go library (no npm), served by the
+    existing server. The plane is to act like Terraform with its state in etcd on Railway: a
+    `plan`/`apply` command over manifest files (ApplySets), one door (an admission rule so only an
+    applier identity changes clusters and Workloads) and an off-volume snapshot backup. Order:
+    identity, one door, plan/apply, the UI. A live check of the in-plane dashboard with one real
+    cluster in `sfo3` still waits for the owner.
 
 ### Phase 4: more clouds
 

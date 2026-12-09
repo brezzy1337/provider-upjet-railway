@@ -324,24 +324,38 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
      deletes both XRs and requires their composed resources and target namespaces to be gone
      (finalizers stripped after 60 s if a provider cannot finish), then deletes the two
      cluster-scoped targets by name and requires them gone. Nothing else would remove them.
-8. **Admin dashboard** (five check lines, or one SKIP line when `jq` is not installed on the host:
+8. **Admin dashboard** (six check lines, or one SKIP line when `jq` is not installed on the host:
    `hack/admin-dashboard.sh` needs it and nothing else in `verify` does). The XRs of steps 1, 3
-   and 4 still stand. `verify` makes a scratch directory under `.work/native` and applies
+   and 4 still stand. The script runs as the read-only identity the supervisor runs its own
+   generator as: the kubeconfig `.work/native/home/kubeconfig-dashboard` (client certificate CN
+   `control-plane-dashboard-reader`, Group `control-plane:dashboard-readers`), not the admin one,
+   so a passing page proves the page renders under those rights. The supervisor writes that
+   kubeconfig only when it starts the dashboard; when it does not (`CONTROL_PLANE_DASHBOARD` not
+   `true` for `verify`, or no GNU `timeout` on the host), checks 1 to 5 are one SKIP line that
+   says why and check 6 still runs. `verify` makes a scratch directory under `.work/native`
+   and, as check 1, server-side applies a `Role` and a `RoleBinding` `local-dashboard-reader` in
+   `workload-probe`: `get` on the Secret `local-kubeconfig` alone (`resourceNames`), for the Group
+   `control-plane:dashboard-readers`. That identity reads no Secret except by name, through the
+   pair the `KubernetesCluster` Composition composes per cluster; `ProviderConfig` `local` is no
+   `KubernetesCluster`, so the harness applies the same pair for it by hand (it goes with the
+   namespace in step 11). It then applies
    `probe-dashboard-pod.yaml` into `workload-target`, the target namespace of `probe-manifests`:
    the plane composes no Pod (no Deployment controller runs), so this bare Pod is what gives the
    page a pod row. With no scheduler it is never bound to a node and stays `Pending`. Creating it
-   is not a check of its own: if it fails, the cause goes to stderr and check 2 fails on the
-   missing row. `verify` then runs `hack/admin-dashboard.sh --kubeconfig <the plane's admin
-   kubeconfig> --namespace workload-probe --output <scratch>/index.html` with `KUBECTL` set to
-   the harness's kubectl and `XDG_RUNTIME_DIR` set to an empty directory of the scratch area (the
-   first place the script puts its private kubeconfig directory). After the checks on the page
-   it deletes the Pod (it has no finalizer and no node, so it goes at once and step 10 still
-   proves what the Workloads' own deletion removes), runs the self-test, and removes the scratch
-   directory.
-   1. The script must exit 0. Checks 2 to 4 run only then (no SKIP line, nothing counted: this
+   is not a check of its own: if it fails, the cause goes to stderr and check 3 fails on the
+   missing row. `verify` then runs `hack/admin-dashboard.sh --kubeconfig <the read-only
+   kubeconfig-dashboard> --namespace workload-probe --output <scratch>/index.html` with `KUBECTL`
+   set to the harness's kubectl and `XDG_RUNTIME_DIR` set to an empty directory of the scratch
+   area (the first place the script puts its private kubeconfig directory). After the checks on
+   the page it deletes the Pod (it has no finalizer and no node, so it goes at once and step 11
+   still proves what the Workloads' own deletion removes), runs the self-test, and removes the
+   scratch directory.
+   1. The `Role` and `RoleBinding` `local-dashboard-reader` apply (above). The run is made
+      whether or not this passed; without the pair check 3 fails on "pods unavailable".
+   2. The script must exit 0. Checks 3 to 5 run only then (no SKIP line, nothing counted: this
       FAIL already reports the cause); after a FAIL the last lines the script printed go to
       stderr, unless they look like credentials.
-   2. The page content, asserted on the page's `data-*` attributes (the contract stated in the
+   3. The page content, asserted on the page's `data-*` attributes (the contract stated in the
       script's render program) and on plain text, never on a tag or a class. The page must hold
       `data-namespace="workload-probe"`; `data-workload="probe-manifests"
       data-preset="manifests"`, and the same pair for `probe-hermes` with `hermes` and
@@ -358,12 +372,13 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       the script's totals line must end in at least 1 pod and `0 clusters could not be read, 0
       pod lists could not be read)`: both counts, so that a namespace that alone could not be
       read (`Forbidden`, say) fails the check as an unread cluster does.
-   3. Neither the page nor what the script printed may contain `client-key-data`,
-      `client-certificate-data`, `BEGIN ` or `token:` (the Secret it read is the plane's admin
-      kubeconfig), and the `XDG_RUNTIME_DIR` directory must be empty again, so the script
-      removed its kubeconfig directory.
-   4. The page must have mode 600.
-   5. `hack/fixtures/admin-dashboard/selftest.sh` must exit 0, whether or not check 1 passed.
+   4. Neither the page nor what the script printed may contain `client-key-data`,
+      `client-certificate-data`, `BEGIN ` or `token:` (the Secret it read holds the plane's
+      internal admin kubeconfig, the target cluster of `ProviderConfig` `local`), and the
+      `XDG_RUNTIME_DIR` directory must be empty again, so the script removed its kubeconfig
+      directory.
+   5. The page must have mode 600.
+   6. `hack/fixtures/admin-dashboard/selftest.sh` must exit 0, whether or not check 2 passed.
       It needs no plane: it runs the script against a stub kubectl with canned fake answers,
       once per case. The cases are the files of `hack/fixtures/admin-dashboard/cases/`, and the
       check requires every one of them `ok` (its name gives no number; a case file without
@@ -385,7 +400,10 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    five checks followed the same day: 238 PASS, 0 FAIL, 2 SKIP. Those runs were before the raw
    pod read, the current-context rule, the pod-list count in check 2 and the four cases added
    to the self-test (17 cases, all `ok` by hand on 2026-12-06 with the same jq and kubectl
-   versions); a harness run with them followed that day: 238 PASS, 0 FAIL, 2 SKIP. The harness's target cluster is the plane itself, which
+   versions); a harness run with them followed that day: 238 PASS, 0 FAIL, 2 SKIP. Those
+   checks are numbered 2 to 6 now: check 1 (the `Role` for `local-kubeconfig`) and the run as
+   the read-only identity instead of the admin kubeconfig were added on 2026-12-09 and have not
+   been run on the harness yet. The harness's target cluster is the plane itself, which
    has no scheduler and no kubelet, so a run proves the ProviderConfig, Secret and kubeconfig
    path, an answered pod list and the row of one `Pending` Pod, not a running pod from a real
    cluster.
@@ -413,7 +431,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `pkill` and `pgrep` (procps; the supervisor clears a dead generator's session with `pkill`,
    and check 19 reads that session with `pgrep`). The step sits here, inside the Workload probe,
    because the served page is asserted on a namespace that holds Workloads, and `workload-probe`
-   still does until step 10. Check 1 guards the rest (no SKIP line, nothing counted: its FAIL
+   still does until step 11. Check 1 guards the rest (no SKIP line, nothing counted: its FAIL
    reports the cause and stderr names the logs). In the order they run: checks 1 to 7 are the
    loopback endpoint as it stands, checks 8 to 14 the public listener, checks 15 to 21 the kill
    and restart path.
@@ -440,7 +458,9 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       line of the script for that page (`<UTC time> admin dashboard: <page> (...)`), and neither
       that log nor the page as served in check 2 contains `client-key-data`,
       `client-certificate-data`, `BEGIN ` or `token:` (every run reads the kubeconfig Secret
-      behind `ProviderConfig` `local`).
+      behind `ProviderConfig` `local`, as the read-only identity, through the `Role` of step 8).
+      The generator runs with `.work/native/home/kubeconfig-dashboard`, the read-only identity
+      (step 10 checks that), so check 2 proves the served page renders under those rights.
    8. The public listener is bound on `127.0.0.1:18097` and on no other address on that port
       (read from `ss -ltn`, `netstat -ltn` without `ss`). The harness binds it on loopback, so
       provider-helm's webhook stays the plane's only all-interfaces listener here.
@@ -485,7 +505,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       `/healthz` with 200 `ok` within the same wait (the delay is now twice the first), and
       after that the supervisor is the same process and the API server answers `/readyz`.
    18. The generator's environment. `verify` finds the generator among the supervisor's children
-      by its arguments (`dashboard-generator` and the plane's kubeconfig) and reads the names,
+      by its arguments (`dashboard-generator` and the plane's read-only
+      `kubeconfig-dashboard`) and reads the names,
       never the values, of `/proc/<pid>/environ`, the block the process was started with:
       `PATH`, `HOME` and `KUBECTL` must be there, and nothing outside the supervisor's
       allow-list (those three, `XDG_RUNTIME_DIR`, `ADMIN_DASHBOARD_REQUEST_TIMEOUT`,
@@ -545,7 +566,50 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    host, with the plane itself as the only target cluster: not the image (its `jq`, its copy of
    the script under `/usr/local/bin`), not the SSH port forward the page is reached through on
    Railway, and the restart only with the harness's 2 s delay, not the image's 60 s.
-10. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
+10. **Admin dashboard identity** (`dashboard_reader_probe`; seventeen check lines, or one SKIP
+   line when the supervisor starts no dashboard: `CONTROL_PLANE_DASHBOARD` not `true` for
+   `verify`, or no `jq` or GNU `timeout` on the host). The read-only identity the supervisor runs
+   the generator as (`dashboard_rbac_apply` in `control-plane.sh`): the client certificate
+   `dashboard-reader` (CN `control-plane-dashboard-reader`, O `control-plane:dashboard-readers`)
+   in `.work/native/home/kubeconfig-dashboard`. Every permission is asked with that kubeconfig
+   (`kubectl auth can-i`, a SelfSubjectAccessReview), not by impersonation from the admin
+   kubeconfig, so the certificate and the group it carries are what is exercised. A "yes" must
+   be exit status 0 and `yes` on stdout; a "no" exit status 1 and `no` on stdout (optionally
+   followed by ` - <reason>`), so an error cannot pass as a "no". After step 9, so the generator
+   checked last is the one the supervisor restarted there.
+   1. The ClusterRole `control-plane-dashboard-reader` has exactly two rules, `get` and `list`
+      on `kubernetesclusters` and `workloads` (`platform.railway.crossplane.io`) and `get` on
+      `providerconfigs` (`kubernetes.m.crossplane.io`), and the ClusterRoleBinding of the same
+      name gives it to one subject, the Group `control-plane:dashboard-readers`.
+   2. The kubeconfig has mode 600, its server is `https://127.0.0.1:16443`
+      (`CONTROL_PLANE_APISERVER_PORT`), and `kubectl auth whoami` with it answers user
+      `control-plane-dashboard-reader`, in the Group `control-plane:dashboard-readers` and not in
+      `system:masters`. On a FAIL, stderr points at the supervisor's UP banner and its WARNING
+      lines.
+   3. to 5. `can-i` answers yes: `list kubernetesclusters.platform.railway.crossplane.io -A`,
+      `list workloads.platform.railway.crossplane.io -A`,
+      `get providerconfigs.kubernetes.m.crossplane.io -n workload-probe`.
+   6. to 15. `can-i` answers no: `create`, `delete` and `patch` on
+      `workloads.platform.railway.crossplane.io -n workload-probe`; `create
+      kubernetesclusters.platform.railway.crossplane.io -n workload-probe`; `list secrets -A`;
+      `get secrets -n crossplane-system` and, by name, `get secret/railway-creds` and `get
+      secret/digitalocean-creds` there (the namespace the supervisor writes the provider token
+      Secrets to, `CONTROL_PLANE_CROSSPLANE_NAMESPACE`); `get secret/hermes-probe-env -n
+      workload-probe` (step 8's `Role` names `local-kubeconfig` alone); `create
+      clusterrolebindings`.
+   16. A real write: `kubectl annotate` of the Workload `probe-manifests` with that kubeconfig
+      must fail with `(Forbidden)` from the API server, and the annotation must not be on the XR
+      afterwards (read with the admin kubeconfig, so a missing XR fails).
+   17. The supervisor's generator (found as in step 9, check 18) has
+      `.work/native/home/kubeconfig-dashboard` as its sixth argument and
+      `.work/native/home/kubeconfig` as none, and no process is a generator, or a run of the
+      script for the served page, with `--kubeconfig .work/native/home/kubeconfig`. Awaited up to
+      60 s.
+
+   Added on 2026-12-09; not yet run on the harness. The `KubernetesCluster` probe checks the
+   per-cluster half of the same identity (the composed `Role` and `RoleBinding`;
+   `hack/fixtures/kubernetescluster/README.md`, step 3).
+11. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
    `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
    here, it was first asked for in step 5) and waits up to 300 s, for those five and for
    `probe-hostpath`, deleted in step 2: no Object or Release labelled with any of the six composite

@@ -172,10 +172,17 @@
 # 7); it is not repeated here.
 #
 # Admin dashboard: before the Workload probe tears down, `verify` runs
-# hack/admin-dashboard.sh against the plane for namespace workload-probe, and
-# the script's own self-test (five checks, or one SKIP line without jq on the
+# hack/admin-dashboard.sh against the plane for namespace workload-probe, as
+# the read-only identity the supervisor runs its generator as
+# (kubeconfig-dashboard, Group control-plane:dashboard-readers), and the
+# script's own self-test (six checks, or one SKIP line without jq on the
 # host). What each one asserts is in hack/fixtures/workload/README.md ("What
-# `verify` does with it", step 8); it is not repeated here.
+# `verify` does with it", step 8); it is not repeated here. After the endpoint
+# checks below, dashboard_reader_probe checks that identity itself: the
+# ClusterRole and binding, the certificate, what `kubectl auth can-i` answers
+# with that kubeconfig, a refused write and the generator's arguments (step
+# 10 of the same README). The KubernetesCluster probe checks the Role and
+# RoleBinding its Composition composes for the same identity.
 #
 # Admin dashboard endpoint: `build` compiles ./cmd/dashboard into $BIN and the
 # supervisor serves the page on 127.0.0.1:18096 (CONTROL_PLANE_DASHBOARD_PORT), rewritten
@@ -341,7 +348,8 @@ sup_pid() { pgrep -f '^bash [^ ]*cluster/images/control-plane/control-plane\.sh$
 # dashboard_launch): no path under $BIN is on its command line, so the pattern
 # `down` finds everything else by does not find it. Matched on its exact
 # arguments, never by a pattern: the name in the fourth and this plane's
-# internal kubeconfig in the sixth, which also keeps the generator of a plane
+# read-only dashboard-reader kubeconfig (kubeconfig-dashboard, never the
+# internal admin one) in the sixth, which also keeps the generator of a plane
 # in another NATIVE_WORK out; whatever follows the sixth is not looked at, so
 # an argument the supervisor adds at the end changes nothing here. A command
 # line that cannot be read (the process is gone, or is not ours) is skipped.
@@ -355,7 +363,7 @@ dashboard_generator_pids() {
   for f in /proc/[0-9]*/cmdline; do
     a=()
     mapfile -d '' -t a 2>/dev/null <"$f" || continue
-    [ "${a[3]:-}" = dashboard-generator ] && [ "${a[5]:-}" = "${HOME_DIR}/kubeconfig" ] || continue
+    [ "${a[3]:-}" = dashboard-generator ] && [ "${a[5]:-}" = "${HOME_DIR}/kubeconfig-dashboard" ] || continue
     p="${f#/proc/}"; printf '%s\n' "${p%/cmdline}"
   done
 }
@@ -381,7 +389,8 @@ dashboard_generator_workdir() {
 }
 # The pids of the runs of the dashboard script for this plane's served page,
 # one per line: GNU timeout and, under it, the script, each with `--kubeconfig
-# <this plane's kubeconfig>` and `--output <the served page>` on its command
+# <this plane's read-only kubeconfig-dashboard>` and `--output <the served
+# page>` on its command
 # line. timeout puts the run in a process group of its own, so neither the
 # generator's group nor the $BIN pattern reaches these two (the script's
 # kubectl children are under $BIN, its jq is not); `down` needs them when the
@@ -396,7 +405,7 @@ dashboard_run_pids() {
     mapfile -d '' -t a 2>/dev/null <"$f" || continue
     kc=0; out=0
     for i in "${!a[@]}"; do
-      if [ "${a[$i]}" = --kubeconfig ] && [ "${a[$((i+1))]:-}" = "${HOME_DIR}/kubeconfig" ]; then kc=1; fi
+      if [ "${a[$i]}" = --kubeconfig ] && [ "${a[$((i+1))]:-}" = "${HOME_DIR}/kubeconfig-dashboard" ]; then kc=1; fi
       if [ "${a[$i]}" = --output ] && [ "${a[$((i+1))]:-}" = "$page" ]; then out=1; fi
     done
     [ "$kc" = 1 ] && [ "$out" = 1 ] || continue
@@ -568,6 +577,74 @@ dashboard_env_ok() {
   local n
   for n in PATH HOME KUBECTL; do grep -qx "$n" <<<"$1" || return 1; done
   ! grep -qvxE "${DASHBOARD_ENV_ALLOWED}" <<<"$1"
+}
+# dashboard_off_reason: why the supervisor starts no dashboard for this verify
+# (and so writes no read-only kubeconfig and applies no ClusterRole), or
+# nothing when it does. The same three conditions dashboard_endpoint_probe
+# skips on; never fails.
+dashboard_off_reason() {
+  if [ "${CONTROL_PLANE_DASHBOARD:-true}" != true ]; then
+    printf 'CONTROL_PLANE_DASHBOARD is not true for verify: the dashboard is turned off'
+  elif ! command -v jq >/dev/null 2>&1; then
+    printf 'jq is not installed on this host; the supervisor starts no dashboard without it'
+  elif ! command -v timeout >/dev/null 2>&1; then
+    printf 'timeout is not installed on this host, GNU coreutils; the supervisor starts no dashboard without it'
+  fi
+  return 0
+}
+# reader_can_i WANT KUBECTL KUBECONFIG ARGS...: `kubectl auth can-i ARGS`
+# asked as the identity of KUBECONFIG answers WANT (yes or no). The answer is
+# read from stdout as well as the exit status: can-i exits 1 for a "no" and
+# for an error alike, so an unreachable API server, a bad flag or a kubeconfig
+# that cannot be read never passes as a "no". A "no" may carry the
+# authorizer's reason after " - ".
+reader_can_i() {
+  local want="$1" out rc=0
+  shift
+  out="$("$1" --kubeconfig "$2" auth can-i "${@:3}" 2>/dev/null)" || rc=$?
+  case "$want" in
+    yes) [ "$rc" = 0 ] && [ "$out" = yes ] ;;
+    no)  [ "$rc" = 1 ] && case "$out" in no|"no - "*) true ;; *) false ;; esac ;;
+    *)   return 1 ;;
+  esac
+}
+# reader_write_refused KUBECTL READER ADMIN NS RESOURCE NAME: a real write as
+# the identity of READER, an annotate of NAME, is refused by the API server
+# with Forbidden (kubectl's "(Forbidden)", not any other failure), and the
+# annotation is not on the object afterwards, read with ADMIN (an object that
+# cannot be read fails, so a missing object cannot pass).
+reader_write_refused() {
+  local err got
+  err="$("$1" --kubeconfig "$2" -n "$4" annotate "$5" "$6" control-plane-dashboard-reader-probe=written --overwrite 2>&1 >/dev/null)" && return 1
+  printf '%s' "$err" | grep -qF '(Forbidden)' || return 1
+  got="$("$1" --kubeconfig "$3" -n "$4" get "$5" "$6" -o jsonpath='{.metadata.annotations.control-plane-dashboard-reader-probe}')" || return 1
+  [ -z "$got" ]
+}
+# dashboard_generator_identity_ok SUP: the dashboard generator the supervisor
+# SUP started carries this plane's read-only kubeconfig (kubeconfig-dashboard)
+# as its sixth argument and the internal admin kubeconfig as none of its
+# arguments, and no process of this plane is a generator or a run of the
+# script (`--output <the served page>`) with `--kubeconfig` the internal admin
+# kubeconfig. dashboard_generator_pid matches the read-only kubeconfig only,
+# so the scan is what finds a generator still started with the admin one.
+dashboard_generator_identity_ok() {
+  local p f x i admin="${HOME_DIR}/kubeconfig" page="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
+  local -a a=()
+  p="$(dashboard_generator_pid "${1:-}")"; [ -n "$p" ] || return 1
+  mapfile -d '' -t a 2>/dev/null <"/proc/${p}/cmdline" || return 1
+  [ "${a[5]:-}" = "${HOME_DIR}/kubeconfig-dashboard" ] || return 1
+  for x in "${a[@]}"; do [ "$x" != "$admin" ] || return 1; done
+  for f in /proc/[0-9]*/cmdline; do
+    a=()
+    mapfile -d '' -t a 2>/dev/null <"$f" || continue
+    [ "${a[3]:-}" = dashboard-generator ] && [ "${a[5]:-}" = "$admin" ] && return 1
+    for i in "${!a[@]}"; do
+      if [ "${a[$i]}" = --kubeconfig ] && [ "${a[$((i+1))]:-}" = "$admin" ]; then
+        for x in "${a[@]}"; do [ "$x" != "$page" ] || return 1; done
+      fi
+    done
+  done
+  return 0
 }
 # etcd requires a client certificate from its own CA; verify borrows the
 # supervisor's identity from the state root's PKI.
@@ -1137,13 +1214,17 @@ product_api_ready() {
 # resource references them), so they go with the XR unaided. SECRET is the
 # kubeconfig Secret the provider writes for the Cluster
 # (spec.connectionSecretName); with the fake token it is never written, so it
-# is only required to be absent, not to have existed. Returns 0 once the
-# Cluster, both ProviderConfigs and the XR are gone and no SECRET remains
-# (within 90 s), 1 otherwise.
+# is only required to be absent, not to have existed. The composed Role and
+# RoleBinding <XR>-dashboard-reader (the admin dashboard's read of SECRET) go
+# with the XR as well, by name, so a leftover grant cannot outlive its
+# cluster. Returns 0 once the Cluster, both ProviderConfigs, the Role, the
+# RoleBinding and the XR are gone and no SECRET remains (within 90 s), 1
+# otherwise.
 kubernetescluster_teardown() {
   local ns="$1" xr="$2" secret="$3" k=("$BIN/kubectl" --kubeconfig "$KC")
   local xrk=kubernetesclusters.platform.railway.crossplane.io cl=cluster.kubernetes.digitalocean.m.crossplane.io c
   local pcs=providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io
+  local rbac="role.rbac.authorization.k8s.io/${xr}-dashboard-reader rolebinding.rbac.authorization.k8s.io/${xr}-dashboard-reader"
   "${k[@]}" -n "$ns" delete "$xrk" "$xr" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   if ! wait_until 20 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ]' \
       _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl"; then
@@ -1154,7 +1235,9 @@ kubernetescluster_teardown() {
   wait_until 90 bash -c '[ -z "$("$1" --kubeconfig "$2" -n "$3" get "$5" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
       && [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$8" -l "crossplane.io/composite=$4" -o name 2>/dev/null)" ] \
       && ! "$1" --kubeconfig "$2" -n "$3" get "$6" "$4" >/dev/null 2>&1 \
-      && ! "$1" --kubeconfig "$2" -n "$3" get secret "$7" >/dev/null 2>&1' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk" "$secret" "$pcs"
+      && ! "$1" --kubeconfig "$2" -n "$3" get secret "$7" >/dev/null 2>&1 \
+      && for r in $9; do ! "$1" --kubeconfig "$2" -n "$3" get "$r" >/dev/null 2>&1 || exit 1; done' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$cl" "$xrk" "$secret" "$pcs" "$rbac"
 }
 
 # Round trip through hack/fixtures/kubernetescluster against the plane's own
@@ -1195,6 +1278,11 @@ kubernetescluster_probe() {
   # Not a pin: a fake DOKS slug the probe writes into the Cluster's status to
   # exercise the Composition's observed-version branch (see below).
   local obsver=1.99.9-do.0
+  # The Role and RoleBinding the Composition composes for the admin dashboard
+  # (named after the XR), the dashboard's read-only kubeconfig, and why the
+  # supervisor wrote none (empty when it did).
+  local rb="${xr}-dashboard-reader" rkc="${KC_READER}" off
+  off="$(dashboard_off_reason)"
   product_api_ready "$xrd" "$comp" || return 0
   # The XRD declares the first seven; Crossplane copies them into the CRD it
   # generates (internal/xcrd/crd.go in v2.2.1) and appends its own five, the
@@ -1244,6 +1332,35 @@ kubernetescluster_probe() {
         [ "$("$1" --kubeconfig "$2" -n "$3" get "$r" "$4" \
           -o jsonpath="{.metadata.labels.crossplane\.io/composite}|{.spec.credentials.secretRef.name} {.spec.credentials.secretRef.key}" 2>/dev/null)" = "$4|$7 $8" ] || exit 1
       done' _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$pck" "$pch" "$secret" "$key"
+  # The admin dashboard's read of this cluster's kubeconfig. Its generator runs
+  # as the read-only group control-plane:dashboard-readers, which has no
+  # Secret access of its own; the Composition composes a Role that grants get
+  # on the kubeconfig Secret alone, by name, and a RoleBinding that gives it to
+  # that group. Each rule is printed field by field ({range} over every list),
+  # so a second rule, a second verb or a second Secret name is a FAIL. Neither
+  # object reports a condition; they are ready when they exist.
+  check "Composition rendered Role ${rb} in ${ns} (one rule: apiGroups [\"\"], resources [secrets], verbs [get], resourceNames [${secret}]) and RoleBinding ${rb} (roleRef Role ${rb}, one subject: Group control-plane:dashboard-readers), both labelled crossplane.io/composite=${xr}" \
+    wait_until 90 bash -c '
+      [ "$("$1" --kubeconfig "$2" -n "$3" get role.rbac.authorization.k8s.io "$5" \
+        -o jsonpath="{.metadata.labels.crossplane\.io/composite}|{range .rules[*]}{range .apiGroups[*]}g={@},{end}{range .resources[*]}r={@},{end}{range .verbs[*]}v={@},{end}{range .resourceNames[*]}n={@},{end};{end}" 2>/dev/null)" \
+        = "$4|g=,r=secrets,v=get,n=$6,;" ] || exit 1
+      [ "$("$1" --kubeconfig "$2" -n "$3" get rolebinding.rbac.authorization.k8s.io "$5" \
+        -o jsonpath="{.metadata.labels.crossplane\.io/composite}|{.roleRef.apiGroup}/{.roleRef.kind}/{.roleRef.name}|{range .subjects[*]}{.kind}/{.name};{end}" 2>/dev/null)" \
+        = "$4|rbac.authorization.k8s.io/Role/$5|Group/control-plane:dashboard-readers;" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$rb" "$secret"
+  # The same grant as the API server decides it, asked with the dashboard's
+  # own kubeconfig, so the certificate and its group are what is exercised.
+  # can-i answers from RBAC alone: the Secret need not exist (with the fake
+  # token it never does). The supervisor writes that kubeconfig only when it
+  # starts the dashboard, hence the SKIP.
+  if [ -z "$off" ]; then
+    check "the dashboard's read-only kubeconfig (kubeconfig-dashboard, Group control-plane:dashboard-readers) may get Secret ${secret} in ${ns}: kubectl auth can-i get secret/${secret} answers yes (the composed Role ${rb})" \
+      wait_until 30 reader_can_i yes "$BIN/kubectl" "$rkc" get "secret/${secret}" -n "$ns"
+    check "the dashboard's read-only kubeconfig may not get Secret some-other-name in ${ns}: kubectl auth can-i get secret/some-other-name answers no (the Role names one Secret)" \
+      reader_can_i no "$BIN/kubectl" "$rkc" get secret/some-other-name -n "$ns"
+  else
+    printf 'SKIP  the dashboard read-only identity'"'"'s can-i on Secret %s (yes) and on some-other-name (no) in %s (%s)\n' "$secret" "$ns" "$off"
+  fi
   # The Composition sets these from the spec on its first pass, before any
   # observed state exists, so they do not depend on the provider's result.
   check "XR ${xr} publishes status.kubeconfigSecretName ${secret} (set by the Composition from spec.connectionSecretName)" \
@@ -1310,7 +1427,7 @@ kubernetescluster_probe() {
       wait_until 120 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.version}" 2>/dev/null | grep -qxF "$6"' \
       _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk" "$obsver"
   fi
-  check "deleting XR ${xr} removes the composed Cluster, both composed ProviderConfigs and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
+  check "deleting XR ${xr} removes the composed Cluster, both composed ProviderConfigs, the composed Role and RoleBinding ${rb} and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
     kubernetescluster_teardown "$ns" "$xr" "$secret"
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
@@ -1894,10 +2011,12 @@ workload_publish_probe() {
 # and of RailwayPublishTarget by server-side dry run, always; and, only on a
 # plane that holds the documented fake RAILWAY_TOKEN (workload_publish_gate), the
 # round trip of workload_publish_probe. Before the teardown (section 6) the
-# admin dashboard script is run against the Workloads still standing: it must
-# write a page that shows them and one pod, and must leak nothing of the
-# kubeconfig Secret it reads the pods with; its self-test is run there too
-# (one SKIP line for all of it without jq). Runs inside verify (it
+# admin dashboard script is run against the Workloads still standing, as the
+# read-only dashboard identity: it must write a page that shows them and one
+# pod, and must leak nothing of the kubeconfig Secret it reads the pods with;
+# its self-test is run there too (one SKIP line for all of it without jq).
+# Section 6b checks the supervisor's dashboard and 6c the read-only identity
+# itself (dashboard_reader_probe). Runs inside verify (it
 # uses `check` and `fails`); setup failures are failures, as in functions_probe.
 workload_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") fx="${REPO}/hack/fixtures/workload"
@@ -2398,17 +2517,41 @@ workload_probe() {
   # script needs jq, which nothing else in verify does: one SKIP line without
   # it. The three page checks run only when the script ran (one cause, one
   # FAIL).
+  #
+  # The script runs with the read-only kubeconfig the supervisor writes for
+  # its own generator (kubeconfig-dashboard, Group
+  # control-plane:dashboard-readers), not the admin one, so a passing page
+  # proves it renders under those rights. That group may read no Secret except
+  # by name, through the Role and RoleBinding the KubernetesCluster
+  # Composition composes per cluster. ProviderConfig local is no
+  # KubernetesCluster, so the harness applies the same pair for it, by hand:
+  # get on Secret local-kubeconfig alone, in this namespace (it goes with the
+  # namespace in section 7). The supervisor writes that kubeconfig only when
+  # it starts the dashboard; otherwise the run is one SKIP line and the
+  # self-test still runs.
   if command -v jq >/dev/null 2>&1; then
     dash="$(mktemp -d "${NATIVE_WORK}/admin-dashboard.XXXXXX")" && mkdir -m 700 "$dash/run" || dash=""
     if [ -z "$dash" ]; then
       printf 'FAIL  hack/admin-dashboard.sh could not be run: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
+    elif [ -n "$(dashboard_off_reason)" ]; then
+      printf 'SKIP  hack/admin-dashboard.sh run as the read-only dashboard identity for namespace %s: the Role for Secret %s, the run, the page content with a pod row, no kubeconfig material, mode 600 (%s; the supervisor then writes no read-only kubeconfig)\n' \
+        "$ns" "$kc_secret" "$(dashboard_off_reason)"
     else
+      check "Role and RoleBinding local-dashboard-reader apply in ${ns}: get on Secret ${kc_secret} alone (resourceNames), for Group control-plane:dashboard-readers (the harness's stand-in for the pair the KubernetesCluster Composition composes; ProviderConfig local is no KubernetesCluster)" \
+        bash -c 'printf "%s\n" \
+          "apiVersion: rbac.authorization.k8s.io/v1" "kind: Role" "metadata:" "  name: local-dashboard-reader" "  namespace: $3" \
+          "rules:" "- apiGroups: [\"\"]" "  resources: [\"secrets\"]" "  resourceNames: [\"$4\"]" "  verbs: [\"get\"]" "---" \
+          "apiVersion: rbac.authorization.k8s.io/v1" "kind: RoleBinding" "metadata:" "  name: local-dashboard-reader" "  namespace: $3" \
+          "roleRef:" "  apiGroup: rbac.authorization.k8s.io" "  kind: Role" "  name: local-dashboard-reader" \
+          "subjects:" "- apiGroup: rbac.authorization.k8s.io" "  kind: Group" "  name: control-plane:dashboard-readers" \
+            | "$1" --kubeconfig "$2" apply --server-side --force-conflicts -f - >/dev/null' \
+        _ "$BIN/kubectl" "$KC" "$ns" "$kc_secret"
       "${k[@]}" -n "$ns_m" apply -f "$fx/probe-dashboard-pod.yaml" >/dev/null 2>"$dash/pod.err" \
         || printf 'Pod %s could not be created in namespace %s (%s); the dashboard page check will miss its row\n' \
              "$dash_pod" "$ns_m" "$(head -n 1 "$dash/pod.err" 2>/dev/null | cut -c1-300)" >&2
-      check "hack/admin-dashboard.sh runs against the plane (KUBECTL from the harness, --kubeconfig the plane's admin kubeconfig, --namespace ${ns}) and exits 0" \
+      check "hack/admin-dashboard.sh runs against the plane (KUBECTL from the harness, --kubeconfig the read-only kubeconfig-dashboard of Group control-plane:dashboard-readers, --namespace ${ns}) and exits 0" \
         bash -c 'XDG_RUNTIME_DIR="$5" KUBECTL="$1" "$3" --kubeconfig "$2" --namespace "$4" --output "$6" >"$7" 2>&1' \
-        _ "$BIN/kubectl" "$KC" "${REPO}/hack/admin-dashboard.sh" "$ns" "$dash/run" "$dash/index.html" "$dash/out.log"
+        _ "$BIN/kubectl" "$KC_READER" "${REPO}/hack/admin-dashboard.sh" "$ns" "$dash/run" "$dash/index.html" "$dash/out.log"
       dash_ok="${_check_ok}"
       if [ "${dash_ok}" = 1 ]; then
         # Only the data-* attributes (the contract stated in the script's
@@ -2425,9 +2568,11 @@ workload_probe() {
             grep -qF "data-pod=\"$7\" data-status=\"Pending\"" "$1" || exit 1
             grep -qE ", [1-9][0-9]* pods?, 0 clusters could not be read, 0 pod lists could not be read\)\$" "$2"' \
           _ "$dash/index.html" "$dash/out.log" "$ns" "$xr_m" "$xr_h" "$xr_o" "$dash_pod"
-        # The Secret the script read is the plane's admin kubeconfig. None of
-        # its material may reach the page or the script's output, and the
-        # directory the kubeconfig file was written in must be gone.
+        # The Secret the script read holds the plane's internal admin
+        # kubeconfig (the target cluster of ProviderConfig local). None of
+        # its material, nor of the read-only kubeconfig the script ran with,
+        # may reach the page or the script's output, and the directory the
+        # kubeconfig file was written in must be gone.
         check "the dashboard page and the script's output hold no kubeconfig material (client-key-data, client-certificate-data, 'BEGIN ', 'token:') and the script left no temporary kubeconfig directory behind" \
           bash -c '! grep -qE "$4" "$1" "$2" && [ -z "$(ls -A "$3")" ]' \
           _ "$dash/index.html" "$dash/out.log" "$dash/run" "$dash_marks"
@@ -2442,6 +2587,8 @@ workload_probe() {
       # section 7 would take it at once; it is deleted here anyway, so that
       # section still proves what the Workloads' own deletion removes.
       "${k[@]}" -n "$ns_m" delete pod "$dash_pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    fi
+    if [ -n "$dash" ]; then
       # The script's failure and refusal paths (an unreadable cluster, a
       # kubeconfig outside the allow-list or without a usable current context,
       # a Secret of another namespace, an oversized or malformed pod list, ...)
@@ -2464,8 +2611,17 @@ workload_probe() {
   # verify's own because the served page is asserted on a namespace the plane
   # holds Workloads in, and this is the last point at which it does (section 7
   # deletes them). It kills the dashboard server and the generator and waits
-  # for the supervisor to restart them; nothing below needs either.
+  # for the supervisor to restart them; only 6c reads the restarted generator
+  # (its arguments).
   dashboard_endpoint_probe "$ns" "$dash_marks"
+
+  # 6c. The identity the supervisor runs the generator as: its ClusterRole
+  # and binding, its certificate, what it may and may not do (asked with its
+  # own kubeconfig), one real write refused, and the running generator (the
+  # one 6b restarted) carrying that kubeconfig. After 6b so that the
+  # replacement generator is the one checked; a Workload still stands for the
+  # write attempt.
+  dashboard_reader_probe "$ns" "$xr_m" "$xrk"
 
   # 7. Deletion must cascade on its own: XRs -> Objects and Releases -> the
   # objects they applied, the target namespaces included (the plane's
@@ -2494,6 +2650,78 @@ workload_probe() {
   # Terminating for good, which fails the next run at its first step.
   [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" || true
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
+}
+
+# dashboard_reader_probe NS XR XRK: the read-only identity the supervisor runs
+# the admin dashboard generator as (dashboard_rbac_apply in control-plane.sh):
+# the client certificate dashboard-reader (CN control-plane-dashboard-reader,
+# O control-plane:dashboard-readers) in HOME_DIR/kubeconfig-dashboard, bound
+# to the ClusterRole control-plane-dashboard-reader. NS is a namespace with
+# ProviderConfig local and the Workload XR (resource XRK) standing; the write
+# attempt is made on that XR. The permissions are asked with the reader's own
+# kubeconfig (`kubectl auth can-i`, a SelfSubjectAccessReview), not by
+# impersonation from the admin kubeconfig, so the certificate and the group
+# it carries are what is exercised. Seventeen checks (the ClusterRole and its
+# binding, the kubeconfig and whoami, three can-i yes, ten can-i no, the
+# refused write, the generator's arguments), or one SKIP line when the
+# supervisor starts no dashboard (dashboard_off_reason). The provider token Secrets are asked for in the
+# namespace the supervisor writes them to, CONTROL_PLANE_CROSSPLANE_NAMESPACE
+# (crossplane-system by default; write_token_credentials and token_checks).
+# Runs inside verify (it uses `check`, `fails`, KC and KC_READER).
+dashboard_reader_probe() {
+  local ns="$1" xr="$2" xrk="$3" rkc="${KC_READER}" sup q off
+  local cns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}" wl=workloads.platform.railway.crossplane.io
+  local kcl=kubernetesclusters.platform.railway.crossplane.io pck=providerconfigs.kubernetes.m.crossplane.io
+  local -a qa
+  off="$(dashboard_off_reason)"
+  if [ -n "$off" ]; then
+    printf 'SKIP  the admin dashboard read-only identity: ClusterRole and ClusterRoleBinding control-plane-dashboard-reader, the kubeconfig-dashboard certificate, its can-i answers, a refused write and the generator'"'"'s kubeconfig (%s)\n' "$off"
+    return 0
+  fi
+  check "ClusterRole control-plane-dashboard-reader exists with exactly two rules, get and list on kubernetesclusters and workloads (platform.railway.crossplane.io) and get on providerconfigs (kubernetes.m.crossplane.io), and ClusterRoleBinding control-plane-dashboard-reader gives it to one subject, Group control-plane:dashboard-readers" bash -c '
+    [ "$("$1" --kubeconfig "$2" get clusterrole.rbac.authorization.k8s.io control-plane-dashboard-reader \
+      -o jsonpath="{range .rules[*]}{range .apiGroups[*]}g={@},{end}{range .resources[*]}r={@},{end}{range .verbs[*]}v={@},{end}{range .resourceNames[*]}n={@},{end}{range .nonResourceURLs[*]}u={@},{end};{end}" 2>/dev/null)" \
+      = "g=platform.railway.crossplane.io,r=kubernetesclusters,r=workloads,v=get,v=list,;g=kubernetes.m.crossplane.io,r=providerconfigs,v=get,;" ] || exit 1
+    [ "$("$1" --kubeconfig "$2" get clusterrolebinding.rbac.authorization.k8s.io control-plane-dashboard-reader \
+      -o jsonpath="{.roleRef.apiGroup}/{.roleRef.kind}/{.roleRef.name}|{range .subjects[*]}{.kind}/{.name};{end}" 2>/dev/null)" \
+      = "rbac.authorization.k8s.io/ClusterRole/control-plane-dashboard-reader|Group/control-plane:dashboard-readers;" ]' \
+    _ "$BIN/kubectl" "$KC"
+  # auth whoami is a SelfSubjectReview: the API server says who the
+  # certificate authenticates as. The kubeconfig's server is read with
+  # `config view`, which redacts the credentials.
+  check "the read-only kubeconfig kubeconfig-dashboard has mode 600, points at https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}, and authenticates (kubectl auth whoami) as user control-plane-dashboard-reader in Group control-plane:dashboard-readers and not in system:masters" bash -c '
+    [ "$(stat -c %a "$2")" = 600 ] || exit 1
+    [ "$("$1" --kubeconfig "$2" config view -o jsonpath="{.clusters[0].cluster.server}")" = "https://127.0.0.1:$3" ] || exit 1
+    w=$("$1" --kubeconfig "$2" auth whoami -o jsonpath="{.status.userInfo.username}|,{range .status.userInfo.groups[*]}{@},{end}") || exit 1
+    [ "${w%%|*}" = control-plane-dashboard-reader ] || exit 1
+    case "${w#*|}" in *,control-plane:dashboard-readers,*) ;; *) exit 1 ;; esac
+    case "${w#*|}" in *,system:masters,*) exit 1 ;; esac' \
+    _ "$BIN/kubectl" "$rkc" "${CONTROL_PLANE_APISERVER_PORT}"
+  [ "${_check_ok}" = 1 ] || printf 'the read-only kubeconfig %s is missing or does not authenticate as the dashboard reader; see the "dashboard:" line of the supervisor'"'"'s UP banner and its WARNING lines about the read-only identity\n' "$rkc" >&2
+  # What the page needs, one question each.
+  for q in "list ${kcl} -A" "list ${wl} -A" "get ${pck} -n ${ns}"; do
+    read -ra qa <<<"$q"
+    check "the dashboard's read-only kubeconfig may ${q}: kubectl auth can-i answers yes" \
+      reader_can_i yes "$BIN/kubectl" "$rkc" "${qa[@]}"
+  done
+  # What it must not do: change the product APIs, read Secrets by type or the
+  # provider token Secrets by name (the Railway and DigitalOcean tokens, in
+  # ${cns}), read a Secret of NS other than the one the harness's Role names
+  # (section 6), or grant itself more.
+  for q in "create ${wl} -n ${ns}" "delete ${wl} -n ${ns}" "patch ${wl} -n ${ns}" "create ${kcl} -n ${ns}" \
+           "list secrets -A" "get secrets -n ${cns}" "get secret/railway-creds -n ${cns}" \
+           "get secret/digitalocean-creds -n ${cns}" "get secret/hermes-probe-env -n ${ns}" "create clusterrolebindings"; do
+    read -ra qa <<<"$q"
+    check "the dashboard's read-only kubeconfig may not ${q}: kubectl auth can-i answers no" \
+      reader_can_i no "$BIN/kubectl" "$rkc" "${qa[@]}"
+  done
+  check "a real write with the read-only kubeconfig is refused: kubectl annotate of Workload ${xr} in ${ns} fails with Forbidden and the annotation is not on the XR afterwards (read with the admin kubeconfig)" \
+    reader_write_refused "$BIN/kubectl" "$rkc" "$KC" "$ns" "$xrk" "$xr"
+  # The generator 6b left running (a replacement, after its kill there);
+  # awaited, since the supervisor may be between a death and a restart.
+  sup="$(sup_pid || true)"
+  check "the supervisor's dashboard generator runs with the read-only kubeconfig: its sixth argument is ${HOME_DIR}/kubeconfig-dashboard, none is ${HOME_DIR}/kubeconfig, and no generator or run of the script for the served page has --kubeconfig ${HOME_DIR}/kubeconfig (awaited up to 60 s)" \
+    wait_until 60 dashboard_generator_identity_ok "$sup"
 }
 
 # dashboard_endpoint_probe NS MARKS: the admin dashboard as the supervisor
@@ -2660,7 +2888,9 @@ dashboard_endpoint_probe() {
   check "the served page file (run/dashboard/index.html under CONTROL_PLANE_HOME) has mode 600 in a directory of mode 700" bash -c \
     '[ "$(stat -c %a "$1")" = 600 ] && [ "$(stat -c %a "${1%/*}")" = 700 ]' _ "$page"
   # The generator reads Secrets that hold kubeconfigs (here the plane's own
-  # admin one, through ProviderConfig local) on every run, for every namespace.
+  # admin one, through ProviderConfig local and the harness's Role
+  # local-dashboard-reader of section 6) on every run, for every namespace,
+  # as the read-only dashboard-reader identity.
   check "the generator log (dashboard-generator.log) holds at least one timestamped summary line of hack/admin-dashboard.sh for the served page, and neither the log nor the page as served holds kubeconfig material (client-key-data, client-certificate-data, 'BEGIN ', 'token:')" bash -c '
     grep -E "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z admin dashboard: " "$1" | grep -qF "admin dashboard: $2 (" || exit 1
     [ -s "$3" ] || exit 1
@@ -2861,6 +3091,11 @@ dashboard_endpoint_probe() {
 verify() {
   export_env
   local KC="${HOME_DIR}/kubeconfig"
+  # The admin dashboard generator's read-only kubeconfig (dashboard-reader,
+  # Group control-plane:dashboard-readers), written by the supervisor when it
+  # starts the dashboard; read by dashboard_reader_probe and section 6 of
+  # workload_probe.
+  local KC_READER="${HOME_DIR}/kubeconfig-dashboard"
   local k=("$BIN/kubectl" --kubeconfig "$KC")
   local fails=0
   # check always returns 0 so a bare call never trips `set -e`; it records the
