@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-08._
+_Last updated 2026-12-09._
 
 ## End goal
 
@@ -317,9 +317,10 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     the admin reaches it with an SSH port forward. On 2026-12-07 the owner reversed that half of
     the decision: the same server also gets a public Railway URL behind HTTP Basic auth (user
     `admin`, one password set as a service variable, TLS terminated at Railway's edge), on a
-    second listener. That public listener is built on the branch of
-    [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), in review (fix round 1
-    on 2026-12-08), not deployed and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
+    second listener. That public listener came with
+    [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), merged as `cf50ed6` and
+    deployed as `0f0ce77b` on 2026-12-08; the public URL is not enabled yet (no
+    `CP_DASHBOARD_PASSWORD` in the container) and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
     proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the
