@@ -72,12 +72,12 @@ day needed two fixes, the Dockerfile for Railway's validator (PR #13) and the B4
 for Railway's post-incident tokens (PR #14). Details in the [2026-11-25 report](reports/2026-11-25.md).
 The service was connected to the GitHub repository on 2026-12-09 (deployment `098e8aa2` of `main`;
 procedure in [Later deploys](getting-started/deploy-to-railway.md#later-deploys), where Wait for
-CI and the watch paths are still the owner's to set). **Old setting names:** every `CP_` setting
-became `CONTROL_PLANE_` on 2026-12-09 and the supervisor still reads the old spelling
-([Setting names](getting-started/deploy-to-railway.md#setting-names-control_plane_-formerly-cp_));
-remove that fallback, and the harness's deliberate use of `CP_DASHBOARD_SCRIPT` with its check, once
-the live service's four `CP_` variables are renamed and one deploy has booted without a `NOTE`
-line. Still open from this phase: revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
+CI and the watch paths are still the owner's to set); merges deploy from GitHub since Railway's
+GitHub App was given access to the repository the same day (deployment `04c9c5ec` of `e8f80e0`).
+Every `CP_` setting became `CONTROL_PLANE_` on 2026-12-09; the live service was renamed that day
+and the old spelling is no longer read
+([Setting names](getting-started/deploy-to-railway.md#setting-names-control_plane_-formerly-cp_)).
+Still open from this phase: revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
 and the Dockerfile path. Publishing the deploy as a Railway template is **deferred until Phase 3 is
 built and tested** (decided 2026-11-25): a template named for Kubernetes clusters must deliver them,
 and the series will be one template per platform, the first being the Railway-provider-only plane. Consider
@@ -323,8 +323,9 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     `admin`, one password set as a service variable, TLS terminated at Railway's edge), on a
     second listener. That public listener came with
     [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), merged as `cf50ed6` and
-    deployed as `0f0ce77b` on 2026-12-08; the public URL is not enabled yet (no
-    `CONTROL_PLANE_DASHBOARD_PASSWORD` in the container) and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
+    deployed as `0f0ce77b` on 2026-12-08; the public URL is **proven live since 2026-12-09**
+    (deployment `8347d055`: 200 on `/healthz`, 401 without credentials, the owner signed in from a
+    browser); the loopback listener and the SSH port forward are unchanged. What is and is not
     proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the

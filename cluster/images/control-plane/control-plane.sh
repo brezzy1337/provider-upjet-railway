@@ -50,38 +50,6 @@ set -euo pipefail
 umask 077
 
 # ------------------------------------------------------------------------------
-# Old setting names. Every setting is CONTROL_PLANE_<NAME>; until 2026-12-09
-# they were CP_<NAME>, and that spelling is still read: a CP_<NAME> in the
-# environment fills CONTROL_PLANE_<NAME> when that is not set (set and empty
-# counts as set), and is then removed from the environment, secrets included.
-# When both are set and differ, the boot fails naming both: the image presets
-# some settings (ENV in the Dockerfile), so a silent rule would drop an
-# old-name override of one of those. main() logs the names involved, never a
-# value. The lists travel in the environment because the root start
-# re-executes this script, and the second run no longer sees the old names.
-# They are internal: the supervisor validates them before use.
-# REMOVE this block, and the harness's deliberate CP_DASHBOARD_SCRIPT with its
-# check (hack/native-cluster.sh, "old setting name"), once the live service's
-# variables are renamed (docs/roadmap.md, "Old setting names").
-# ------------------------------------------------------------------------------
-CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:-}"
-CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:-}"
-for _legacy in $(compgen -e); do
-  case "${_legacy}" in CP_?*) ;; *) continue ;; esac
-  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
-  _current="CONTROL_PLANE_${_legacy#CP_}"
-  if [ -z "${!_current+set}" ]; then
-    export "${_current}=${!_legacy}"
-    CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:+${CONTROL_PLANE_LEGACY_NAMES} }${_legacy}"
-  elif [ "${!_current}" != "${!_legacy}" ]; then
-    CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:+${CONTROL_PLANE_LEGACY_IGNORED} }${_legacy}"
-  fi
-  unset "${_legacy}"
-done
-unset _legacy _current
-export CONTROL_PLANE_LEGACY_NAMES CONTROL_PLANE_LEGACY_IGNORED
-
-# ------------------------------------------------------------------------------
 # Configuration (every value overridable from the environment)
 # ------------------------------------------------------------------------------
 CONTROL_PLANE_HOME="${CONTROL_PLANE_HOME:-/var/lib/control-plane}"
@@ -3077,19 +3045,17 @@ start_provider_helm() {
 # Boot
 # ------------------------------------------------------------------------------
 main() {
-  # Names only, never values (see "Old setting names" at the top). The lists
-  # come from the environment, so they are checked to hold setting names only.
-  local _list
-  for _list in "${CONTROL_PLANE_LEGACY_NAMES}" "${CONTROL_PLANE_LEGACY_IGNORED}"; do
-    [[ "${_list}" =~ ^(CP_[A-Z0-9_]+( CP_[A-Z0-9_]+)*)?$ ]] \
-      || fail "CONTROL_PLANE_LEGACY_NAMES and CONTROL_PLANE_LEGACY_IGNORED are internal; unset them"
-  done
-  if [ -n "${CONTROL_PLANE_LEGACY_IGNORED}" ]; then
-    fail "set under both names with different values: ${CONTROL_PLANE_LEGACY_IGNORED} (old CP_ spelling) and the same names with CONTROL_PLANE_ (which the image may preset); keep one name"
-  fi
   drop_privileges_if_root "$@"
-  if [ -n "${CONTROL_PLANE_LEGACY_NAMES}" ]; then
-    log "NOTE: old setting names read (rename each CP_ to CONTROL_PLANE_, same value): ${CONTROL_PLANE_LEGACY_NAMES}"
+  # Settings were CP_<NAME> until 2026-12-09 and are no longer read under that
+  # spelling (the fallback was removed once the live service was renamed).
+  # Name any still set, never a value, so a forgotten one is not silent, and
+  # unset them before any component starts: a leftover CP_ENCRYPTION_KEY is
+  # still a secret.
+  local _old _n
+  _old="$(compgen -e | grep -E '^CP_[A-Z0-9_]+$' | tr '\n' ' ' || true)"
+  if [ -n "${_old}" ]; then
+    for _n in ${_old}; do unset "${_n}"; done
+    log "WARNING: old setting names are no longer read and were removed from the environment; rename each CP_ to CONTROL_PLANE_ (same value): ${_old% }"
   fi
   # Both provider tokens leave the environment before anything is started
   # (B4). They reached this process by inheritance across the su-exec re-exec

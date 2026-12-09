@@ -678,12 +678,22 @@ no `KubernetesCluster` and no `Workload`, and no cluster was created. Times are 
 The record is in the
 [2026-12-07 report](../reports/2026-12-07.md#session-2-2026-12-07-merge-deploy-and-ssh-proof-of-pr-36).
 
+**The public URL on Railway** (2026-12-09, deployment `8347d055` of `main` `e8f80e0`): with
+`CONTROL_PLANE_DASHBOARD_PUBLIC=true`, the public listener on port 8096 behind the service's
+Railway domain, the loopback listener on 8098, and a sealed `CONTROL_PLANE_DASHBOARD_PASSWORD`,
+the boot logged no `WARNING` and its banner named the public URL. From outside, without
+credentials, `/healthz` answered 200 and `/` answered 401. The owner then signed in from a browser
+as `admin` and saw the page. The lockout has not been triggered on Railway, so the client
+address it keys on (the last `X-Forwarded-For` value, as Railway's edge sets it) has not been
+observed there. Record: [2026-12-09 report](../reports/2026-12-09.md).
+
 **Not proven:**
 
 - **The generator against a real target cluster inside the plane.** On the harness the only
   target is the plane itself, and the Railway-hosted plane was empty on 2026-12-07. The page has
   not been shown from inside the plane with a real target cluster.
-- **The page in a browser.** Through the forward it was fetched with curl only.
+- **The page in a browser through the SSH forward.** Through the forward it was fetched with curl
+  only; through the public URL the owner opened it in a browser on 2026-12-09.
 - **The run timeout firing.** No harness check makes a run of the script exceed
   `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT`, so the stop by `timeout -k 10` and its warning have not been seen.
 - **The work directory outside `/dev/shm`.** The fallback to `${CONTROL_PLANE_RUN_DIR}/dashboard/work` has

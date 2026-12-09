@@ -200,21 +200,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$PWD"
-# Old setting names (CP_ before 2026-12-09), mapped the way the supervisor
-# maps them and before any default below, so a caller's CP_<NAME> is not
-# overridden by the harness default for CONTROL_PLANE_<NAME>. REMOVE with the
-# supervisor's "Old setting names" block.
-for _legacy in $(compgen -e); do
-  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
-  _current="CONTROL_PLANE_${_legacy#CP_}"
-  if [ -z "${!_current+set}" ]; then
-    export "${_current}=${!_legacy}"
-  elif [ "${!_current}" != "${!_legacy}" ]; then
-    echo "${_legacy} and ${_current} are both set, to different values; keep one" >&2; exit 1
-  fi
-  unset "${_legacy}"
-done
-unset _legacy _current
 
 NATIVE_WORK="${NATIVE_WORK:-${REPO}/.work/native}"
 BIN="${NATIVE_WORK}/bin"
@@ -292,15 +277,11 @@ export CONTROL_PLANE_FUNCTION_PORT_BASE="${CONTROL_PLANE_FUNCTION_PORT_BASE:-194
 export CONTROL_PLANE_DASHBOARD_PORT="${CONTROL_PLANE_DASHBOARD_PORT:-18096}"
 export CONTROL_PLANE_DASHBOARD_INTERVAL="${CONTROL_PLANE_DASHBOARD_INTERVAL:-10}"
 export CONTROL_PLANE_DASHBOARD_RESTART_DELAY="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY:-2}"
-# REMOVE with the supervisor's "Old setting names" block (then export
-# CONTROL_PLANE_DASHBOARD_SCRIPT here and drop the "old setting name" check).
-# The script path goes in under its old name, CP_DASHBOARD_SCRIPT, on purpose:
-# the supervisor still reads the CP_ spelling of every setting (renamed
-# CONTROL_PLANE_ on 2026-12-09), and verify asserts that it did. Were the
-# fallback broken, the generator would look for the script in $BIN and the
-# dashboard checks would fail as well.
-export CP_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${CP_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}}"
-unset CONTROL_PLANE_DASHBOARD_SCRIPT
+export CONTROL_PLANE_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}"
+# One setting under the old spelling (CP_, before 2026-12-09), which the
+# supervisor no longer reads: verify asserts that it is named in a WARNING and
+# reaches no component, as a leftover CP_ENCRYPTION_KEY must not.
+export CP_HARNESS_OLD_NAME=unused
 [ -z "${CONTROL_PLANE_DASHBOARD+set}" ] || export CONTROL_PLANE_DASHBOARD
 # The public listener is on in the harness, so the standard boot proves it:
 # 18097 bound on loopback only (CONTROL_PLANE_DASHBOARD_PUBLIC_BIND; the image binds
@@ -3107,23 +3088,19 @@ verify() {
   else
     printf 'SKIP  GOMEMLIMIT check (CONTROL_PLANE_MEMORY_LIMIT_BYTES empty: cgroup detection mode)\n'
   fi
-  # The old setting names (CP_ before 2026-12-09). The harness hands the
-  # supervisor CP_DASHBOARD_SCRIPT and no CONTROL_PLANE_DASHBOARD_SCRIPT. A
-  # component the supervisor started inherits its environment after the
-  # fallback ran, so kube-apiserver's must hold the new name with the repo's
-  # script and no old CP_<NAME> at all; the supervisor's own /proc environ is the
-  # exec-time block and still shows the old one. When the log can be read, the
-  # NOTE line must name the old setting.
-  check "the old setting name CP_DASHBOARD_SCRIPT is read as CONTROL_PLANE_DASHBOARD_SCRIPT: kube-apiserver's environment holds the new name with the repo's script and no old CP_ name (secrets included), and the supervisor's NOTE line names the old one (when its log can be read)" bash -c "$(declare -f sup_pid)"'
+  # The harness exports CP_HARNESS_OLD_NAME (an old, unread spelling). The
+  # supervisor removes every CP_<NAME> from its environment before starting a
+  # component, so kube-apiserver's holds none; the supervisor's own /proc
+  # environ is the exec-time block and still shows it. When the log can be
+  # read, the WARNING line must name it.
+  check "a leftover old setting name (CP_HARNESS_OLD_NAME) reaches no component (kube-apiserver's environment holds no CP_ name) and is named in the supervisor's WARNING (when its log can be read)" bash -c "$(declare -f sup_pid)"'
     sup=$(sup_pid); [ -n "$sup" ] || exit 1
     a=$(pgrep -P "$sup" -f "^$1/bin/kube-apiserver " | head -1); [ -n "$a" ] || exit 1
-    e=$(tr "\0" "\n" < "/proc/$a/environ")
-    printf "%s\n" "$e" | grep -qxF "CONTROL_PLANE_DASHBOARD_SCRIPT=$2" || exit 1
-    printf "%s\n" "$e" | grep -qE "^CP_[A-Z0-9_]+=" && exit 1
+    tr "\\0" "\\n" < "/proc/$a/environ" | grep -qE "^CP_[A-Z0-9_]+=" && exit 1
     if [ -r "/proc/$sup/fd/2" ] && [ -f "/proc/$sup/fd/2" ]; then
-      grep -aE "NOTE: old setting names read .*CP_DASHBOARD_SCRIPT" "/proc/$sup/fd/2" >/dev/null || exit 1
+      grep -aE "WARNING: old setting names are no longer read.*CP_HARNESS_OLD_NAME" "/proc/$sup/fd/2" >/dev/null || exit 1
     fi
-    exit 0' _ "${NATIVE_WORK}" "${CP_DASHBOARD_SCRIPT}"
+    exit 0' _ "${NATIVE_WORK}"
   local snapdir="${CONTROL_PLANE_STATE_DIR}/snapshots"
   check "a snapshot exists under state/snapshots in a 0700 directory, mode 0600" bash -c '
     f=$(ls -1 "$1"/etcd-*.db 2>/dev/null | sort | tail -1); [ -n "$f" ] || exit 1

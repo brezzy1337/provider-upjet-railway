@@ -1,7 +1,7 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, old names still read, and
-how to rename the live service's variables; Later deploys rewritten around the GitHub connection,
+_Last updated 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
+and the old names no longer read; the GitHub App's repository access added to the connection step; Later deploys rewritten around the GitHub connection,
 Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
 that 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
@@ -25,20 +25,13 @@ only secrets a person supplies are three, plus three ordinary settings. A fourth
 ### Setting names: `CONTROL_PLANE_`, formerly `CP_`
 
 Every setting of the image is named `CONTROL_PLANE_<NAME>` since 2026-12-09; before, it was
-`CP_<NAME>`. The old spelling is still read: at boot, a `CP_<NAME>` fills `CONTROL_PLANE_<NAME>`
-when that is not set, is removed from the environment (secrets included), and the supervisor logs
-one `NOTE` listing the old names it read, never a value. When both names are set to different
-values, the boot fails and names them: the image presets some settings (`CONTROL_PLANE_STATE_DIR`, `CONTROL_PLANE_RUN_UID`,
-`CONTROL_PLANE_REQUIRE_PERSISTENT`, `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY`,
-`CONTROL_PLANE_ADMIN_TOKEN_ENABLED`, `CONTROL_PLANE_HOME`), and a quiet rule would drop an
-old-name override of one of those. Set to the same value, the two names are fine. The fallback
-goes once the live service is renamed (see the [roadmap](../roadmap.md)).
-
-To rename a variable on a running service without a boot that lacks it: add the new name with the
-same value, redeploy, check that the boot log no longer names it in the `NOTE` line, then delete
-the old name (deleting it does not redeploy, **to confirm**). A sealed variable cannot be read back, so
-`CONTROL_PLANE_ENCRYPTION_KEY` is entered again from the backup made at the first deploy; a
-different value is not a rename but a new key, and leaves every Secret in etcd unreadable.
+`CP_<NAME>`. The old spelling is **no longer read**: it was, for one day, until the live service was
+renamed (deployment `00516c80`). A `CP_<NAME>` still set is removed from the environment before any
+component starts (a leftover `CP_ENCRYPTION_KEY` is still a secret), and the supervisor names it,
+never its value, in one `WARNING`. A service set up from an older copy of this page renames each
+`CP_` variable to `CONTROL_PLANE_` with the same value; `CONTROL_PLANE_ENCRYPTION_KEY` is entered
+again from the backup made at the first deploy, since a sealed variable cannot be read back, and a
+different value is not a rename but a new key, which leaves every Secret in etcd unreadable.
 
 ## What the service needs
 
@@ -195,8 +188,11 @@ previous day's until a `railway up` deployed it as `0f0ce77b`;
    ```
 
    At least one project member needs a GitHub account connected to Railway with contributor
-   access to the repository. Expect the connection to start a deploy of `main` at once: a short
-   outage of the plane, as with any redeploy.
+   access to the repository, and **Railway's GitHub App needs access to it** (GitHub, Settings,
+   Applications, Railway, Configure, Repository access). Without the app, the CLI connection
+   still succeeds and its first build runs, but the branch list shows "could not load branches"
+   and merges to `main` start no deployment (seen on 2026-12-09). Expect the connection to start
+   a deploy of `main` at once: a short outage of the plane, as with any redeploy.
 2. **Turn on Wait for CI** (Settings, next to the branch). Railway then holds each deployment in
    `WAITING` until every GitHub Actions workflow on the commit has finished, and skips it if one
    fails; the repository's `ci.yml` runs on push to `main`, which the setting requires. After a
