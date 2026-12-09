@@ -71,7 +71,9 @@ and since PR #12 the service configures its own endpoint from Railway's variable
 day needed two fixes, the Dockerfile for Railway's validator (PR #13) and the B4 token character set
 for Railway's post-incident tokens (PR #14). Details in the [2026-11-25 report](reports/2026-11-25.md).
 Still open from this phase: connecting the service to the GitHub repository instead of uploading
-the tree, and revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
+the tree (the procedure, with Wait for CI and watch paths, is in
+[Later deploys](getting-started/deploy-to-railway.md#later-deploys) since 2026-12-09; the
+connection itself is not made yet), and revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
 and the Dockerfile path. Publishing the deploy as a Railway template is **deferred until Phase 3 is
 built and tested** (decided 2026-11-25): a template named for Kubernetes clusters must deliver them,
 and the series will be one template per platform, the first being the Railway-provider-only plane. Consider
