@@ -26,7 +26,7 @@ only secrets a person supplies are three, plus three ordinary settings. A fourth
 
 Every setting of the image is named `CONTROL_PLANE_<NAME>` since 2026-12-09; before, it was
 `CP_<NAME>`. The old spelling is **no longer read**: it was, for one day, until the live service was
-renamed (deployment `00516c80`). A `CP_<NAME>` still set is removed from the environment before any
+renamed (deployment `00516c80` booted without the `NOTE`) and the fallback was removed (PR #41). A `CP_<NAME>` still set is removed from the environment before any
 component starts (a leftover `CP_ENCRYPTION_KEY` is still a secret), and the supervisor names it,
 never its value, in one `WARNING`. A service set up from an older copy of this page renames each
 `CP_` variable to `CONTROL_PLANE_` with the same value; `CONTROL_PLANE_ENCRYPTION_KEY` is entered
@@ -299,9 +299,7 @@ described under [Reaching the admin dashboard over a public URL](#reaching-the-a
 ## Reaching the admin dashboard over a public URL
 
 _Added 2026-12-07, from the owner's decision the same day. The loopback listener and the SSH path
-above are unchanged. This needs the owner's yes at deploy time, and none of it was run for the
-change that documents it: the public listener is not built into an image, not deployed and not
-proven live._
+above are unchanged. The public listener was proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway._
 
 The public listener adds a second, opt-in listener to the same `dashboard` binary. It binds
 `CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image; leave

@@ -340,8 +340,7 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard));
     the review and fix round of PR #38 are in the
     [2026-12-08 report](reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
-  - **Next:** the public URL (PR #38, in review) built but not deployed: an image build, a deploy and a browser sign-in
-    wait for the owner's yes. Two decisions of the owner remain: whether the generator gets a
+  - **Next:** two decisions of the owner remain: whether the generator gets a
     read-only identity, and whether the generator becomes a Go program or the script moves out of
     `hack/`. A live check of the in-plane dashboard with one real cluster in `sfo3` also waits for
     the owner.

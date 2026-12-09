@@ -3045,18 +3045,19 @@ start_provider_helm() {
 # Boot
 # ------------------------------------------------------------------------------
 main() {
-  drop_privileges_if_root "$@"
   # Settings were CP_<NAME> until 2026-12-09 and are no longer read under that
-  # spelling (the fallback was removed once the live service was renamed).
-  # Name any still set, never a value, so a forgotten one is not silent, and
-  # unset them before any component starts: a leftover CP_ENCRYPTION_KEY is
-  # still a secret.
+  # spelling. The CP_ prefix stays reserved and this guard stays: any CP_<NAME>
+  # still set is named, never its value, so a forgotten one is not silent, and
+  # unset here, before the root phase's helpers and the su-exec re-exec
+  # inherit it: a leftover CP_ENCRYPTION_KEY is still a secret. The re-exec
+  # then starts clean, so the line is logged once.
   local _old _n
   _old="$(compgen -e | grep -E '^CP_[A-Z0-9_]+$' | tr '\n' ' ' || true)"
   if [ -n "${_old}" ]; then
     for _n in ${_old}; do unset "${_n}"; done
     log "WARNING: old setting names are no longer read and were removed from the environment; rename each CP_ to CONTROL_PLANE_ (same value): ${_old% }"
   fi
+  drop_privileges_if_root "$@"
   # Both provider tokens leave the environment before anything is started
   # (B4). They reached this process by inheritance across the su-exec re-exec
   # above, which passes the whole environment through and adds only HOME and

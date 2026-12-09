@@ -36,10 +36,8 @@ row, one Workload card, two `Running` pod rows). No failure reason has been seen
 failing cluster. The endpoint inside the control plane is proven on the native harness, and on
 2026-12-07 its page was fetched from the Railway-hosted plane through the SSH port forward. That
 plane held no cluster and no Workload then, so the page was the empty one: the endpoint has not
-been shown with a real target cluster. The public listener is new on 2026-12-07 and nothing of it
-is proven live: it has not been built into an image, deployed or opened in a browser. What is
-asserted about it is asserted by the harness checks of this change and by unit tests of
-`cmd/dashboard`. See
+been shown with a real target cluster. The public listener, new on 2026-12-07, was proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway; the rest is asserted by the harness checks and
+the unit tests of `cmd/dashboard`. See
 [What is proven](#what-is-proven) and
 [What is proven for the endpoint](#what-is-proven-for-the-endpoint).
 
@@ -680,12 +678,11 @@ The record is in the
 
 **The public URL on Railway** (2026-12-09, deployment `8347d055` of `main` `e8f80e0`): with
 `CONTROL_PLANE_DASHBOARD_PUBLIC=true`, the public listener on port 8096 behind the service's
-Railway domain, the loopback listener on 8098, and a sealed `CONTROL_PLANE_DASHBOARD_PASSWORD`,
+Railway domain and the loopback listener on 8098 (the live service's overrides of the defaults
+8097 and 8096, so the domain's target port stays 8096), and a sealed `CONTROL_PLANE_DASHBOARD_PASSWORD`,
 the boot logged no `WARNING` and its banner named the public URL. From outside, without
 credentials, `/healthz` answered 200 and `/` answered 401. The owner then signed in from a browser
-as `admin` and saw the page. The lockout has not been triggered on Railway, so the client
-address it keys on (the last `X-Forwarded-For` value, as Railway's edge sets it) has not been
-observed there. Record: [2026-12-09 report](../reports/2026-12-09.md).
+as `admin` and saw the page. The lockout has not been exercised on Railway. Record: [2026-12-09 report](../reports/2026-12-09.md).
 
 **Not proven:**
 
@@ -725,10 +722,9 @@ observed there. Record: [2026-12-09 report](../reports/2026-12-09.md).
 Railway URL behind HTTP Basic auth, with the user `admin`, one long password set as a Railway
 service variable, and TLS terminated at Railway's edge. This reverses the 2026-12-06 decision that
 the dashboard would have no public address. The loopback listener and the SSH port forward are
-unchanged (see [From the control plane, over SSH](#from-the-control-plane-over-ssh)). Nothing of
-the public listener is proven live: it has not been built into an image, deployed or opened in a
-browser. What is asserted about it is asserted by the harness checks of this change and by the unit
-tests of `cmd/dashboard`.
+unchanged (see [From the control plane, over SSH](#from-the-control-plane-over-ssh)). The public
+listener was proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway; the rest is asserted by the harness checks and the unit tests of
+`cmd/dashboard`.
 
 ### Public URL settings
 
