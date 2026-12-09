@@ -1048,7 +1048,7 @@ proxy hop assumed), or else the remote address; the throttle is best-effort, and
 on concurrent connections beyond the server's timeouts. Every public response carries HSTS. A
 missing domain, or a missing, short or malformed password, turns off only the public listener,
 with one `WARNING`, and the loopback listener keeps serving. The public listener was decided by
-the owner on 2026-12-07 and is not proven live; the operator page is
+the owner on 2026-12-07 and proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway; the operator page is
 [Public URL](../platform/admin-dashboard.md#public-url).
 
 **What the harness proves** is in step 9 of
