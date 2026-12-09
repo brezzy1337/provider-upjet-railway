@@ -3092,7 +3092,9 @@ verify() {
   # supervisor removes every CP_<NAME> from its environment before starting a
   # component, so kube-apiserver's holds none; the supervisor's own /proc
   # environ is the exec-time block and still shows it. When the log can be
-  # read, the WARNING line must name it.
+  # read, the WARNING line must name it. This assumes the harness's
+  # unprivileged start: a root start unsets the name before the su-exec
+  # re-exec, so the surviving supervisor's environ would not hold it.
   check "a leftover old setting name (CP_HARNESS_OLD_NAME), present in the supervisor's exec-time environment, reaches no component (kube-apiserver's environment holds no CP_ name) and is named in the supervisor's WARNING (when its log can be read)" bash -c "$(declare -f sup_pid)"'
     sup=$(sup_pid); [ -n "$sup" ] || exit 1
     tr "\\0" "\\n" < "/proc/$sup/environ" | grep -qx "CP_HARNESS_OLD_NAME=unused" || exit 1

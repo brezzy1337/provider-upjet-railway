@@ -679,7 +679,7 @@ The record is in the
 **The public URL on Railway** (2026-12-09, deployment `8347d055` of `main` `e8f80e0`): with
 `CONTROL_PLANE_DASHBOARD_PUBLIC=true`, the public listener on port 8096 behind the service's
 Railway domain and the loopback listener on 8098 (the live service's overrides of the defaults
-8097 and 8096, so the domain's target port stays 8096), and a sealed `CONTROL_PLANE_DASHBOARD_PASSWORD`,
+8097 and 8096; the domain targets 8096, the live public port), and a sealed `CONTROL_PLANE_DASHBOARD_PASSWORD`,
 the boot logged no `WARNING` and its banner named the public URL. From outside, without
 credentials, `/healthz` answered 200 and `/` answered 401. The owner then signed in from a browser
 as `admin` and saw the page. The lockout has not been exercised on Railway. Record: [2026-12-09 report](../reports/2026-12-09.md).
