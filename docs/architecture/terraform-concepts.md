@@ -52,7 +52,7 @@ matters for the scope question below.
 `cmd/provider/main.go` builds a `terraform.NewWorkspaceStore` (CLI mode, not Upjet's in-process
 mode). `internal/clients/railway.go` (`TerraformSetupBuilder`) resolves the `ProviderConfig`, reads
 the token from its Secret and returns it as the Terraform provider configuration. The supervisor
-(`start_provider` in `cluster/images/control-plane/control-plane.sh`) sets `TMPDIR=${CP_HOME}/tf`
+(`start_provider` in `cluster/images/control-plane/control-plane.sh`) sets `TMPDIR=${CONTROL_PLANE_HOME}/tf`
 and points the CLI at an offline filesystem mirror holding the Railway provider binary, built from
 `v0.6.2` plus `hack/upstream/0001-remove-resource-on-not-found.patch`. Terraform is 1.5.7.
 
@@ -259,8 +259,8 @@ closer.
 | **Single writer** | Backend lock; one address per object | No lock (`-lock=false`), one provider process. Two objects can resolve to one variable and fight (read) | Closed inside a namespace by naming (run, below); across namespaces only the operator's list prevents it | No uniqueness across namespaces |
 | **Review before change** | `plan`, then a person approves `apply` | The plan is computed and applied at once (read, `external.go`) | Admission and the allowlist refuse bad input up front | No preview of a change; a target edit acts within about a minute (run) |
 | **Deletion safety** | Destroy is shown in the plan; `prevent_destroy` | Deleting the object, or the Composition no longer rendering it, deletes the Railway object | Closed for revokes by freezing (run, below) | Deleting the Workload still deletes the variable, which is the owner's intent |
-| **Durability and history** | Remote backend with versioned state | One etcd on one Railway volume. The supervisor snapshots it every maintenance pass and keeps two (`CP_ETCD_SNAPSHOT_KEEP`), on the same volume (read, `control-plane.sh`; [Capacity](control-plane.md#capacity-etcd-quota-snapshots-and-memory)) | Unchanged | The snapshots are a rollback aid, not a backup: losing the volume loses the record and its snapshots together |
-| **Recovery from a lost state** | Re-import each object | The tfstate cache is disposable: it lives in `${CP_HOME}/tf`, outside the volume, and is rebuilt from the objects (read). Losing etcd is the real loss | Unchanged | Re-applied variables would be re-adopted by upsert; projects and services would be created a second time |
+| **Durability and history** | Remote backend with versioned state | One etcd on one Railway volume. The supervisor snapshots it every maintenance pass and keeps two (`CONTROL_PLANE_ETCD_SNAPSHOT_KEEP`), on the same volume (read, `control-plane.sh`; [Capacity](control-plane.md#capacity-etcd-quota-snapshots-and-memory)) | Unchanged | The snapshots are a rollback aid, not a backup: losing the volume loses the record and its snapshots together |
+| **Recovery from a lost state** | Re-import each object | The tfstate cache is disposable: it lives in `${CONTROL_PLANE_HOME}/tf`, outside the volume, and is rebuilt from the objects (read). Losing etcd is the real loss | Unchanged | Re-applied variables would be re-adopted by upsert; projects and services would be created a second time |
 | **Crash consistency** | State is written after each resource; a crash can leave an untracked object | crossplane-runtime sets `crossplane.io/external-create-pending` before create and stops with "cannot determine creation result" if the outcome was never recorded (read, `pkg/reconciler/managed/reconciler.go`) | Unchanged | Comparable: a person resolves it, as with a manual import |
 | **Drift** | Reported at the next plan | Detected and corrected on every reconcile | Unchanged | Stronger than Terraform but silent: a hand edit in Railway is reverted without notice |
 | **Secrets in state** | Plain text in the state file | Encrypted at rest in etcd (a harness check); plain text in the tfstate cache on ephemeral disk | Unchanged | Comparable or better |

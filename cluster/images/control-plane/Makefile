@@ -19,7 +19,7 @@ ROOT        := $(shell git -C $(CURDIR) rev-parse --show-toplevel)
 DOCKERFILE  := cluster/images/control-plane/Dockerfile
 
 # Container-side paths/ports, kept here so `run` matches the Dockerfile.
-# The one volume: etcd + pki + VERSION. Must match ENV CP_STATE_DIR in the Dockerfile.
+# The one volume: etcd + pki + VERSION. Must match ENV CONTROL_PLANE_STATE_DIR in the Dockerfile.
 STATE_DIR ?= /var/lib/control-plane/state
 APISERVER_PORT ?= 6443
 KUBECONFIG_OUT ?= $(ROOT)/.work/control-plane.kubeconfig
@@ -46,17 +46,17 @@ build-multiarch:
 # RAILWAY_TOKEN must be a Railway workspace/account token -- project tokens are
 # rejected by the upstream Terraform provider, which only sends Bearer auth.
 # Without it the plane still boots; the provider just has no ProviderConfig.
-# CP_ENCRYPTION_KEY (openssl rand -base64 32) is required by the image; keep it
+# CONTROL_PLANE_ENCRYPTION_KEY (openssl rand -base64 32) is required by the image; keep it
 # in your shell or a secret store, never on the volume.
 run:
 	docker run --rm -it --name $(IMAGE) \
 		-p $(APISERVER_PORT):$(APISERVER_PORT) \
 		-v $(IMAGE)-state:$(STATE_DIR) \
 		-e RAILWAY_TOKEN \
-		-e CP_ENCRYPTION_KEY \
-		-e CP_ENCRYPTION_KEY_PREVIOUS \
-		-e CP_APISERVER_CERT_SANS \
-		-e CP_EXTERNAL_URL \
+		-e CONTROL_PLANE_ENCRYPTION_KEY \
+		-e CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS \
+		-e CONTROL_PLANE_APISERVER_CERT_SANS \
+		-e CONTROL_PLANE_EXTERNAL_URL \
 		$(IMAGE):$(TAG)
 
 kubeconfig:

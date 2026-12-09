@@ -36,7 +36,7 @@ Standing rules of this repository, whatever the brief says:
 - Generated files (`apis/**/zz_*.go`, `internal/controller/**` generated controllers,
   `package/crds/*.yaml`, `examples-generated/`) are never hand-edited; change `config/` and run
   `make generate`.
-- Secrets (`RAILWAY_TOKEN`, `CP_ENCRYPTION_KEY`, kubeconfigs, keys) never appear on a command line,
+- Secrets (`RAILWAY_TOKEN`, `CONTROL_PLANE_ENCRYPTION_KEY`, kubeconfigs, keys) never appear on a command line,
   in a log line, in a commit or in your report; never dump an environment (`env`, `printenv`,
   `/proc/*/environ`) into a report. The harness `verify` scans process command lines for the token,
   so secrets reach scripts from files only; the central thread boots the harness through

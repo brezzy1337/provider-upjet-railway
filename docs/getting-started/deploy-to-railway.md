@@ -1,7 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-09 (Later deploys rewritten around the GitHub connection, Wait for CI and
-watch paths); before that 2026-12-08 (the public URL runbook: seal `CP_DASHBOARD_PASSWORD`, the fourth and
+_Last updated 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, old names still read, and
+how to rename the live service's variables; Later deploys rewritten around the GitHub connection,
+Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
 that 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
 path to its page run, and the public URL added to the runbook); before that 2026-12-06 (the section on reaching the admin dashboard
@@ -18,8 +19,26 @@ date it was checked in Railway's documentation, unless marked **to confirm**._
 The control plane is one Railway service built from this repository's Dockerfile, with one volume
 and one TCP proxy. Everything the service needs to know about its network, Railway tells it; the
 only secrets a person supplies are three, plus three ordinary settings. A fourth secret,
-`CP_DASHBOARD_PASSWORD`, is optional and needed only with `CP_DASHBOARD_PUBLIC=true` (see
+`CONTROL_PLANE_DASHBOARD_PASSWORD`, is optional and needed only with `CONTROL_PLANE_DASHBOARD_PUBLIC=true` (see
 [Reaching the admin dashboard over a public URL](#reaching-the-admin-dashboard-over-a-public-url)).
+
+### Setting names: `CONTROL_PLANE_`, formerly `CP_`
+
+Every setting of the image is named `CONTROL_PLANE_<NAME>` since 2026-12-09; before, it was
+`CP_<NAME>`. The old spelling is still read: at boot, a `CP_<NAME>` fills `CONTROL_PLANE_<NAME>`
+when that is not set, is removed from the environment (secrets included), and the supervisor logs
+one `NOTE` listing the old names it read, never a value. When both names are set to different
+values, the boot fails and names them: the image presets some settings (`CONTROL_PLANE_STATE_DIR`, `CONTROL_PLANE_RUN_UID`,
+`CONTROL_PLANE_REQUIRE_PERSISTENT`, `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY`,
+`CONTROL_PLANE_ADMIN_TOKEN_ENABLED`, `CONTROL_PLANE_HOME`), and a quiet rule would drop an
+old-name override of one of those. Set to the same value, the two names are fine. The fallback
+goes once the live service is renamed (see the [roadmap](../roadmap.md)).
+
+To rename a variable on a running service without a boot that lacks it: add the new name with the
+same value, redeploy, check that the boot log no longer names it in the `NOTE` line, then delete
+the old name (deleting it does not redeploy, **to confirm**). A sealed variable cannot be read back, so
+`CONTROL_PLANE_ENCRYPTION_KEY` is entered again from the backup made at the first deploy; a
+different value is not a rename but a new key, and leaves every Secret in etcd unreadable.
 
 ## What the service needs
 
@@ -29,14 +48,14 @@ only secrets a person supplies are three, plus three ordinary settings. A fourth
 | Volume | mounted at `/var/lib/control-plane/state`; a few GB is plenty | the [state root](../architecture/control-plane.md#the-state-root); root-owned mounts are handled by the image; the etcd quota sizes itself to half the volume ([Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory)); snapshots live on the same volume and are not a backup |
 | TCP proxy | application port `6443`, created **before the first deploy** | the API server serves its own TLS; Railway assigns the public `domain:port` |
 | `RAILWAY_TOKEN` | a Railway workspace (team) or account token, **sealed** | see [Authentication](authentication.md); project tokens are rejected |
-| `CP_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes every Secret in etcd unreadable |
+| `CONTROL_PLANE_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes every Secret in etcd unreadable |
 | `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes (listed under [The DigitalOcean token's scopes](#the-digitalocean-tokens-scopes)), 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not Full Access and not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CP_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CP_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
-| `CP_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CONTROL_PLANE_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CONTROL_PLANE_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
+| `CONTROL_PLANE_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
 hostname into the API server's serving certificate and `domain:port` into the exported kubeconfig.
-It warns if the volume is mounted somewhere other than `CP_STATE_DIR`, if the drain window is
+It warns if the volume is mounted somewhere other than `CONTROL_PLANE_STATE_DIR`, if the drain window is
 shorter than the shutdown, and if the service has no TCP proxy yet. No Railway healthcheck is
 configured, deliberately: Railway's check is HTTP against the service port, and the API server's
 `/readyz` needs a client certificate (D6 of the Phase 1 review). One replica only: the plane has one
@@ -116,7 +135,7 @@ Two things seen on the first deploy: a variable edited or deleted, by the dashbo
 not redeploy the service by itself (`railway service redeploy --yes` reuses the built image and
 takes about a minute to a running container), and a `railway ssh` shell receives every service
 variable, sealed ones included, in its environment, so SSH access to the service is access to all
-three secrets (four with `CP_DASHBOARD_PASSWORD`).
+three secrets (four with `CONTROL_PLANE_DASHBOARD_PASSWORD`).
 
 Deploy the working tree from a clean, committed checkout, so the deployed code is a known commit
 (the build compiles Crossplane, the provider and the patched Terraform provider from source; the
@@ -271,7 +290,7 @@ the container's loopback address. That listener has no Railway domain of its own
 does not carry it. The page is reached with an SSH port forward. A separate, opt-in public URL is
 described under [Reaching the admin dashboard over a public URL](#reaching-the-admin-dashboard-over-a-public-url).
 
-- **On by default.** No setting is needed, and `CP_DASHBOARD=false` turns it off. After a boot,
+- **On by default.** No setting is needed, and `CONTROL_PLANE_DASHBOARD=false` turns it off. After a boot,
   the `dashboard:` line of the `control plane UP` banner says whether it runs. A dashboard that
   cannot start is a `WARNING` in the boot log, never a failed boot.
 - **The steps**, and what was run of them on Railway on 2026-12-07, are under
@@ -289,14 +308,14 @@ change that documents it: the public listener is not built into an image, not de
 proven live._
 
 The public listener adds a second, opt-in listener to the same `dashboard` binary. It binds
-`CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image; leave
-`CP_DASHBOARD_PUBLIC_BIND` unset on Railway, the edge needs all interfaces) and serves the page only for the `Host` in
+`CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` in the image; leave
+`CONTROL_PLANE_DASHBOARD_PUBLIC_BIND` unset on Railway, the edge needs all interfaces) and serves the page only for the `Host` in
 `RAILWAY_PUBLIC_DOMAIN`, behind HTTP Basic auth with the user `admin` and one password. Railway
 terminates TLS at its edge and forwards plain HTTP to the container. The full statement of how it
 works, its settings and its security notes is under
 [Public URL](../platform/admin-dashboard.md#public-url).
 
-1. Create a domain for the `control-plane` service that targets `CP_DASHBOARD_PUBLIC_PORT`. On the
+1. Create a domain for the `control-plane` service that targets `CONTROL_PLANE_DASHBOARD_PUBLIC_PORT`. On the
    CLI:
 
    ```console
@@ -305,13 +324,13 @@ works, its settings and its security notes is under
 
    In the Railway dashboard it is the service's Settings, then Networking. The domain targets
    exactly one port, so the Kubernetes API's TCP proxy on 6443 is unaffected.
-2. Set `CP_DASHBOARD_PUBLIC=true` as a service variable.
+2. Set `CONTROL_PLANE_DASHBOARD_PUBLIC=true` as a service variable.
 3. Generate the password locally with `openssl rand -base64 24` (32 characters) and paste it into
-   the Railway dashboard as `CP_DASHBOARD_PASSWORD` (service, Variables, add). Never pass it on a
+   the Railway dashboard as `CONTROL_PLANE_DASHBOARD_PASSWORD` (service, Variables, add). Never pass it on a
    command line to `railway variables` or `railway variable set`: the value would land in the
    process list and the shell history. The value must be at least 16 bytes with no control
    characters.
-4. **Seal** `CP_DASHBOARD_PASSWORD` in the Railway dashboard (the variable's menu, Seal). A sealed
+4. **Seal** `CONTROL_PLANE_DASHBOARD_PASSWORD` in the Railway dashboard (the variable's menu, Seal). A sealed
    variable is write-only: Railway never shows its value again, in the UI, the API or the CLI, and
    the container still receives it. Confirm the variable shows as sealed before deploying. If it
    was ever saved unsealed, even briefly, treat the value as exposed and rotate it: set a new
@@ -324,8 +343,8 @@ allow-list changes with it. Rotation of the password needs a redeploy too: the s
 password once at startup, and the supervisor writes it from the service variable just before the
 server starts.
 
-If `CP_DASHBOARD_PUBLIC` is `true` but the domain or the password is missing or unusable, or
-`CP_DASHBOARD_PUBLIC_PORT` or `CP_DASHBOARD_PUBLIC_BIND` is invalid, the public listener stays off
+If `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true` but the domain or the password is missing or unusable, or
+`CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` or `CONTROL_PLANE_DASHBOARD_PUBLIC_BIND` is invalid, the public listener stays off
 with one `WARNING` in the boot log, and the loopback listener keeps serving. The same holds when
 the public port cannot be bound at run time: only the public listener is lost. The `dashboard:` line of the `control plane UP` banner says whether the public URL is on
 (see [Where to look](../platform/admin-dashboard.md#how-the-endpoint-works)).
@@ -343,7 +362,7 @@ A Railway template is composed in the dashboard (Workspace settings, Templates, 
 with three differences:
 
 - `RAILWAY_TOKEN` is left for the deployer to fill, with a description saying which token kinds work.
-- `CP_ENCRYPTION_KEY` is generated at deploy time by a template function. Railway's own example for
+- `CONTROL_PLANE_ENCRYPTION_KEY` is generated at deploy time by a template function. Railway's own example for
   the base64 of 32 bytes is `secret(43, <base64 alphabet>)` followed by `=`, but a random 43rd
   character is canonical base64 only one time in four; decoders still yield the 32 bytes and the
   image accepts the key (checked), so prefer the strictly canonical form anyway:
@@ -352,7 +371,7 @@ with three differences:
 ${{secret(42, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/")}}${{secret(1, "AEIMQUYcgkosw048")}}=
 ```
 
-- `CP_MEMORY_LIMIT_BYTES` is not needed: the cgroup supplies the limit (a deployer may still override
+- `CONTROL_PLANE_MEMORY_LIMIT_BYTES` is not needed: the cgroup supplies the limit (a deployer may still override
   it).
 
 **To confirm** on the composer: that a template can carry the TCP proxy (if not, creating it is the

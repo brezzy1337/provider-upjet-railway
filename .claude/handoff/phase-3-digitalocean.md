@@ -37,7 +37,7 @@ available. The native harness (`hack/native-cluster.sh build|up|verify|down|clea
 local test: 77 PASS, 0 FAIL, 2 SKIP on main with the simulated Railway proxy variables and the fake
 token `fake_token-for-b4-test`; boot to `control plane UP` about 22 s. Boot it through
 `hack/native-cluster-from-files.sh <keyfile> <railway-tokenfile> <digitalocean-tokenfile> up` in
-the background (it exports `CP_ENCRYPTION_KEY`, `RAILWAY_TOKEN` and `DIGITALOCEAN_TOKEN` from the
+the background (it exports `CONTROL_PLANE_ENCRYPTION_KEY`, `RAILWAY_TOKEN` and `DIGITALOCEAN_TOKEN` from the
 three files; the third was added by PR #24, fake value `fake_do_token-for-item2-test`), then run
 `verify` the same way; write the secret files in a separate command from the one that launches the harness, because `verify`
 fails any process whose command line holds the token and the launching shell keeps its command line

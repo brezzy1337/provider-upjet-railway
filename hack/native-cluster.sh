@@ -20,7 +20,7 @@
 # Root path (what the image does on Railway): chown .work/native/state to root
 # to imitate a platform mount, then
 #   sudo -E env PATH="$PATH" hack/native-cluster.sh up
-# The supervisor chowns the state root back to the checkout owner (CP_RUN_UID
+# The supervisor chowns the state root back to the checkout owner (CONTROL_PLANE_RUN_UID
 # defaults to that uid here) and re-execs itself unprivileged; `verify` then
 # asserts that no component runs as uid 0.
 #
@@ -31,8 +31,8 @@
 # Workload publish round trip, which runs with the fake value only).
 #
 # Memory: this host has no cgroup limit, so the harness passes a 4 GiB
-# CP_MEMORY_LIMIT_BYTES by default to exercise the GOMEMLIMIT path; set it
-# empty (CP_MEMORY_LIMIT_BYTES=) to test cgroup detection itself.
+# CONTROL_PLANE_MEMORY_LIMIT_BYTES by default to exercise the GOMEMLIMIT path; set it
+# empty (CONTROL_PLANE_MEMORY_LIMIT_BYTES=) to test cgroup detection itself.
 #
 # Railway: set RAILWAY_SERVICE_ID=x RAILWAY_TCP_PROXY_DOMAIN=<host>
 # RAILWAY_TCP_PROXY_PORT=<port>, all three, for `up` and again for `verify`, to
@@ -44,7 +44,7 @@
 # are built from source into $BIN like crossplane core (tag and commit pinned in
 # the Makefile; build refuses a clone whose HEAD is not the pinned commit) and
 # supervised as two more processes, listening with mTLS on 127.0.0.1:19450 and
-# 127.0.0.1:19451 (CP_FUNCTION_PORT_BASE, one port per name in CP_FUNCTIONS
+# 127.0.0.1:19451 (CONTROL_PLANE_FUNCTION_PORT_BASE, one port per name in CONTROL_PLANE_FUNCTIONS
 # order). `verify` checks the processes, their certificate chains, the
 # FunctionRevision registrations, and runs a hermetic round trip through
 # hack/fixtures/functions-spike (XRD + Composition + XR rendering one core
@@ -59,14 +59,14 @@
 # and provider-helm are built from source into $BIN the same way (tag and
 # commit pinned in the Makefile, `go build ./cmd/provider` at the tag root) and
 # supervised as three more processes on loopback ports 18091-18095
-# (CP_PROVIDER_DIGITALOCEAN_METRICS_PORT, CP_PROVIDER_KUBERNETES_METRICS_PORT,
-# CP_PROVIDER_KUBERNETES_HEALTH_PORT, CP_PROVIDER_HELM_METRICS_PORT,
-# CP_PROVIDER_HELM_HEALTH_PORT; the image defaults are 8091-8095); their CRDs
-# are staged beside this repo's own (CP_CRD_DIRS). The DigitalOcean provider
+# (CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT, CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT,
+# CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT, CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT,
+# CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT; the image defaults are 8091-8095); their CRDs
+# are staged beside this repo's own (CONTROL_PLANE_CRD_DIRS). The DigitalOcean provider
 # drives terraform-provider-digitalocean, built from its tag (no patch) into the
 # same filesystem mirror as the Railway one, under digitalocean/digitalocean.
 # The plane's own XRDs and Compositions come from cluster/compositions
-# (CP_COMPOSITIONS_DIR).
+# (CONTROL_PLANE_COMPOSITIONS_DIR).
 #
 # DIGITALOCEAN_TOKEN: handled exactly like RAILWAY_TOKEN. Pass it to `up` as the
 # image would receive it; the fake value DIGITALOCEAN_TOKEN=fake_do_token-for-item2-test
@@ -81,12 +81,12 @@
 #
 # provider-helm v1.5.0 has no flag to turn its conversion webhook off, so the
 # supervisor gives it a serving certificate and controller-runtime binds the
-# webhook on all interfaces at CP_PROVIDER_HELM_WEBHOOK_PORT (19444 here, 9444
+# webhook on all interfaces at CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT (19444 here, 9444
 # in the image); nothing routes to it, and the provider CRDs go in with their
 # conversion stanza stripped. `verify` asserts that this port is the only
 # non-loopback listener of the whole plane's new processes. The dashboard's
 # public listener, which the harness turns on deliberately, is not one either:
-# the harness binds it on loopback (CP_DASHBOARD_PUBLIC=true,
+# the harness binds it on loopback (CONTROL_PLANE_DASHBOARD_PUBLIC=true,
 # 127.0.0.1:18097, behind a random per-run password).
 #
 # KubernetesCluster round trip: `verify` applies hack/fixtures/kubernetescluster
@@ -178,20 +178,20 @@
 # `verify` does with it", step 8); it is not repeated here.
 #
 # Admin dashboard endpoint: `build` compiles ./cmd/dashboard into $BIN and the
-# supervisor serves the page on 127.0.0.1:18096 (CP_DASHBOARD_PORT), rewritten
-# every 10 s here (CP_DASHBOARD_INTERVAL) by hack/admin-dashboard.sh from the
-# repo (CP_DASHBOARD_SCRIPT). It also starts the opt-in public listener the
-# harness turns on: 127.0.0.1:18097 (CP_DASHBOARD_PUBLIC_BIND and
-# CP_DASHBOARD_PUBLIC_PORT; the image binds 0.0.0.0) behind HTTP Basic auth for
+# supervisor serves the page on 127.0.0.1:18096 (CONTROL_PLANE_DASHBOARD_PORT), rewritten
+# every 10 s here (CONTROL_PLANE_DASHBOARD_INTERVAL) by hack/admin-dashboard.sh from the
+# repo (CONTROL_PLANE_DASHBOARD_SCRIPT). It also starts the opt-in public listener the
+# harness turns on: 127.0.0.1:18097 (CONTROL_PLANE_DASHBOARD_PUBLIC_BIND and
+# CONTROL_PLANE_DASHBOARD_PUBLIC_PORT; the image binds 0.0.0.0) behind HTTP Basic auth for
 # user admin, Host-checked against RAILWAY_PUBLIC_DOMAIN (control-plane.test
-# here) and passworded with a random per-run CP_DASHBOARD_PASSWORD.
+# here) and passworded with a random per-run CONTROL_PLANE_DASHBOARD_PASSWORD.
 # `verify` checks both endpoints right after the script
 # (dashboard_endpoint_probe; twenty-one checks, plus four on the supervisor's
 # own log lines when `up` was started with stderr in a file, as in
 # `hack/native-cluster.sh up >FILE 2>&1`); step 9 of the same README says what
 # each asserts. The last ones kill the server twice and the generator once and
 # require the supervisor to bring each back: 2 s later at first here
-# (CP_DASHBOARD_RESTART_DELAY; the image default is 60), doubling each time one
+# (CONTROL_PLANE_DASHBOARD_RESTART_DELAY; the image default is 60), doubling each time one
 # dies again within ten minutes of its start. The dashboard needs jq, GNU
 # timeout and pkill on the host (procps; verify uses pgrep everywhere anyway).
 #
@@ -200,6 +200,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$PWD"
+# Old setting names (CP_ before 2026-12-09), mapped the way the supervisor
+# maps them and before any default below, so a caller's CP_<NAME> is not
+# overridden by the harness default for CONTROL_PLANE_<NAME>. REMOVE with the
+# supervisor's "Old setting names" block.
+for _legacy in $(compgen -e); do
+  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
+  _current="CONTROL_PLANE_${_legacy#CP_}"
+  if [ -z "${!_current+set}" ]; then
+    export "${_current}=${!_legacy}"
+  elif [ "${!_current}" != "${!_legacy}" ]; then
+    echo "${_legacy} and ${_current} are both set, to different values; keep one" >&2; exit 1
+  fi
+  unset "${_legacy}"
+done
+unset _legacy _current
 
 NATIVE_WORK="${NATIVE_WORK:-${REPO}/.work/native}"
 BIN="${NATIVE_WORK}/bin"
@@ -231,76 +246,84 @@ TERRAFORM_PROVIDER_VERSION="${TERRAFORM_PROVIDER_VERSION:-$(awk -F'= ' '/^export
 TERRAFORM_PROVIDER_REPO="${TERRAFORM_PROVIDER_REPO:-https://github.com/terraform-community-providers/terraform-provider-railway}"
 
 # Most ports are shifted off the defaults so this can coexist with anything else.
-export CP_APISERVER_PORT="${CP_APISERVER_PORT:-16443}"
-export CP_ETCD_CLIENT_PORT="${CP_ETCD_CLIENT_PORT:-12379}"
-export CP_ETCD_PEER_PORT="${CP_ETCD_PEER_PORT:-12380}"
+export CONTROL_PLANE_APISERVER_PORT="${CONTROL_PLANE_APISERVER_PORT:-16443}"
+export CONTROL_PLANE_ETCD_CLIENT_PORT="${CONTROL_PLANE_ETCD_CLIENT_PORT:-12379}"
+export CONTROL_PLANE_ETCD_PEER_PORT="${CONTROL_PLANE_ETCD_PEER_PORT:-12380}"
 # Not shifted: function-sdk-go squats ":8080" for metrics on every function
 # and Crossplane core defaults its metrics to 8080 too, so keeping Crossplane
 # on the real port here reproduces the collision the supervisor's start order
 # resolves (the first Railway deploy crash-looped on it with the port shifted
 # away locally). Needs 8080 free on this host.
-export CP_CROSSPLANE_METRICS_PORT="${CP_CROSSPLANE_METRICS_PORT:-8080}"
-export CP_CROSSPLANE_HEALTH_PORT="${CP_CROSSPLANE_HEALTH_PORT:-18081}"
-export CP_PROVIDER_METRICS_PORT="${CP_PROVIDER_METRICS_PORT:-18090}"
+export CONTROL_PLANE_CROSSPLANE_METRICS_PORT="${CONTROL_PLANE_CROSSPLANE_METRICS_PORT:-8080}"
+export CONTROL_PLANE_CROSSPLANE_HEALTH_PORT="${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT:-18081}"
+export CONTROL_PLANE_PROVIDER_METRICS_PORT="${CONTROL_PLANE_PROVIDER_METRICS_PORT:-18090}"
 # The other providers (image defaults 8091-8095), all loopback in the supervisor.
-export CP_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT:-18091}"
-export CP_PROVIDER_KUBERNETES_METRICS_PORT="${CP_PROVIDER_KUBERNETES_METRICS_PORT:-18092}"
-export CP_PROVIDER_KUBERNETES_HEALTH_PORT="${CP_PROVIDER_KUBERNETES_HEALTH_PORT:-18093}"
-export CP_PROVIDER_HELM_METRICS_PORT="${CP_PROVIDER_HELM_METRICS_PORT:-18094}"
-export CP_PROVIDER_HELM_HEALTH_PORT="${CP_PROVIDER_HELM_HEALTH_PORT:-18095}"
+export CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT:-18091}"
+export CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT="${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT:-18092}"
+export CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT="${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT:-18093}"
+export CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT="${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT:-18094}"
+export CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT="${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT:-18095}"
 # provider-helm's conversion webhook (image default 9444): bound on all
 # interfaces by controller-runtime, the one listener of the plane that is not
 # on loopback; shifted like the rest so two planes can coexist.
-export CP_PROVIDER_HELM_WEBHOOK_PORT="${CP_PROVIDER_HELM_WEBHOOK_PORT:-19444}"
-# Composition functions: the supervisor gives the i-th name in CP_FUNCTIONS the
-# port base+i on 127.0.0.1. CP_FUNCTIONS is exported only when the caller set
+export CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT="${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT:-19444}"
+# Composition functions: the supervisor gives the i-th name in CONTROL_PLANE_FUNCTIONS the
+# port base+i on 127.0.0.1. CONTROL_PLANE_FUNCTIONS is exported only when the caller set
 # it (set-and-empty disables the functions in the supervisor, which reads
-# ${CP_FUNCTIONS-default}), so the supervisor's own default list is what is
+# ${CONTROL_PLANE_FUNCTIONS-default}), so the supervisor's own default list is what is
 # under test unless the caller says otherwise.
-export CP_FUNCTION_PORT_BASE="${CP_FUNCTION_PORT_BASE:-19450}"
-[ -z "${CP_FUNCTIONS+set}" ] || export CP_FUNCTIONS
+export CONTROL_PLANE_FUNCTION_PORT_BASE="${CONTROL_PLANE_FUNCTION_PORT_BASE:-19450}"
+[ -z "${CONTROL_PLANE_FUNCTIONS+set}" ] || export CONTROL_PLANE_FUNCTIONS
 # The admin dashboard (image default 8096): the loopback listener serves the
-# page; the opt-in public listener (CP_DASHBOARD_PUBLIC, off in the image by
+# page; the opt-in public listener (CONTROL_PLANE_DASHBOARD_PUBLIC, off in the image by
 # default, on in the harness) is the page behind Basic auth. The script is the
 # repo's own, not a copy in $BIN, so an edit to it is what the next generator
 # run executes; the server binary is $BIN/dashboard (build), which is the
-# supervisor's default under CP_BIN_DIR.
+# supervisor's default under CONTROL_PLANE_BIN_DIR.
 # The interval is the supervisor's minimum, so verify waits seconds, not a
 # minute, for a page that shows what the probes just created. The restart
 # delay is 2 s (the supervisor's default is 60): verify kills the server and
 # the generator and waits for the supervisor to bring them back, and the delay
 # doubles for every death within ten minutes of a start, so a second verify
 # soon after the first waits 8 s and 16 s where the default would make it wait
-# four and eight minutes. CP_DASHBOARD is exported only when the caller set it
+# four and eight minutes. CONTROL_PLANE_DASHBOARD is exported only when the caller set it
 # (anything but `true` turns the dashboard off in the supervisor, which
 # documents `false`; give verify the same value and it prints one SKIP line).
-export CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-18096}"
-export CP_DASHBOARD_INTERVAL="${CP_DASHBOARD_INTERVAL:-10}"
-export CP_DASHBOARD_RESTART_DELAY="${CP_DASHBOARD_RESTART_DELAY:-2}"
-export CP_DASHBOARD_SCRIPT="${CP_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}"
-[ -z "${CP_DASHBOARD+set}" ] || export CP_DASHBOARD
+export CONTROL_PLANE_DASHBOARD_PORT="${CONTROL_PLANE_DASHBOARD_PORT:-18096}"
+export CONTROL_PLANE_DASHBOARD_INTERVAL="${CONTROL_PLANE_DASHBOARD_INTERVAL:-10}"
+export CONTROL_PLANE_DASHBOARD_RESTART_DELAY="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY:-2}"
+# REMOVE with the supervisor's "Old setting names" block (then export
+# CONTROL_PLANE_DASHBOARD_SCRIPT here and drop the "old setting name" check).
+# The script path goes in under its old name, CP_DASHBOARD_SCRIPT, on purpose:
+# the supervisor still reads the CP_ spelling of every setting (renamed
+# CONTROL_PLANE_ on 2026-12-09), and verify asserts that it did. Were the
+# fallback broken, the generator would look for the script in $BIN and the
+# dashboard checks would fail as well.
+export CP_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${CP_DASHBOARD_SCRIPT:-${REPO}/hack/admin-dashboard.sh}}"
+unset CONTROL_PLANE_DASHBOARD_SCRIPT
+[ -z "${CONTROL_PLANE_DASHBOARD+set}" ] || export CONTROL_PLANE_DASHBOARD
 # The public listener is on in the harness, so the standard boot proves it:
-# 18097 bound on loopback only (CP_DASHBOARD_PUBLIC_BIND; the image binds
+# 18097 bound on loopback only (CONTROL_PLANE_DASHBOARD_PUBLIC_BIND; the image binds
 # 0.0.0.0 for Railway's edge), so an `up` on a shared host never shows the page
 # to the local network, and the Host allow-list a plain DNS test name. The
 # password is random per `up` (harness_dashboard_password), never a value in
-# the repo. The supervisor takes CP_DASHBOARD_PASSWORD out of the environment
+# the repo. The supervisor takes CONTROL_PLANE_DASHBOARD_PASSWORD out of the environment
 # before any component starts and moves it into a mode 600 file; no check ever
 # puts it on a command line (the password is read from a file under $dash, and
 # curl takes its credentials on stdin).
-export CP_DASHBOARD_PUBLIC="${CP_DASHBOARD_PUBLIC:-true}"
-export CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-18097}"
-export CP_DASHBOARD_PUBLIC_BIND="${CP_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
+export CONTROL_PLANE_DASHBOARD_PUBLIC="${CONTROL_PLANE_DASHBOARD_PUBLIC:-true}"
+export CONTROL_PLANE_DASHBOARD_PUBLIC_PORT="${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT:-18097}"
+export CONTROL_PLANE_DASHBOARD_PUBLIC_BIND="${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
 export RAILWAY_PUBLIC_DOMAIN="${RAILWAY_PUBLIC_DOMAIN:-control-plane.test}"
 # up and verify are separate processes, so the per-run password lives in a mode
 # 600 file under $HOME_DIR: `up` writes a fresh one, `verify` reads it, `down`
-# removes it. A CP_DASHBOARD_PASSWORD the caller exported wins and no file is
+# removes it. A CONTROL_PLANE_DASHBOARD_PASSWORD the caller exported wins and no file is
 # written.
 HARNESS_DASHBOARD_PASSWORD_FILE="${HOME_DIR}/dashboard-harness.password"
 # harness_dashboard_password MODE: new (up) or read (verify).
 harness_dashboard_password() {
-  [ -z "${CP_DASHBOARD_PASSWORD:-}" ] || { export CP_DASHBOARD_PASSWORD; return 0; }
-  [ "${CP_DASHBOARD_PUBLIC}" = true ] || return 0
+  [ -z "${CONTROL_PLANE_DASHBOARD_PASSWORD:-}" ] || { export CONTROL_PLANE_DASHBOARD_PASSWORD; return 0; }
+  [ "${CONTROL_PLANE_DASHBOARD_PUBLIC}" = true ] || return 0
   if [ "$1" = new ]; then
     mkdir -p "${HOME_DIR}"
     # The file is made mode 600 while still empty, before the value goes in
@@ -313,13 +336,13 @@ harness_dashboard_password() {
     [ "$(wc -c < "${HARNESS_DASHBOARD_PASSWORD_FILE}")" -eq 32 ] || { echo "could not generate the dashboard harness password" >&2; return 1; }
   fi
   [ -s "${HARNESS_DASHBOARD_PASSWORD_FILE}" ] || return 0
-  CP_DASHBOARD_PASSWORD="$(cat "${HARNESS_DASHBOARD_PASSWORD_FILE}")"
-  export CP_DASHBOARD_PASSWORD
+  CONTROL_PLANE_DASHBOARD_PASSWORD="$(cat "${HARNESS_DASHBOARD_PASSWORD_FILE}")"
+  export CONTROL_PLANE_DASHBOARD_PASSWORD
 }
 # Mirror of the supervisor's defaults, for verify: the function list, and the
 # port of the function at index i (0-based) in that list.
-functions_list() { printf '%s' "${CP_FUNCTIONS-function-go-templating function-auto-ready}"; }
-function_port() { printf '%s' "$(( CP_FUNCTION_PORT_BASE + $1 ))"; }
+functions_list() { printf '%s' "${CONTROL_PLANE_FUNCTIONS-function-go-templating function-auto-ready}"; }
+function_port() { printf '%s' "$(( CONTROL_PLANE_FUNCTION_PORT_BASE + $1 ))"; }
 
 MIRROR="${NATIVE_WORK}/provider-mirror"
 PLUGIN_DIR="${MIRROR}/registry.terraform.io/terraform-community-providers/railway/${TERRAFORM_PROVIDER_VERSION}/linux_amd64"
@@ -386,7 +409,7 @@ dashboard_generator_workdir() {
 dashboard_run_pids() {
   local f p i kc out
   local -a a
-  local page="${CP_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
+  local page="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
   for f in /proc/[0-9]*/cmdline; do
     a=()
     mapfile -d '' -t a 2>/dev/null <"$f" || continue
@@ -534,7 +557,7 @@ dashboard_sweep_lines() {
 # sweep line that was not there before the kill (BEFORE is
 # dashboard_sweep_lines then; the log can hold such lines of earlier runs).
 dashboard_generator_logged() {
-  grep -qaE "WARNING: dashboard-generator \(pid $2\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running\. Restarting it in [0-9]+s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$1" || return 1
+  grep -qaE "WARNING: dashboard-generator \(pid $2\) exited with status [0-9]+ after [0-9]+s\. Only the admin dashboard is affected; the control plane keeps running\. Restarting it in [0-9]+s; .*\(CONTROL_PLANE_DASHBOARD=false turns the dashboard off\)" "$1" || return 1
   [ "${4:-0}" = 1 ] || return 0
   [ "$(dashboard_sweep_lines "$1")" -gt "${3:-0}" ]
 }
@@ -568,9 +591,9 @@ dashboard_env_ok() {
 # etcd requires a client certificate from its own CA; verify borrows the
 # supervisor's identity from the state root's PKI.
 ectl() {
-  "$BIN/etcdctl" --endpoints "https://127.0.0.1:${CP_ETCD_CLIENT_PORT}" \
-    --cacert "${CP_STATE_DIR}/pki/etcd-ca.crt" \
-    --cert "${CP_STATE_DIR}/pki/etcd-client-supervisor.crt" --key "${CP_STATE_DIR}/pki/etcd-client-supervisor.key" "$@"
+  "$BIN/etcdctl" --endpoints "https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}" \
+    --cacert "${CONTROL_PLANE_STATE_DIR}/pki/etcd-ca.crt" \
+    --cert "${CONTROL_PLANE_STATE_DIR}/pki/etcd-client-supervisor.crt" --key "${CONTROL_PLANE_STATE_DIR}/pki/etcd-client-supervisor.key" "$@"
 }
 
 # The supervisor shells out to these at boot; fail early instead of dying
@@ -780,36 +803,36 @@ stage_crds() {
   done
   # Under a root run (see header) these files were just written by root; hand
   # them to the uid the supervisor will drop to, so a healthy boot needs no chown.
-  if [ "$(id -u)" = "0" ] && [ -n "${CP_RUN_UID:-}" ]; then
-    chown -R "${CP_RUN_UID}:${CP_RUN_GID:-${CP_RUN_UID}}" "${HOME_DIR}"
+  if [ "$(id -u)" = "0" ] && [ -n "${CONTROL_PLANE_RUN_UID:-}" ]; then
+    chown -R "${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID:-${CONTROL_PLANE_RUN_UID}}" "${HOME_DIR}"
   fi
 }
 
 export_env() {
-  export CP_HOME="${HOME_DIR}"
-  export CP_BIN_DIR="${BIN}"
+  export CONTROL_PLANE_HOME="${HOME_DIR}"
+  export CONTROL_PLANE_BIN_DIR="${BIN}"
   # etcd + pki + VERSION under one root, like the image
-  export CP_STATE_DIR="${CP_STATE_DIR:-${NATIVE_WORK}/state}"
+  export CONTROL_PLANE_STATE_DIR="${CONTROL_PLANE_STATE_DIR:-${NATIVE_WORK}/state}"
   # When started as root, drop to the checkout's owner (not 65532, which could
   # not traverse the repository) unless the caller chose otherwise.
   # The gid comes from that user's primary group, not from the directory: a
   # codespace checkout is often user:root, and the supervisor refuses gid 0.
   # Mirror the supervisor's defaults so verify reads the same values it did.
-  export CP_LOG_DIR="${CP_LOG_DIR:-${HOME_DIR}/log}"
-  export CP_AUDIT_LOG_PATH="${CP_AUDIT_LOG_PATH:-${CP_LOG_DIR}/audit.log}"
-  export CP_CLIENT_CERT_DAYS="${CP_CLIENT_CERT_DAYS:-90}"
-  export CP_ETCD_QUOTA_BYTES="${CP_ETCD_QUOTA_BYTES:-2147483648}"
-  export CP_ETCD_SNAPSHOT_KEEP="${CP_ETCD_SNAPSHOT_KEEP:-2}"
+  export CONTROL_PLANE_LOG_DIR="${CONTROL_PLANE_LOG_DIR:-${HOME_DIR}/log}"
+  export CONTROL_PLANE_AUDIT_LOG_PATH="${CONTROL_PLANE_AUDIT_LOG_PATH:-${CONTROL_PLANE_LOG_DIR}/audit.log}"
+  export CONTROL_PLANE_CLIENT_CERT_DAYS="${CONTROL_PLANE_CLIENT_CERT_DAYS:-90}"
+  export CONTROL_PLANE_ETCD_QUOTA_BYTES="${CONTROL_PLANE_ETCD_QUOTA_BYTES:-2147483648}"
+  export CONTROL_PLANE_ETCD_SNAPSHOT_KEEP="${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP:-2}"
   # Unset: 4 GiB. Empty: let the supervisor read the (absent) cgroup limit.
-  export CP_MEMORY_LIMIT_BYTES="${CP_MEMORY_LIMIT_BYTES-4294967296}"
-  export CP_RUN_UID="${CP_RUN_UID:-$(stat -c %u "${REPO}")}"
-  export CP_RUN_GID="${CP_RUN_GID:-$(id -g "${CP_RUN_UID}" 2>/dev/null || printf '%s' "${CP_RUN_UID}")}"
-  export CP_CRD_DIRS="${HOME_DIR}/crds/railway:${HOME_DIR}/crds/digitalocean:${HOME_DIR}/crds/kubernetes:${HOME_DIR}/crds/helm"
-  export CP_CROSSPLANE_CRDS_DIR="${HOME_DIR}/crds/crossplane"
-  export CP_WEBHOOK_CONFIGS_DIR="${HOME_DIR}/crds/webhookconfigurations"
+  export CONTROL_PLANE_MEMORY_LIMIT_BYTES="${CONTROL_PLANE_MEMORY_LIMIT_BYTES-4294967296}"
+  export CONTROL_PLANE_RUN_UID="${CONTROL_PLANE_RUN_UID:-$(stat -c %u "${REPO}")}"
+  export CONTROL_PLANE_RUN_GID="${CONTROL_PLANE_RUN_GID:-$(id -g "${CONTROL_PLANE_RUN_UID}" 2>/dev/null || printf '%s' "${CONTROL_PLANE_RUN_UID}")}"
+  export CONTROL_PLANE_CRD_DIRS="${HOME_DIR}/crds/railway:${HOME_DIR}/crds/digitalocean:${HOME_DIR}/crds/kubernetes:${HOME_DIR}/crds/helm"
+  export CONTROL_PLANE_CROSSPLANE_CRDS_DIR="${HOME_DIR}/crds/crossplane"
+  export CONTROL_PLANE_WEBHOOK_CONFIGS_DIR="${HOME_DIR}/crds/webhookconfigurations"
   # The plane's own XRDs and Compositions, straight from the repo (the image
-  # copies the same directory to ${CP_HOME}/compositions).
-  export CP_COMPOSITIONS_DIR="${REPO}/cluster/compositions"
+  # copies the same directory to ${CONTROL_PLANE_HOME}/compositions).
+  export CONTROL_PLANE_COMPOSITIONS_DIR="${REPO}/cluster/compositions"
   export TF_CLI_CONFIG_FILE="${NATIVE_WORK}/terraformrc.hcl"
   export TERRAFORM_VERSION TERRAFORM_PROVIDER_VERSION
   export TERRAFORM_PROVIDER_SOURCE="${TERRAFORM_PROVIDER_SOURCE:-terraform-community-providers/railway}"
@@ -1095,8 +1118,8 @@ token_checks() {
         }
         case "$c" in *"${t}"*) echo "pid $p: ${c:0:80}" >&2; exit 1;; esac
       done' _ "$env"
-    check "${env} value appears in no log under CP_LOG_DIR (audit log included)" bash -c '
-      ! grep -rqF -f <(printf "%s\n" "${!2}") "$1"' _ "${CP_LOG_DIR}" "$env"
+    check "${env} value appears in no log under CONTROL_PLANE_LOG_DIR (audit log included)" bash -c '
+      ! grep -rqF -f <(printf "%s\n" "${!2}") "$1"' _ "${CONTROL_PLANE_LOG_DIR}" "$env"
   else
     printf 'SKIP  %s Secret, annotation, ProviderConfig, ClusterProviderConfig, command-line, log and residual checks (%s unset for verify)\n' "$secret" "$env"
   fi
@@ -1439,7 +1462,7 @@ workload_openclaw_gateway_is() { [ "$(workload_openclaw_gateway "$1" "$2")" = "$
 # value.
 WORKLOAD_PUBLISH_GATE_REASON=""
 workload_publish_gate() {
-  local fake=fake_token-for-b4-test cns="${CP_CROSSPLANE_NAMESPACE:-crossplane-system}" got
+  local fake=fake_token-for-b4-test cns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}" got
   WORKLOAD_PUBLISH_GATE_REASON=""
   [ -n "${RAILWAY_TOKEN:-}" ] || { WORKLOAD_PUBLISH_GATE_REASON="RAILWAY_TOKEN unset for verify"; return 1; }
   [ "${RAILWAY_TOKEN}" = "$fake" ] || { WORKLOAD_PUBLISH_GATE_REASON="the RAILWAY_TOKEN given to verify is not the documented fake token"; return 1; }
@@ -2494,8 +2517,8 @@ workload_probe() {
 
 # dashboard_endpoint_probe NS MARKS: the admin dashboard as the supervisor
 # runs it (step 12 of control-plane.sh): cmd/dashboard on
-# 127.0.0.1:CP_DASHBOARD_PORT, serving the page a generator loop rewrites every
-# CP_DASHBOARD_INTERVAL seconds with hack/admin-dashboard.sh over all
+# 127.0.0.1:CONTROL_PLANE_DASHBOARD_PORT, serving the page a generator loop rewrites every
+# CONTROL_PLANE_DASHBOARD_INTERVAL seconds with hack/admin-dashboard.sh over all
 # namespaces. NS is a namespace the plane holds Workloads in while this runs:
 # the served page must show it, which is why workload_probe calls this before
 # its teardown and verify does not call it on its own. MARKS is what kubeconfig
@@ -2503,10 +2526,10 @@ workload_probe() {
 #
 # Twenty-one checks, guarded on the first (no server, one FAIL): seven on the
 # loopback endpoint as it stands, seven on the public listener (on in the
-# harness: CP_DASHBOARD_PUBLIC=true, CP_DASHBOARD_PUBLIC_BIND:
-# CP_DASHBOARD_PUBLIC_PORT, Host checked against RAILWAY_PUBLIC_DOMAIN,
+# harness: CONTROL_PLANE_DASHBOARD_PUBLIC=true, CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:
+# CONTROL_PLANE_DASHBOARD_PUBLIC_PORT, Host checked against RAILWAY_PUBLIC_DOMAIN,
 # /healthz without auth, the page behind Basic auth for user admin, the per-run
-# CP_DASHBOARD_PASSWORD never on a command line or in a component's
+# CONTROL_PLANE_DASHBOARD_PASSWORD never on a command line or in a component's
 # environment, and the per-client lockout), then seven on the restart path. Four more read the supervisor's own log lines: the UP
 # banner (with the public URL when the public listener is on), the WARNING
 # after the first kill, the doubled delay after the second, and the WARNING for
@@ -2517,9 +2540,9 @@ workload_probe() {
 # (/proc/<pid>/fd/2 then opens it); otherwise the four are one SKIP line and
 # what they would have shown is asserted on the processes alone. One SKIP line
 # for everything when jq or timeout is not on the host (the supervisor starts
-# no dashboard without them) or when verify was told CP_DASHBOARD is not
-# `true`; one for the public listener alone when CP_DASHBOARD_PUBLIC,
-# RAILWAY_PUBLIC_DOMAIN or CP_DASHBOARD_PASSWORD is missing.
+# no dashboard without them) or when verify was told CONTROL_PLANE_DASHBOARD is not
+# `true`; one for the public listener alone when CONTROL_PLANE_DASHBOARD_PUBLIC,
+# RAILWAY_PUBLIC_DOMAIN or CONTROL_PLANE_DASHBOARD_PASSWORD is missing.
 #
 # The restart path, in this order: the server is killed and must come back
 # (another pid, /healthz 200), is killed again and must come back again with
@@ -2534,7 +2557,7 @@ workload_probe() {
 # The last two are run only when the generator was replaced with an empty
 # session (its FAIL is the cause of theirs).
 #
-# The harness sets CP_DASHBOARD_RESTART_DELAY=2, and the supervisor doubles
+# The harness sets CONTROL_PLANE_DASHBOARD_RESTART_DELAY=2, and the supervisor doubles
 # the delay each time a process dies again within ten minutes of its start:
 # 2 s and 4 s for the server in a first verify, 8 s and 16 s in a second one
 # soon after. Each wait is 40 s, or the delay the supervisor logged plus 20 s
@@ -2545,15 +2568,15 @@ workload_probe() {
 # inside verify (it uses `check` and `fails`).
 dashboard_endpoint_probe() {
   local ns="$1" marks="$2"
-  local port="${CP_DASHBOARD_PORT}" interval="${CP_DASHBOARD_INTERVAL}"
-  local url="http://127.0.0.1:${CP_DASHBOARD_PORT}"
-  local page="${CP_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
-  local genlog="${CP_LOG_DIR}/dashboard-generator.log"
+  local port="${CONTROL_PLANE_DASHBOARD_PORT}" interval="${CONTROL_PLANE_DASHBOARD_INTERVAL}"
+  local url="http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}"
+  local page="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
+  local genlog="${CONTROL_PLANE_LOG_DIR}/dashboard-generator.log"
   local what="admin dashboard endpoints on 127.0.0.1:${port} and the public port: /healthz, the served page and its headers, the 421, 405 and 404 refusals, the loopback-only listener, the refused 0.0.0.0 listen address, file modes, the generator log, the public listener behind Basic auth with its Host check and lockout, the plane surviving a killed server, and the restart of the server (twice) and of the generator with its environment and leftovers"
   local sup="" suplog="" dash="" dpid="" dpid2="" gpid="" gpid2="" gwork="" genv="" budget d1 d2 port2 page_wait
   local gen_wait swept_before=0 swept_need=0 swept_what=""
-  if [ "${CP_DASHBOARD:-true}" != true ]; then
-    printf 'SKIP  %s (CP_DASHBOARD is not true for verify: the dashboard is turned off)\n' "$what"
+  if [ "${CONTROL_PLANE_DASHBOARD:-true}" != true ]; then
+    printf 'SKIP  %s (CONTROL_PLANE_DASHBOARD is not true for verify: the dashboard is turned off)\n' "$what"
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
@@ -2576,7 +2599,7 @@ dashboard_endpoint_probe() {
     # The other checks would all fail on the same cause. Why it is not there
     # is in the supervisor's UP banner ("dashboard: ...") and in these logs.
     printf 'no dashboard server on 127.0.0.1:%s; see the "dashboard:" line of the supervisor'"'"'s UP banner, %s/dashboard.log and %s (is %s/dashboard built? run: %s build)\n' \
-      "$port" "${CP_LOG_DIR}" "$genlog" "$BIN" "$0" >&2
+      "$port" "${CONTROL_PLANE_LOG_DIR}" "$genlog" "$BIN" "$0" >&2
     return 0
   fi
 
@@ -2586,7 +2609,7 @@ dashboard_endpoint_probe() {
     # The last banner line: a file appended to across boots holds older ones.
     # With the public listener on (as in the harness) it reads
     # "... (loopback; port forward) and https://<domain>/ (password) ...".
-    if [ "${CP_DASHBOARD_PUBLIC:-true}" = true ]; then
+    if [ "${CONTROL_PLANE_DASHBOARD_PUBLIC:-true}" = true ]; then
       check "supervisor's UP banner reports the dashboard at http://127.0.0.1:${port} and its public URL https://${RAILWAY_PUBLIC_DOMAIN:-}/ (password) (the last 'dashboard:' banner line on its stderr)" bash -c '
         l=$(grep -aE "\[control-plane\] +dashboard: " "$1" | tail -n 1); [ -n "$l" ] || exit 1
         printf "%s\n" "$l" | grep -qE " dashboard: +http://127\.0\.0\.1:$2 \(loopback;" || exit 1
@@ -2647,13 +2670,13 @@ dashboard_endpoint_probe() {
   # from publishing the page: status 2 is its "refused configuration" exit, and
   # it comes before any listen, so the port does not have to be free; a server
   # that did start would run into the 5 s timeout (status 124).
-  # +2, not +1: +1 is CP_DASHBOARD_PUBLIC_PORT in the harness, where the public
+  # +2, not +1: +1 is CONTROL_PLANE_DASHBOARD_PUBLIC_PORT in the harness, where the public
   # listener holds it.
   port2=$(( port < 65534 ? port + 2 : port - 2 ))
   check "\$BIN/dashboard run by hand with --listen 0.0.0.0:${port2} refuses to start: exit status 2 and 'refusing to start' on stderr, well inside 5 s" bash -c '
     out=$(timeout 5 "$1" --listen "0.0.0.0:$2" --file "$3" 2>&1); rc=$?
     [ "$rc" -eq 2 ] && printf "%s\n" "$out" | grep -q "refusing to start"' _ "$BIN/dashboard" "$port2" "$dash/page.body"
-  check "the served page file (run/dashboard/index.html under CP_HOME) has mode 600 in a directory of mode 700" bash -c \
+  check "the served page file (run/dashboard/index.html under CONTROL_PLANE_HOME) has mode 600 in a directory of mode 700" bash -c \
     '[ "$(stat -c %a "$1")" = 600 ] && [ "$(stat -c %a "${1%/*}")" = 700 ]' _ "$page"
   # The generator reads Secrets that hold kubeconfigs (here the plane's own
   # admin one, through ProviderConfig local) on every run, for every namespace.
@@ -2662,19 +2685,19 @@ dashboard_endpoint_probe() {
     [ -s "$3" ] || exit 1
     ! grep -qE "$4" "$1" "$3"' _ "$genlog" "$page" "$dash/page.body" "$marks"
 
-  # The public listener (CP_DASHBOARD_PUBLIC=true in the harness):
-  # CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT, the Host header checked against
+  # The public listener (CONTROL_PLANE_DASHBOARD_PUBLIC=true in the harness):
+  # CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT, the Host header checked against
   # RAILWAY_PUBLIC_DOMAIN, /healthz without auth, everything else behind Basic
   # auth for user admin. The password is the harness's per-run value; it is written to
   # a mode 600 file under $dash and never appears on a command line (curl takes
   # its credentials on stdin via -K -, and the file is the pattern file for
   # the grep that must not find it).
-  local pubport="${CP_DASHBOARD_PUBLIC_PORT:-18097}" pubbind="${CP_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
+  local pubport="${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT:-18097}" pubbind="${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
   local pubhost="${RAILWAY_PUBLIC_DOMAIN:-}"
-  local puburl="http://127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT:-18097}"
+  local puburl="http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT:-18097}"
   local pubpass="${page%/*}/dashboard.password" pubpwfile="${dash}/public.password" pubdash=0
-  if [ "${CP_DASHBOARD_PUBLIC:-true}" = true ] && [ -n "${CP_DASHBOARD_PASSWORD:-}" ] && [ -n "${pubhost}" ]; then
-    if ( umask 077; printf '%s' "${CP_DASHBOARD_PASSWORD}" > "${pubpwfile}" ); then pubdash=1; fi
+  if [ "${CONTROL_PLANE_DASHBOARD_PUBLIC:-true}" = true ] && [ -n "${CONTROL_PLANE_DASHBOARD_PASSWORD:-}" ] && [ -n "${pubhost}" ]; then
+    if ( umask 077; printf '%s' "${CONTROL_PLANE_DASHBOARD_PASSWORD}" > "${pubpwfile}" ); then pubdash=1; fi
   fi
   if [ "${pubdash}" = 1 ]; then
     check "the dashboard's public listener is bound on ${pubbind}:${pubport} and nowhere else on that port (ss -ltn, netstat -ltn without ss)" bash -c '
@@ -2706,7 +2729,7 @@ dashboard_endpoint_probe() {
       printf "%s\n" "$h" | grep -qiE "^content-security-policy: .*default-src .none." || exit 1
       printf "%s\n" "$h" | grep -qx "Strict-Transport-Security: max-age=31536000"; rc=$?
       rm -rf "$d"; exit $rc' _ "$pubhost" "$puburl" "$pubpwfile" "$ns"
-    check "the password never reaches a command line (the server's argv carries --password-file and its path, not the value), no component's environment holds CP_DASHBOARD_PASSWORD, and ${pubpass} has mode 600" bash -c "$(declare -f sup_pid)"'
+    check "the password never reaches a command line (the server's argv carries --password-file and its path, not the value), no component's environment holds CONTROL_PLANE_DASHBOARD_PASSWORD, and ${pubpass} has mode 600" bash -c "$(declare -f sup_pid)"'
       sup=$(sup_pid); [ -n "$sup" ] || exit 1
       p=$(pgrep -P "$sup" -f "^$1/bin/dashboard " | head -1); [ -n "$p" ] || exit 1
       c=$(tr "\0" "\n" < "/proc/$p/cmdline")
@@ -2716,7 +2739,7 @@ dashboard_endpoint_probe() {
       [ "$(stat -c %a "$2" 2>/dev/null)" = 600 ] || exit 1
       for q in $(pgrep -f "^$1/bin/") $(pgrep -P "$sup" -f dashboard-generator); do
         [ -r "/proc/$q/environ" ] || continue
-        tr "\0" "\n" < "/proc/$q/environ" | grep -q "^CP_DASHBOARD_PASSWORD=" && exit 1
+        tr "\0" "\n" < "/proc/$q/environ" | grep -q "^CONTROL_PLANE_DASHBOARD_PASSWORD=" && exit 1
       done
       exit 0' _ "${NATIVE_WORK}" "$pubpass" "$pubpwfile"
     # Last among the public checks. The client key is the last X-Forwarded-For
@@ -2737,7 +2760,7 @@ dashboard_endpoint_probe() {
       [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | code "$@")" = 429 ] || exit 1
       [ "$(printf "user = \"admin:%s\"\n" "$(cat "$4")" | curl -sS --max-time 5 -K - -o /dev/null -w "%{http_code}" -H "Host: $1" "$2/")" = 200 ]' _ "$pubhost" "$puburl" "$dash" "$pubpwfile" "$pubxff"
   else
-    printf 'SKIP  the dashboard public listener (CP_DASHBOARD_PUBLIC, RAILWAY_PUBLIC_DOMAIN and CP_DASHBOARD_PASSWORD must all be set for verify to exercise it; the harness sets them)\n'
+    printf 'SKIP  the dashboard public listener (CONTROL_PLANE_DASHBOARD_PUBLIC, RAILWAY_PUBLIC_DOMAIN and CONTROL_PLANE_DASHBOARD_PASSWORD must all be set for verify to exercise it; the harness sets them)\n'
   fi
 
   # From here on: the restart path. First the server's death must cost the
@@ -2768,8 +2791,8 @@ dashboard_endpoint_probe() {
   budget="$(dashboard_restart_budget "$suplog" dashboard "$dpid")"
   check "the supervisor restarts the killed dashboard server: another child running \$BIN/dashboard (not the killed pid) answers /healthz with 200 'ok' (awaited up to 40 s, or the restart delay the supervisor logged plus 20 s when that is longer, 300 s at most)" \
     wait_until "$budget" dashboard_server_back "$sup" "$dpid" "$port"
-  [ "${_check_ok}" = 1 ] || printf 'the dashboard server did not come back within %s s; the delay is in the supervisor'"'"'s "WARNING: dashboard (pid %s) exited" line and doubles with every death within ten minutes of a start (CP_DASHBOARD_RESTART_DELAY=%s at first): %s down, then up, resets it\n' \
-    "$budget" "${dpid:-?}" "${CP_DASHBOARD_RESTART_DELAY}" "$0" >&2
+  [ "${_check_ok}" = 1 ] || printf 'the dashboard server did not come back within %s s; the delay is in the supervisor'"'"'s "WARNING: dashboard (pid %s) exited" line and doubles with every death within ten minutes of a start (CONTROL_PLANE_DASHBOARD_RESTART_DELAY=%s at first): %s down, then up, resets it\n' \
+    "$budget" "${dpid:-?}" "${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}" "$0" >&2
   # Again, at once: a death seconds after a start, which is the case the
   # back-off is for (the second delay is twice the first), and the plane must
   # not care this time either.
@@ -2780,11 +2803,11 @@ dashboard_endpoint_probe() {
   if [ -n "$suplog" ]; then
     d1="$(dashboard_restart_delay "$suplog" dashboard "$dpid")"
     d2="$(dashboard_restart_delay "$suplog" dashboard "$dpid2")"
-    check "supervisor logged the WARNING for the second killed server with a restart delay twice the first one's (3600 s at most) and the hint that CP_DASHBOARD=false turns the dashboard off" bash -c '
+    check "supervisor logged the WARNING for the second killed server with a restart delay twice the first one's (3600 s at most) and the hint that CONTROL_PLANE_DASHBOARD=false turns the dashboard off" bash -c '
       [[ "$1" =~ ^[0-9]+$ ]] && [[ "$2" =~ ^[0-9]+$ ]] || exit 1
       want=$(( $1 * 2 )); [ "$want" -le 3600 ] || want=3600
       [ "$2" -eq "$want" ] || exit 1
-      grep -qaE "WARNING: dashboard \(pid $3\) exited with status [0-9]+ after [0-9]+s\. .* Restarting it in $2s; .*\(CP_DASHBOARD=false turns the dashboard off\)" "$4"' \
+      grep -qaE "WARNING: dashboard \(pid $3\) exited with status [0-9]+ after [0-9]+s\. .* Restarting it in $2s; .*\(CONTROL_PLANE_DASHBOARD=false turns the dashboard off\)" "$4"' \
       _ "$d1" "$d2" "${dpid2:-none}" "$suplog"
   fi
 
@@ -2847,7 +2870,7 @@ dashboard_endpoint_probe() {
       swept_need=1
       swept_what=" and, the generator having been killed with a sleep it had just started, a new line that the sweep stopped <n> leftover process(es)"
     fi
-    check "supervisor logged the WARNING that dashboard-generator (the killed pid) exited, that only the admin dashboard is affected, the restart delay and the hint that CP_DASHBOARD=false turns the dashboard off${swept_what} (within 20 s of the kill check)" \
+    check "supervisor logged the WARNING that dashboard-generator (the killed pid) exited, that only the admin dashboard is affected, the restart delay and the hint that CONTROL_PLANE_DASHBOARD=false turns the dashboard off${swept_what} (within 20 s of the kill check)" \
       wait_until 20 dashboard_generator_logged "$suplog" "${gpid:-none}" "${swept_before:-0}" "$swept_need"
     [ "${_check_ok}" = 1 ] || [ "$swept_need" != 1 ] || printf 'the generator was killed with a fresh sleep as its child, so the supervisor'"'"'s sweep had a process to stop; its log must hold a new line matching "stopped <n> leftover process" (%s such line(s) before the kill)\n' "${swept_before:-0}" >&2
   fi
@@ -2877,14 +2900,14 @@ verify() {
   # B1: the PKI and etcd must share the persistent state root, and the root
   # must carry the VERSION stamp that guards against image rollback.
   check "state root holds pki, etcd and VERSION" bash -c \
-    "test -f '${CP_STATE_DIR}/pki/ca.crt' && test -d '${CP_STATE_DIR}/etcd/member' && grep -q '^kubernetes=v' '${CP_STATE_DIR}/VERSION'"
-  check "state root is private (0700)" bash -c "test \"\$(stat -c %a '${CP_STATE_DIR}')\" = 700"
+    "test -f '${CONTROL_PLANE_STATE_DIR}/pki/ca.crt' && test -d '${CONTROL_PLANE_STATE_DIR}/etcd/member' && grep -q '^kubernetes=v' '${CONTROL_PLANE_STATE_DIR}/VERSION'"
+  check "state root is private (0700)" bash -c "test \"\$(stat -c %a '${CONTROL_PLANE_STATE_DIR}')\" = 700"
   check "VERSION stamp has non-empty etcd= and kubernetes= values" bash -c \
-    "grep -qE '^etcd=[0-9]' '${CP_STATE_DIR}/VERSION' && grep -qE '^kubernetes=v[0-9]' '${CP_STATE_DIR}/VERSION'"
+    "grep -qE '^etcd=[0-9]' '${CONTROL_PLANE_STATE_DIR}/VERSION' && grep -qE '^kubernetes=v[0-9]' '${CONTROL_PLANE_STATE_DIR}/VERSION'"
   # The property B1 exists for: cluster identity survives down/up. The first
   # verify records it; every later verify against the same state compares.
   local ident_file="${HOME_DIR}/identity.sha256" ident_now
-  ident_now="$(cat "${CP_STATE_DIR}/pki/ca.crt" "${CP_STATE_DIR}/pki/tokens.csv" | sha256sum | cut -c1-64)"
+  ident_now="$(cat "${CONTROL_PLANE_STATE_DIR}/pki/ca.crt" "${CONTROL_PLANE_STATE_DIR}/pki/tokens.csv" | sha256sum | cut -c1-64)"
   if [ -f "${ident_file}" ]; then
     check "cluster identity (CA + admin token) unchanged since first verify" test "$(cat "${ident_file}")" = "${ident_now}"
   else
@@ -2897,7 +2920,7 @@ verify() {
   check "etcd healthy" ectl endpoint health
   check "apiserver /readyz" "${k[@]}" get --raw=/readyz
   check "apiserver rejects anonymous" bash -c \
-    "curl -sk https://127.0.0.1:${CP_APISERVER_PORT}/api | grep -q Unauthorized"
+    "curl -sk https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}/api | grep -q Unauthorized"
   # Every CRD shipped under package/crds must be present, for both the
   # cluster-scoped group and the namespaced (.m.) group; compare against the
   # repo instead of a hard-coded count.
@@ -2936,29 +2959,29 @@ verify() {
     compositeresourcedefinitions.apiextensions.crossplane.io \
     compositions.apiextensions.crossplane.io \
     compositionrevisions.apiextensions.crossplane.io
-  check "crossplane core /readyz" curl -fsS "http://127.0.0.1:${CP_CROSSPLANE_HEALTH_PORT}/readyz"
-  check "crossplane core /healthz" curl -fsS "http://127.0.0.1:${CP_CROSSPLANE_HEALTH_PORT}/healthz"
+  check "crossplane core /readyz" curl -fsS "http://127.0.0.1:${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT}/readyz"
+  check "crossplane core /healthz" curl -fsS "http://127.0.0.1:${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT}/healthz"
   # Crossplane, not a function's SDK, must be what answers on the metrics port.
-  check "crossplane core owns its metrics port ${CP_CROSSPLANE_METRICS_PORT} (controller-runtime metrics served there)" bash -c \
-    "curl -fsS http://127.0.0.1:${CP_CROSSPLANE_METRICS_PORT}/metrics | grep -q '^controller_runtime_'"
-  check "provider metrics" curl -fsS "http://127.0.0.1:${CP_PROVIDER_METRICS_PORT}/metrics"
+  check "crossplane core owns its metrics port ${CONTROL_PLANE_CROSSPLANE_METRICS_PORT} (controller-runtime metrics served there)" bash -c \
+    "curl -fsS http://127.0.0.1:${CONTROL_PLANE_CROSSPLANE_METRICS_PORT}/metrics | grep -q '^controller_runtime_'"
+  check "provider metrics" curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_METRICS_PORT}/metrics"
   check "provider controllers running" bash -c \
-    "curl -fsS http://127.0.0.1:${CP_PROVIDER_METRICS_PORT}/metrics | grep -q 'controller_runtime_active_workers.*project'"
+    "curl -fsS http://127.0.0.1:${CONTROL_PLANE_PROVIDER_METRICS_PORT}/metrics | grep -q 'controller_runtime_active_workers.*project'"
   # Phase 3 item 2: the three other providers, each a process from $BIN with
   # its metrics (and, where it has one, its health probe) on loopback. The
   # metrics line names a controller of the provider's own kinds, so a wrong
   # binary on the port cannot pass.
   local pspec pname pport ppat
-  for pspec in "provider-upjet-digitalocean:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}:digitalocean" \
-               "provider-kubernetes:${CP_PROVIDER_KUBERNETES_METRICS_PORT}:object" \
-               "provider-helm:${CP_PROVIDER_HELM_METRICS_PORT}:release"; do
+  for pspec in "provider-upjet-digitalocean:${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT}:digitalocean" \
+               "provider-kubernetes:${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT}:object" \
+               "provider-helm:${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT}:release"; do
     pname="${pspec%%:*}"; ppat="${pspec##*:}"; pport="${pspec#*:}"; pport="${pport%%:*}"
     check "${pname} runs from \$BIN" bash -c 'pgrep -f "^$1/bin/$2 " >/dev/null' _ "${NATIVE_WORK}" "$pname"
     check "${pname} metrics on 127.0.0.1:${pport} report its controllers running (active_workers for ${ppat})" bash -c \
       "curl -fsS http://127.0.0.1:${pport}/metrics | grep -q 'controller_runtime_active_workers.*${ppat}'"
   done
-  check "provider-kubernetes /readyz on 127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}" curl -fsS "http://127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}/readyz"
-  check "provider-helm /readyz on 127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT} (includes its webhook server's StartedChecker)" curl -fsS "http://127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT}/readyz"
+  check "provider-kubernetes /readyz on 127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}" curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}/readyz"
+  check "provider-helm /readyz on 127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT} (includes its webhook server's StartedChecker)" curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT}/readyz"
   # Listeners, same netstat pattern as the function check: the first two bind
   # nothing outside loopback (their webhook servers are off via --certs-dir="").
   for pname in provider-upjet-digitalocean provider-kubernetes; do
@@ -2971,12 +2994,12 @@ verify() {
   # controller-runtime exposes no host option for it, so the webhook port is
   # bound on all interfaces: required to be listening, and required to be the
   # only non-loopback listener of the pid (metrics and health stay on loopback).
-  check "provider-helm listens on loopback except its conversion webhook on port ${CP_PROVIDER_HELM_WEBHOOK_PORT}, its only all-interfaces bind (known limit of provider-helm v1.5.0: no flag turns the webhook off; nothing routes to it)" bash -c '
+  check "provider-helm listens on loopback except its conversion webhook on port ${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT}, its only all-interfaces bind (known limit of provider-helm v1.5.0: no flag turns the webhook off; nothing routes to it)" bash -c '
     p=$(pgrep -f "^$1/bin/provider-helm " | head -1); [ -n "$p" ] || exit 1
     l=$(netstat -ltnp 2>/dev/null | awk -v pid="$p/" "\$NF ~ \"^\" pid {print \$4}"); [ -n "$l" ] || exit 1
     nl=$(printf "%s\n" "$l" | grep -vE "^(127\.0\.0\.1|::1):"); [ -n "$nl" ] || { echo "webhook port $2 not listening" >&2; exit 1; }
     ports=$(printf "%s\n" "$nl" | sed "s/.*://" | sort -u)
-    [ "$ports" = "$2" ]' _ "${NATIVE_WORK}" "${CP_PROVIDER_HELM_WEBHOOK_PORT}"
+    [ "$ports" = "$2" ]' _ "${NATIVE_WORK}" "${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT}"
   local railway_sim=""
   [ -n "${RAILWAY_SERVICE_ID:-}" ] && [ -n "${RAILWAY_TCP_PROXY_DOMAIN:-}" ] && [ -n "${RAILWAY_TCP_PROXY_PORT:-}" ] && railway_sim=1
   if [ -z "${railway_sim}" ]; then
@@ -3035,19 +3058,19 @@ verify() {
     kp create secret generic '$probe' --from-literal=k=v >/dev/null 2>&1 || exit 1
     v=\$(ectl get /registry/secrets/default/$probe --print-value-only | head -c 24)
     case \"\$v\" in k8s:enc:secretbox:v1:*) exit 0;; *) echo \"stored as: \$v\" >&2; exit 1;; esac"
-  check "encryption key fingerprint stamped in the state root" bash -c "grep -qE '^[0-9a-f]{16}\$' '${CP_STATE_DIR}/ENCRYPTION'"
+  check "encryption key fingerprint stamped in the state root" bash -c "grep -qE '^[0-9a-f]{16}\$' '${CONTROL_PLANE_STATE_DIR}/ENCRYPTION'"
   check "audit log records the secret write at Metadata level without a body" bash -c "
-    f='${CP_AUDIT_LOG_PATH}'; test -s \"\$f\" || exit 1
+    f='${CONTROL_PLANE_AUDIT_LOG_PATH}'; test -s \"\$f\" || exit 1
     l=\$(grep '\"name\":\"$probe\"' \"\$f\" | grep '\"verb\":\"create\"'); [ -n \"\$l\" ] || exit 1
     printf '%s' \"\$l\" | grep -q '\"level\":\"Metadata\"' && ! printf '%s' \"\$l\" | grep -q requestObject"
   # The exported admin cert must not outlive the policy (same predicate the supervisor uses).
-  check "exported admin certificate does not outlive CP_CLIENT_CERT_DAYS (${CP_CLIENT_CERT_DAYS})" bash -c \
-    "! openssl x509 -checkend $(( CP_CLIENT_CERT_DAYS * 86400 + 60 )) -noout -in '${CP_STATE_DIR}/pki/admin.crt'"
+  check "exported admin certificate does not outlive CONTROL_PLANE_CLIENT_CERT_DAYS (${CONTROL_PLANE_CLIENT_CERT_DAYS})" bash -c \
+    "! openssl x509 -checkend $(( CONTROL_PLANE_CLIENT_CERT_DAYS * 86400 + 60 )) -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin.crt'"
   check "in-container identity (control-plane-internal) is separate from the exported admin cert" bash -c \
-    "openssl x509 -subject -noout -in '${CP_STATE_DIR}/pki/admin-internal.crt' | grep -q control-plane-internal && openssl x509 -subject -noout -in '${CP_STATE_DIR}/pki/admin.crt' | grep -q control-plane-admin"
+    "openssl x509 -subject -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin-internal.crt' | grep -q control-plane-internal && openssl x509 -subject -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin.crt' | grep -q control-plane-admin"
   # TLS floor: positive control first (1.2 works), then the refusal.
   check "TLS 1.2 accepted and TLS 1.1 refused by the API server" bash -c \
-    "curl -sk --tlsv1.2 --tls-max 1.2 -o /dev/null https://127.0.0.1:${CP_APISERVER_PORT}/ && ! curl -sk --tls-max 1.1 -o /dev/null https://127.0.0.1:${CP_APISERVER_PORT}/"
+    "curl -sk --tlsv1.2 --tls-max 1.2 -o /dev/null https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}/ && ! curl -sk --tls-max 1.1 -o /dev/null https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}/"
   kp delete secret "$probe" --ignore-not-found >/dev/null 2>&1 || true
 
   # B4: each provider token must be in no component's environment, on no
@@ -3055,22 +3078,22 @@ verify() {
   # the JSON the provider expects (token_checks, top level). RAILWAY_TOKEN
   # first, then DIGITALOCEAN_TOKEN (Phase 3 item 2), both handled by the same
   # supervisor path, so both get the same assertions.
-  local ns="${CP_CROSSPLANE_NAMESPACE:-crossplane-system}"
+  local ns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}"
   token_checks RAILWAY_TOKEN railway-creds providerconfig.railway.crossplane.io railway.m.crossplane.io "$ns"
   token_checks DIGITALOCEAN_TOKEN digitalocean-creds providerconfig.digitalocean.crossplane.io digitalocean.m.crossplane.io "$ns"
 
   # B5: quota on etcd, snapshots on the volume, GOMEMLIMIT on every Go process.
-  check "etcd runs with --quota-backend-bytes ${CP_ETCD_QUOTA_BYTES}" bash -c '
+  check "etcd runs with --quota-backend-bytes ${CONTROL_PLANE_ETCD_QUOTA_BYTES}" bash -c '
     p=$(pgrep -f "^$1/bin/etcd " | head -1); [ -n "$p" ] || exit 1
-    tr "\0" "\n" < "/proc/$p/cmdline" | grep -A1 -x -- --quota-backend-bytes | grep -qx "$2"' _ "${NATIVE_WORK}" "${CP_ETCD_QUOTA_BYTES}"
+    tr "\0" "\n" < "/proc/$p/cmdline" | grep -A1 -x -- --quota-backend-bytes | grep -qx "$2"' _ "${NATIVE_WORK}" "${CONTROL_PLANE_ETCD_QUOTA_BYTES}"
   check "etcd has no alarm raised" bash -c "$(declare -f ectl); BIN='$BIN'"'
     out=$(ectl alarm list) || exit 1; [ -z "$out" ]'
-  if [ -n "${CP_MEMORY_LIMIT_BYTES:-}" ]; then
+  if [ -n "${CONTROL_PLANE_MEMORY_LIMIT_BYTES:-}" ]; then
     # Same table as gomemlimit_share in the supervisor (every name in
-    # CP_FUNCTIONS gets 3, by membership in the list); the sum must stay under
+    # CONTROL_PLANE_FUNCTIONS gets 3, by membership in the list); the sum must stay under
     # the limit. Names are binaries under $BIN: `provider` is this repo's
     # provider-upjet-railway, the supervisor's component of that name.
-    check "GOMEMLIMIT on every Go component is its share of CP_MEMORY_LIMIT_BYTES (sum under the limit)" bash -c '
+    check "GOMEMLIMIT on every Go component is its share of CONTROL_PLANE_MEMORY_LIMIT_BYTES (sum under the limit)" bash -c '
       limit=$2; sum=0; fns=""
       for n in $3; do fns="$fns $n=3"; done
       for spec in kube-apiserver=28 etcd=12 provider=10 kube-controller-manager=7 crossplane=9 provider-upjet-digitalocean=10 provider-kubernetes=6 provider-helm=6 $fns; do
@@ -3080,11 +3103,28 @@ verify() {
         tr "\0" "\n" < "/proc/$p/environ" | grep -qx "$want" || { echo "$n lacks $want" >&2; exit 1; }
         sum=$(( sum + limit * pct / 100 ))
       done
-      [ "$sum" -lt "$limit" ]' _ "${NATIVE_WORK}" "${CP_MEMORY_LIMIT_BYTES}" "$(functions_list)"
+      [ "$sum" -lt "$limit" ]' _ "${NATIVE_WORK}" "${CONTROL_PLANE_MEMORY_LIMIT_BYTES}" "$(functions_list)"
   else
-    printf 'SKIP  GOMEMLIMIT check (CP_MEMORY_LIMIT_BYTES empty: cgroup detection mode)\n'
+    printf 'SKIP  GOMEMLIMIT check (CONTROL_PLANE_MEMORY_LIMIT_BYTES empty: cgroup detection mode)\n'
   fi
-  local snapdir="${CP_STATE_DIR}/snapshots"
+  # The old setting names (CP_ before 2026-12-09). The harness hands the
+  # supervisor CP_DASHBOARD_SCRIPT and no CONTROL_PLANE_DASHBOARD_SCRIPT. A
+  # component the supervisor started inherits its environment after the
+  # fallback ran, so kube-apiserver's must hold the new name with the repo's
+  # script and no old CP_<NAME> at all; the supervisor's own /proc environ is the
+  # exec-time block and still shows the old one. When the log can be read, the
+  # NOTE line must name the old setting.
+  check "the old setting name CP_DASHBOARD_SCRIPT is read as CONTROL_PLANE_DASHBOARD_SCRIPT: kube-apiserver's environment holds the new name with the repo's script and no old CP_ name (secrets included), and the supervisor's NOTE line names the old one (when its log can be read)" bash -c "$(declare -f sup_pid)"'
+    sup=$(sup_pid); [ -n "$sup" ] || exit 1
+    a=$(pgrep -P "$sup" -f "^$1/bin/kube-apiserver " | head -1); [ -n "$a" ] || exit 1
+    e=$(tr "\0" "\n" < "/proc/$a/environ")
+    printf "%s\n" "$e" | grep -qxF "CONTROL_PLANE_DASHBOARD_SCRIPT=$2" || exit 1
+    printf "%s\n" "$e" | grep -qE "^CP_[A-Z0-9_]+=" && exit 1
+    if [ -r "/proc/$sup/fd/2" ] && [ -f "/proc/$sup/fd/2" ]; then
+      grep -aE "NOTE: old setting names read .*CP_DASHBOARD_SCRIPT" "/proc/$sup/fd/2" >/dev/null || exit 1
+    fi
+    exit 0' _ "${NATIVE_WORK}" "${CP_DASHBOARD_SCRIPT}"
+  local snapdir="${CONTROL_PLANE_STATE_DIR}/snapshots"
   check "a snapshot exists under state/snapshots in a 0700 directory, mode 0600" bash -c '
     f=$(ls -1 "$1"/etcd-*.db 2>/dev/null | sort | tail -1); [ -n "$f" ] || exit 1
     [ "$(stat -c %a "$1")" = 700 ] && [ "$(stat -c %a "$f")" = 600 ]' _ "${snapdir}"
@@ -3101,14 +3141,14 @@ verify() {
     done
     [ -n "$new" ] && [ "$new" != "$last" ] || { echo "no new snapshot" >&2; exit 1; }
     "$2" snapshot status "$new" -w table | grep -q -i revision' _ "${snapdir}" "$BIN/etcdutl"
-  check "snapshots are pruned to CP_ETCD_SNAPSHOT_KEEP (${CP_ETCD_SNAPSHOT_KEEP})" bash -c '
-    [ "$(ls -1 "$1"/etcd-*.db | wc -l)" -le "$2" ]' _ "${snapdir}" "${CP_ETCD_SNAPSHOT_KEEP}"
+  check "snapshots are pruned to CONTROL_PLANE_ETCD_SNAPSHOT_KEEP (${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP})" bash -c '
+    [ "$(ls -1 "$1"/etcd-*.db | wc -l)" -le "$2" ]' _ "${snapdir}" "${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP}"
 
   # etcd client authentication (the B3 leftover): both loopback listeners take
   # TLS only, demand a client certificate, and trust only the etcd CA. The
   # refusals are asserted by cause (curl's TLS alert text), never by a timeout,
   # and each port gets a positive control with the supervisor's identity first.
-  local pki="${CP_STATE_DIR}/pki"
+  local pki="${CONTROL_PLANE_STATE_DIR}/pki"
   tls_refused() {   # tls_refused URL [curl identity flags...]: a TLS-level refusal, not a timeout
     local url="$1"; shift
     local err; err="$(curl -sS --http1.1 --max-time 5 --cacert "${pki}/etcd-ca.crt" "$@" "$url" 2>&1 >/dev/null)" && return 1
@@ -3120,20 +3160,20 @@ verify() {
   }
   check "etcd client port serves /health to the supervisor's certificate" bash -c "$(declare -f ectl)"'
     curl -fsS --max-time 5 --cacert "$1/etcd-ca.crt" --cert "$1/etcd-client-supervisor.crt" --key "$1/etcd-client-supervisor.key" \
-      "https://127.0.0.1:$2/health" | grep -q "\"health\":\"true\""' _ "$pki" "${CP_ETCD_CLIENT_PORT}"
+      "https://127.0.0.1:$2/health" | grep -q "\"health\":\"true\""' _ "$pki" "${CONTROL_PLANE_ETCD_CLIENT_PORT}"
   check "etcd client port drops a plaintext request without an HTTP reply" bash -c "$(declare -f plaintext_dropped)"'
-    plaintext_dropped "http://127.0.0.1:$1/health"' _ "${CP_ETCD_CLIENT_PORT}"
+    plaintext_dropped "http://127.0.0.1:$1/health"' _ "${CONTROL_PLANE_ETCD_CLIENT_PORT}"
   check "etcd client port refuses a TLS client without a certificate (TLS alert)" bash -c "pki='$pki'; $(declare -f tls_refused)"'
-    tls_refused "https://127.0.0.1:$1/health"' _ "${CP_ETCD_CLIENT_PORT}"
+    tls_refused "https://127.0.0.1:$1/health"' _ "${CONTROL_PLANE_ETCD_CLIENT_PORT}"
   check "etcd client port refuses a certificate from the cluster CA, admin-internal (TLS alert)" bash -c "pki='$pki'; $(declare -f tls_refused)"'
-    [ -r "$pki/admin-internal.key" ] && tls_refused "https://127.0.0.1:$1/health" --cert "$pki/admin-internal.crt" --key "$pki/admin-internal.key"' _ "${CP_ETCD_CLIENT_PORT}"
+    [ -r "$pki/admin-internal.key" ] && tls_refused "https://127.0.0.1:$1/health" --cert "$pki/admin-internal.crt" --key "$pki/admin-internal.key"' _ "${CONTROL_PLANE_ETCD_CLIENT_PORT}"
   check "etcd peer port serves /members to the etcd-CA identity and refuses plaintext and certificate-less clients" bash -c "pki='$pki'; $(declare -f tls_refused plaintext_dropped)"'
     curl -fsS --http1.1 --max-time 5 --cacert "$pki/etcd-ca.crt" --cert "$pki/etcd-client-supervisor.crt" --key "$pki/etcd-client-supervisor.key" \
       "https://127.0.0.1:$1/members" | grep -q control-plane || { echo "positive control failed" >&2; exit 1; }
     plaintext_dropped "http://127.0.0.1:$1/members" || { echo "plaintext not dropped" >&2; exit 1; }
-    tls_refused "https://127.0.0.1:$1/members"' _ "${CP_ETCD_PEER_PORT}"
+    tls_refused "https://127.0.0.1:$1/members"' _ "${CONTROL_PLANE_ETCD_PEER_PORT}"
   check "etcd member record carries the https peer URL" bash -c "$(declare -f ectl); BIN='$BIN'"'
-    ectl member list | grep ", control-plane, " | grep -q ", https://127.0.0.1:$1, "' _ "${CP_ETCD_PEER_PORT}"
+    ectl member list | grep ", control-plane, " | grep -q ", https://127.0.0.1:$1, "' _ "${CONTROL_PLANE_ETCD_PEER_PORT}"
   check "etcd server certificate is signed by the etcd CA and not by the cluster CA" bash -c \
     'openssl verify -CAfile "$1/etcd-ca.crt" "$1/etcd-server.crt" >/dev/null 2>&1 && ! openssl verify -CAfile "$1/ca.crt" "$1/etcd-server.crt" >/dev/null 2>&1' _ "$pki"
   check "kube-apiserver reaches etcd over https with its own client certificate" bash -c '
@@ -3148,7 +3188,7 @@ verify() {
   if [ -n "${railway_sim}" ]; then
     check "serving certificate carries the Railway TCP proxy hostname and the exported kubeconfig points at it" bash -c '
       openssl x509 -noout -ext subjectAltName -in "$1/pki/apiserver.crt" | tr "," "\n" | grep -qxF " DNS:$2" \
-        && grep -qxF "    server: https://$2:$3" "$4/kubeconfig-external"' _ "${CP_STATE_DIR}" "${RAILWAY_TCP_PROXY_DOMAIN}" "${RAILWAY_TCP_PROXY_PORT:-}" "${HOME_DIR}"
+        && grep -qxF "    server: https://$2:$3" "$4/kubeconfig-external"' _ "${CONTROL_PLANE_STATE_DIR}" "${RAILWAY_TCP_PROXY_DOMAIN}" "${RAILWAY_TCP_PROXY_PORT:-}" "${HOME_DIR}"
   fi
 
   # Owner-reference cascading deletion is the garbage collector's job, and the
@@ -3164,9 +3204,9 @@ verify() {
   # loopback endpoint. Function servers enforce ALPN h2, so every TLS probe
   # offers it (mtls_refused, top level); refusals are asserted by the alert
   # text, never by a timeout.
-  local run_dir="${CP_RUN_DIR:-${HOME_DIR}/run}" root_ca="${CP_RUN_DIR:-${HOME_DIR}/run}/tls/root-ca/tls.crt"
+  local run_dir="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}" root_ca="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/tls/root-ca/tls.crt"
   local fn port idx=0
-  [ -n "$(functions_list)" ] || printf 'SKIP  composition function checks and the functions-spike round trip (CP_FUNCTIONS set empty: functions disabled)\n'
+  [ -n "$(functions_list)" ] || printf 'SKIP  composition function checks and the functions-spike round trip (CONTROL_PLANE_FUNCTIONS set empty: functions disabled)\n'
   # The supervisor signs the function certificates with Crossplane's root CA
   # key and then removes its copy of the key from the run directory; only the
   # certificate (the trust anchor the probes below use) may remain on disk.
@@ -3225,7 +3265,7 @@ verify() {
   if [ -n "$(functions_list)" ]; then
     kubernetescluster_probe
   else
-    printf 'SKIP  kubernetescluster round trip (CP_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
+    printf 'SKIP  kubernetescluster round trip (CONTROL_PLANE_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
   fi
   # Phase 3 item 3: the plane's own Workload API, proven onto the plane itself
   # through ProviderConfig local; the same pipeline shape, skipped with the
@@ -3233,7 +3273,7 @@ verify() {
   if [ -n "$(functions_list)" ]; then
     workload_probe
   else
-    printf 'SKIP  workload round trip (CP_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
+    printf 'SKIP  workload round trip (CONTROL_PLANE_FUNCTIONS set empty: the Composition pipeline needs the functions)\n'
   fi
 
   say "cluster contents"

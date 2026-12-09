@@ -6,12 +6,12 @@
 # started):
 #
 #   1. etcd                        (then a maintenance pass: defrag, snapshot)
-#   2. kube-apiserver              (own end-to-end TLS on $CP_APISERVER_PORT)
-#   3. kube-controller-manager     (optional; the node-independent controllers in CP_CONTROLLERS)
+#   2. kube-apiserver              (own end-to-end TLS on $CONTROL_PLANE_APISERVER_PORT)
+#   3. kube-controller-manager     (optional; the node-independent controllers in CONTROL_PLANE_CONTROLLERS)
 #   4. CRDs                        (Crossplane core via `crossplane core init`,
-#                                   plus the four providers' package/crds, CP_CRD_DIRS)
+#                                   plus the four providers' package/crds, CONTROL_PLANE_CRD_DIRS)
 #   5. crossplane core start       (out-of-cluster, package manager set to External)
-#   6. composition functions       (one process per CP_FUNCTIONS entry on loopback,
+#   6. composition functions       (one process per CONTROL_PLANE_FUNCTIONS entry on loopback,
 #                                   mTLS from Crossplane's root CA, then a paused
 #                                   Function + FunctionRevision pointing at it)
 #   7. provider-upjet-railway      (out-of-cluster, patched Terraform mirror)
@@ -20,7 +20,7 @@
 #   9. provider-kubernetes         (Objects in the clusters the plane provisions)
 #  10. provider-helm               (Releases in those clusters)
 #  11. compositions                (the plane's own product API: XRDs and
-#                                   Compositions from CP_COMPOSITIONS_DIR; last of
+#                                   Compositions from CONTROL_PLANE_COMPOSITIONS_DIR; last of
 #                                   the components, and a failure warns instead of
 #                                   stopping the boot)
 #  12. admin dashboard             (optional: a page regenerated on a timer and a
@@ -37,7 +37,7 @@
 # Secrets are never baked into the image: $RAILWAY_TOKEN and $DIGITALOCEAN_TOKEN
 # arrive as environment variables, are read once and removed from the
 # environment before any component starts, and are written into a Secret +
-# ProviderConfig each at boot. $CP_DASHBOARD_PASSWORD, the admin dashboard's
+# ProviderConfig each at boot. $CONTROL_PLANE_DASHBOARD_PASSWORD, the admin dashboard's
 # opt-in public listener, is taken out the same way (main(), before any
 # component starts) and moved into a mode 600 file just before the server
 # starts (step 12).
@@ -50,12 +50,44 @@ set -euo pipefail
 umask 077
 
 # ------------------------------------------------------------------------------
+# Old setting names. Every setting is CONTROL_PLANE_<NAME>; until 2026-12-09
+# they were CP_<NAME>, and that spelling is still read: a CP_<NAME> in the
+# environment fills CONTROL_PLANE_<NAME> when that is not set (set and empty
+# counts as set), and is then removed from the environment, secrets included.
+# When both are set and differ, the boot fails naming both: the image presets
+# some settings (ENV in the Dockerfile), so a silent rule would drop an
+# old-name override of one of those. main() logs the names involved, never a
+# value. The lists travel in the environment because the root start
+# re-executes this script, and the second run no longer sees the old names.
+# They are internal: the supervisor validates them before use.
+# REMOVE this block, and the harness's deliberate CP_DASHBOARD_SCRIPT with its
+# check (hack/native-cluster.sh, "old setting name"), once the live service's
+# variables are renamed (docs/roadmap.md, "Old setting names").
+# ------------------------------------------------------------------------------
+CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:-}"
+CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:-}"
+for _legacy in $(compgen -e); do
+  case "${_legacy}" in CP_?*) ;; *) continue ;; esac
+  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
+  _current="CONTROL_PLANE_${_legacy#CP_}"
+  if [ -z "${!_current+set}" ]; then
+    export "${_current}=${!_legacy}"
+    CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:+${CONTROL_PLANE_LEGACY_NAMES} }${_legacy}"
+  elif [ "${!_current}" != "${!_legacy}" ]; then
+    CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:+${CONTROL_PLANE_LEGACY_IGNORED} }${_legacy}"
+  fi
+  unset "${_legacy}"
+done
+unset _legacy _current
+export CONTROL_PLANE_LEGACY_NAMES CONTROL_PLANE_LEGACY_IGNORED
+
+# ------------------------------------------------------------------------------
 # Configuration (every value overridable from the environment)
 # ------------------------------------------------------------------------------
-CP_HOME="${CP_HOME:-/var/lib/control-plane}"
-CP_BIN_DIR="${CP_BIN_DIR:-/usr/local/bin}"
-CP_LOG_DIR="${CP_LOG_DIR:-${CP_HOME}/log}"
-CP_RUN_DIR="${CP_RUN_DIR:-${CP_HOME}/run}"
+CONTROL_PLANE_HOME="${CONTROL_PLANE_HOME:-/var/lib/control-plane}"
+CONTROL_PLANE_BIN_DIR="${CONTROL_PLANE_BIN_DIR:-/usr/local/bin}"
+CONTROL_PLANE_LOG_DIR="${CONTROL_PLANE_LOG_DIR:-${CONTROL_PLANE_HOME}/log}"
+CONTROL_PLANE_RUN_DIR="${CONTROL_PLANE_RUN_DIR:-${CONTROL_PLANE_HOME}/run}"
 
 # One state root on one volume. Everything that must survive a redeploy lives
 # under it: etcd data AND the PKI (cluster CA, SA signing key, admin
@@ -63,78 +95,78 @@ CP_RUN_DIR="${CP_RUN_DIR:-${CP_HOME}/run}"
 # redeploy minted a new CA against old etcd state and invalidated every
 # kubeconfig ever issued. Mount the platform volume here (Railway: set the
 # service volume mount path to this directory; Dockerfile VOLUME is ignored).
-CP_STATE_DIR="${CP_STATE_DIR:-${CP_HOME}/state}"
-CP_PKI_DIR="${CP_PKI_DIR:-${CP_STATE_DIR}/pki}"
-CP_ETCD_DATA_DIR="${CP_ETCD_DATA_DIR:-${CP_STATE_DIR}/etcd}"
+CONTROL_PLANE_STATE_DIR="${CONTROL_PLANE_STATE_DIR:-${CONTROL_PLANE_HOME}/state}"
+CONTROL_PLANE_PKI_DIR="${CONTROL_PLANE_PKI_DIR:-${CONTROL_PLANE_STATE_DIR}/pki}"
+CONTROL_PLANE_ETCD_DATA_DIR="${CONTROL_PLANE_ETCD_DATA_DIR:-${CONTROL_PLANE_STATE_DIR}/etcd}"
 # Refuse to start an older image on newer stored state (etcd and kube-apiserver
 # do not support downgrade). Set to true to override once, knowingly; the stamp
 # keeps its high-water mark, so every later boot of the older image needs it too.
-CP_ALLOW_DOWNGRADE="${CP_ALLOW_DOWNGRADE:-false}"
+CONTROL_PLANE_ALLOW_DOWNGRADE="${CONTROL_PLANE_ALLOW_DOWNGRADE:-false}"
 # When true, refuse to boot if the state root is on the same filesystem as
-# CP_HOME, i.e. no volume is mounted there. The image sets this; the native
+# CONTROL_PLANE_HOME, i.e. no volume is mounted there. The image sets this; the native
 # harness, which has no mount, leaves it unset and gets an informational line.
-CP_REQUIRE_PERSISTENT="${CP_REQUIRE_PERSISTENT:-false}"
+CONTROL_PLANE_REQUIRE_PERSISTENT="${CONTROL_PLANE_REQUIRE_PERSISTENT:-false}"
 # The image starts as root so it can take ownership of a platform-mounted,
 # root-owned volume, then re-execs itself as this uid:gid via su-exec before
 # anything else runs. Nothing below this block ever runs as root unless
-# CP_STAY_ROOT=true is set deliberately.
-CP_RUN_UID="${CP_RUN_UID:-65532}"
-CP_RUN_GID="${CP_RUN_GID:-${CP_RUN_UID}}"
-CP_STAY_ROOT="${CP_STAY_ROOT:-false}"
+# CONTROL_PLANE_STAY_ROOT=true is set deliberately.
+CONTROL_PLANE_RUN_UID="${CONTROL_PLANE_RUN_UID:-65532}"
+CONTROL_PLANE_RUN_GID="${CONTROL_PLANE_RUN_GID:-${CONTROL_PLANE_RUN_UID}}"
+CONTROL_PLANE_STAY_ROOT="${CONTROL_PLANE_STAY_ROOT:-false}"
 # Force the recursive chown even when no mismatched file is found.
-CP_FORCE_CHOWN="${CP_FORCE_CHOWN:-false}"
+CONTROL_PLANE_FORCE_CHOWN="${CONTROL_PLANE_FORCE_CHOWN:-false}"
 
 # ---- B3: secrets at rest, audit, credential lifetimes ------------------------
 # Rationale and behaviour: docs/architecture/control-plane.md, "Secrets, audit
 # and credential lifetimes". Only what each variable does is noted here.
 # Secretbox key for Secrets in etcd (32 random bytes, base64; openssl rand -base64 32).
-CP_ENCRYPTION_KEY="${CP_ENCRYPTION_KEY:-}"
-# The key the data is currently under, when rotating to CP_ENCRYPTION_KEY.
-CP_ENCRYPTION_KEY_PREVIOUS="${CP_ENCRYPTION_KEY_PREVIOUS:-}"
-# true (the image): refuse to boot without CP_ENCRYPTION_KEY; false: generate one under pki/.
-CP_REQUIRE_EXTERNAL_KEY="${CP_REQUIRE_EXTERNAL_KEY:-false}"
-CP_AUDIT_ENABLED="${CP_AUDIT_ENABLED:-true}"
-# "-" sends the audit log to the API server's stdout (CP_LOG_DIR/kube-apiserver.log).
-CP_AUDIT_LOG_PATH="${CP_AUDIT_LOG_PATH:-${CP_LOG_DIR}/audit.log}"
-CP_AUDIT_LOG_MAXSIZE_MB="${CP_AUDIT_LOG_MAXSIZE_MB:-20}"
-CP_AUDIT_LOG_MAXBACKUP="${CP_AUDIT_LOG_MAXBACKUP:-3}"
-CP_AUDIT_LOG_MAXAGE_DAYS="${CP_AUDIT_LOG_MAXAGE_DAYS:-7}"
+CONTROL_PLANE_ENCRYPTION_KEY="${CONTROL_PLANE_ENCRYPTION_KEY:-}"
+# The key the data is currently under, when rotating to CONTROL_PLANE_ENCRYPTION_KEY.
+CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS="${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS:-}"
+# true (the image): refuse to boot without CONTROL_PLANE_ENCRYPTION_KEY; false: generate one under pki/.
+CONTROL_PLANE_REQUIRE_EXTERNAL_KEY="${CONTROL_PLANE_REQUIRE_EXTERNAL_KEY:-false}"
+CONTROL_PLANE_AUDIT_ENABLED="${CONTROL_PLANE_AUDIT_ENABLED:-true}"
+# "-" sends the audit log to the API server's stdout (CONTROL_PLANE_LOG_DIR/kube-apiserver.log).
+CONTROL_PLANE_AUDIT_LOG_PATH="${CONTROL_PLANE_AUDIT_LOG_PATH:-${CONTROL_PLANE_LOG_DIR}/audit.log}"
+CONTROL_PLANE_AUDIT_LOG_MAXSIZE_MB="${CONTROL_PLANE_AUDIT_LOG_MAXSIZE_MB:-20}"
+CONTROL_PLANE_AUDIT_LOG_MAXBACKUP="${CONTROL_PLANE_AUDIT_LOG_MAXBACKUP:-3}"
+CONTROL_PLANE_AUDIT_LOG_MAXAGE_DAYS="${CONTROL_PLANE_AUDIT_LOG_MAXAGE_DAYS:-7}"
 # Lifetime of the admin certificate in the EXPORTED kubeconfig (renewed at boot past the midpoint).
-CP_CLIENT_CERT_DAYS="${CP_CLIENT_CERT_DAYS:-90}"
+CONTROL_PLANE_CLIENT_CERT_DAYS="${CONTROL_PLANE_CLIENT_CERT_DAYS:-90}"
 # Lifetime of the certificates the in-container clients use; minted fresh every boot, never exported.
-CP_INTERNAL_CERT_DAYS="${CP_INTERNAL_CERT_DAYS:-3650}"
-CP_SERVING_CERT_DAYS="${CP_SERVING_CERT_DAYS:-365}"
+CONTROL_PLANE_INTERNAL_CERT_DAYS="${CONTROL_PLANE_INTERNAL_CERT_DAYS:-3650}"
+CONTROL_PLANE_SERVING_CERT_DAYS="${CONTROL_PLANE_SERVING_CERT_DAYS:-365}"
 # Static admin bearer token; false in the image (client certificates only).
-CP_ADMIN_TOKEN_ENABLED="${CP_ADMIN_TOKEN_ENABLED:-true}"
-CP_TLS_MIN_VERSION="${CP_TLS_MIN_VERSION:-VersionTLS12}"
-for _v in CP_CLIENT_CERT_DAYS CP_INTERNAL_CERT_DAYS CP_SERVING_CERT_DAYS CP_AUDIT_LOG_MAXSIZE_MB CP_AUDIT_LOG_MAXBACKUP CP_AUDIT_LOG_MAXAGE_DAYS; do
+CONTROL_PLANE_ADMIN_TOKEN_ENABLED="${CONTROL_PLANE_ADMIN_TOKEN_ENABLED:-true}"
+CONTROL_PLANE_TLS_MIN_VERSION="${CONTROL_PLANE_TLS_MIN_VERSION:-VersionTLS12}"
+for _v in CONTROL_PLANE_CLIENT_CERT_DAYS CONTROL_PLANE_INTERNAL_CERT_DAYS CONTROL_PLANE_SERVING_CERT_DAYS CONTROL_PLANE_AUDIT_LOG_MAXSIZE_MB CONTROL_PLANE_AUDIT_LOG_MAXBACKUP CONTROL_PLANE_AUDIT_LOG_MAXAGE_DAYS; do
   [[ "${!_v}" =~ ^[1-9][0-9]*$ ]] || { printf '%s [control-plane] FATAL: %s must be a positive integer (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_v" "${!_v}" >&2; exit 1; }
 done
 unset _v
-CP_KCM_PORT="${CP_KCM_PORT:-10257}"   # kube-controller-manager secure/health port, loopback only
-CP_ETCD_CLIENT_PORT="${CP_ETCD_CLIENT_PORT:-2379}"
-CP_ETCD_PEER_PORT="${CP_ETCD_PEER_PORT:-2380}"
+CONTROL_PLANE_KCM_PORT="${CONTROL_PLANE_KCM_PORT:-10257}"   # kube-controller-manager secure/health port, loopback only
+CONTROL_PLANE_ETCD_CLIENT_PORT="${CONTROL_PLANE_ETCD_CLIENT_PORT:-2379}"
+CONTROL_PLANE_ETCD_PEER_PORT="${CONTROL_PLANE_ETCD_PEER_PORT:-2380}"
 
 # kube-apiserver serves its own TLS end to end. Railway HTTP domains terminate
 # TLS at the edge, so this port is meant to sit behind a Railway *TCP* proxy.
-CP_APISERVER_BIND_ADDRESS="${CP_APISERVER_BIND_ADDRESS:-0.0.0.0}"
-CP_APISERVER_PORT="${CP_APISERVER_PORT:-6443}"
-CP_APISERVER_ADVERTISE_ADDRESS="${CP_APISERVER_ADVERTISE_ADDRESS:-}"
-CP_SERVICE_CLUSTER_IP_RANGE="${CP_SERVICE_CLUSTER_IP_RANGE:-10.96.0.0/24}"
+CONTROL_PLANE_APISERVER_BIND_ADDRESS="${CONTROL_PLANE_APISERVER_BIND_ADDRESS:-0.0.0.0}"
+CONTROL_PLANE_APISERVER_PORT="${CONTROL_PLANE_APISERVER_PORT:-6443}"
+CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS="${CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS:-}"
+CONTROL_PLANE_SERVICE_CLUSTER_IP_RANGE="${CONTROL_PLANE_SERVICE_CLUSTER_IP_RANGE:-10.96.0.0/24}"
 # Comma-separated extra SANs for the serving cert. On Railway the TCP proxy
 # hostname is added automatically (apply_railway_defaults); this is for any
 # other name clients will use, e.g. a custom domain in front of the proxy.
-CP_APISERVER_CERT_SANS="${CP_APISERVER_CERT_SANS:-}"
+CONTROL_PLANE_APISERVER_CERT_SANS="${CONTROL_PLANE_APISERVER_CERT_SANS:-}"
 # Public URL clients outside the container should use. Defaults to the first
 # extra SAN if one was given, otherwise to the advertise address. On Railway
 # both this and the SAN default from the service's own TCP proxy
 # (RAILWAY_TCP_PROXY_DOMAIN:RAILWAY_TCP_PROXY_PORT); see apply_railway_defaults.
-CP_EXTERNAL_URL="${CP_EXTERNAL_URL:-}"
+CONTROL_PLANE_EXTERNAL_URL="${CONTROL_PLANE_EXTERNAL_URL:-}"
 
-CP_CROSSPLANE_NAMESPACE="${CP_CROSSPLANE_NAMESPACE:-crossplane-system}"
-CP_CROSSPLANE_METRICS_PORT="${CP_CROSSPLANE_METRICS_PORT:-8080}"
-CP_CROSSPLANE_HEALTH_PORT="${CP_CROSSPLANE_HEALTH_PORT:-8081}"
-CP_CROSSPLANE_WEBHOOK_PORT="${CP_CROSSPLANE_WEBHOOK_PORT:-9443}"
+CONTROL_PLANE_CROSSPLANE_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}"
+CONTROL_PLANE_CROSSPLANE_METRICS_PORT="${CONTROL_PLANE_CROSSPLANE_METRICS_PORT:-8080}"
+CONTROL_PLANE_CROSSPLANE_HEALTH_PORT="${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT:-8081}"
+CONTROL_PLANE_CROSSPLANE_WEBHOOK_PORT="${CONTROL_PLANE_CROSSPLANE_WEBHOOK_PORT:-9443}"
 # Webhooks are off by default: Crossplane's webhook configurations point at a
 # Service, and with no Pods nothing ever populates that Service's EndpointSlice.
 # (kube-apiserver resolves webhook Services itself, so a hand-written
@@ -142,77 +174,77 @@ CP_CROSSPLANE_WEBHOOK_PORT="${CP_CROSSPLANE_WEBHOOK_PORT:-9443}"
 # unproven path, so it is opt-in.) Cost of leaving this off: the Usage/
 # protection controllers and the Usage admission webhook do not run, so
 # deletion-ordering protection is unavailable.
-CP_ENABLE_WEBHOOKS="${CP_ENABLE_WEBHOOKS:-false}"
+CONTROL_PLANE_ENABLE_WEBHOOKS="${CONTROL_PLANE_ENABLE_WEBHOOKS:-false}"
 # The Kubernetes garbage collector is what deletes composed resources when an
 # XR goes away. It lives in kube-controller-manager, so we run a stripped-down
 # kube-controller-manager with only the node-independent controllers enabled.
-CP_ENABLE_CONTROLLER_MANAGER="${CP_ENABLE_CONTROLLER_MANAGER:-true}"
+CONTROL_PLANE_ENABLE_CONTROLLER_MANAGER="${CONTROL_PLANE_ENABLE_CONTROLLER_MANAGER:-true}"
 # The persistentvolumeclaim-protection-controller removes the kubernetes.io/pvc-protection
 # finalizer from a PVC that no Pod uses, which is every PVC on a nodeless plane.
 # Without it a PVC applied here (the Workload hermes preset targeting the plane
 # itself, as the harness does) can never be deleted and its namespace never
 # finishes terminating (seen 2026-11-29). Needs no nodes.
-CP_CONTROLLERS="${CP_CONTROLLERS:-garbagecollector,namespace,serviceaccount,serviceaccount-token,resourcequota,ttl-after-finished,persistentvolumeclaim-protection-controller}"
+CONTROL_PLANE_CONTROLLERS="${CONTROL_PLANE_CONTROLLERS:-garbagecollector,namespace,serviceaccount,serviceaccount-token,resourcequota,ttl-after-finished,persistentvolumeclaim-protection-controller}"
 
-CP_PROVIDER_METRICS_PORT="${CP_PROVIDER_METRICS_PORT:-8090}"
-CP_PROVIDER_ARGS="${CP_PROVIDER_ARGS:-}"
+CONTROL_PLANE_PROVIDER_METRICS_PORT="${CONTROL_PLANE_PROVIDER_METRICS_PORT:-8090}"
+CONTROL_PLANE_PROVIDER_ARGS="${CONTROL_PLANE_PROVIDER_ARGS:-}"
 # The three Phase 3 providers (steps 8-10), loopback only like the functions:
 # the only consumer of a metrics or health port is the supervisor's readiness
 # probe in this same container.
-CP_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT:-8091}"
-CP_PROVIDER_DIGITALOCEAN_ARGS="${CP_PROVIDER_DIGITALOCEAN_ARGS:-}"
-CP_PROVIDER_KUBERNETES_METRICS_PORT="${CP_PROVIDER_KUBERNETES_METRICS_PORT:-8092}"
-CP_PROVIDER_KUBERNETES_HEALTH_PORT="${CP_PROVIDER_KUBERNETES_HEALTH_PORT:-8093}"
-CP_PROVIDER_KUBERNETES_ARGS="${CP_PROVIDER_KUBERNETES_ARGS:-}"
-CP_PROVIDER_HELM_METRICS_PORT="${CP_PROVIDER_HELM_METRICS_PORT:-8094}"
-CP_PROVIDER_HELM_HEALTH_PORT="${CP_PROVIDER_HELM_HEALTH_PORT:-8095}"
-CP_PROVIDER_HELM_ARGS="${CP_PROVIDER_HELM_ARGS:-}"
+CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT="${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT:-8091}"
+CONTROL_PLANE_PROVIDER_DIGITALOCEAN_ARGS="${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_ARGS:-}"
+CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT="${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT:-8092}"
+CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT="${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT:-8093}"
+CONTROL_PLANE_PROVIDER_KUBERNETES_ARGS="${CONTROL_PLANE_PROVIDER_KUBERNETES_ARGS:-}"
+CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT="${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT:-8094}"
+CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT="${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT:-8095}"
+CONTROL_PLANE_PROVIDER_HELM_ARGS="${CONTROL_PLANE_PROVIDER_HELM_ARGS:-}"
 # provider-helm v1.5.0 has no --certs-dir flag and registers its conversion
 # webhook unconditionally, so its webhook server must start (see
 # start_provider_helm). controller-runtime offers no host option through the
 # provider's flags, so this one port binds on all interfaces; nothing routes to
 # it (the CRDs' conversion stanza is stripped in apply_crd_dir). Kept off
-# Crossplane's 9443 so CP_ENABLE_WEBHOOKS=true does not collide.
-CP_PROVIDER_HELM_WEBHOOK_PORT="${CP_PROVIDER_HELM_WEBHOOK_PORT:-9444}"
+# Crossplane's 9443 so CONTROL_PLANE_ENABLE_WEBHOOKS=true does not collide.
+CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT="${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT:-9444}"
 
 # Composition functions, space separated: each is a binary of that name under
-# CP_BIN_DIR, started as its own supervised process (step 6) and registered as
+# CONTROL_PLANE_BIN_DIR, started as its own supervised process (step 6) and registered as
 # Function/<name> with FunctionRevision/<name>-local, so a Composition's
 # pipeline refers to it by this name (functionRef.name). The package manager
 # cannot run functions here (no Pods), hence processes, like the provider.
 # Set to the empty string to disable functions: nothing is started or
 # registered (hence "-" not ":-" below: unset means the default, empty means
 # none). A name is a DNS label: it becomes an object name and the certificate CN.
-CP_FUNCTIONS="${CP_FUNCTIONS-function-go-templating function-auto-ready}"
-# The first listed function listens on 127.0.0.1:CP_FUNCTION_PORT_BASE, the
+CONTROL_PLANE_FUNCTIONS="${CONTROL_PLANE_FUNCTIONS-function-go-templating function-auto-ready}"
+# The first listed function listens on 127.0.0.1:CONTROL_PLANE_FUNCTION_PORT_BASE, the
 # next on the port after, in list order (function_port, step 6). Loopback
 # only: the caller is Crossplane core in this same container.
-CP_FUNCTION_PORT_BASE="${CP_FUNCTION_PORT_BASE:-9450}"
-read -ra FUNCTION_NAMES <<< "${CP_FUNCTIONS}"
+CONTROL_PLANE_FUNCTION_PORT_BASE="${CONTROL_PLANE_FUNCTION_PORT_BASE:-9450}"
+read -ra FUNCTION_NAMES <<< "${CONTROL_PLANE_FUNCTIONS}"
 for _f in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
-  [[ "${_f}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { printf '%s [control-plane] FATAL: CP_FUNCTIONS entry "%s" is not a DNS label (lower-case letters, digits and dashes)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_f}" >&2; exit 1; }
+  [[ "${_f}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { printf '%s [control-plane] FATAL: CONTROL_PLANE_FUNCTIONS entry "%s" is not a DNS label (lower-case letters, digits and dashes)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_f}" >&2; exit 1; }
   # The name is also the log file, the supervised-process name and the
   # GOMEMLIMIT component; it must not be one of the eight core processes.
   case "${_f}" in etcd|kube-apiserver|kube-controller-manager|crossplane|provider-upjet-railway|provider-upjet-digitalocean|provider-kubernetes|provider-helm)
-    printf '%s [control-plane] FATAL: CP_FUNCTIONS entry "%s" is the name of a core component; rename the function binary\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_f}" >&2; exit 1 ;;
+    printf '%s [control-plane] FATAL: CONTROL_PLANE_FUNCTIONS entry "%s" is the name of a core component; rename the function binary\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_f}" >&2; exit 1 ;;
   esac
 done
 unset _f
 # Ports are positional, so a duplicate name would be two processes under one
 # Function object; the second registration would silently win.
 _dup="$(printf '%s\n' ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"} | sort | uniq -d | head -1 || true)"
-[ -z "${_dup}" ] || { printf '%s [control-plane] FATAL: CP_FUNCTIONS lists "%s" more than once (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_dup}" "${CP_FUNCTIONS}" >&2; exit 1; }
+[ -z "${_dup}" ] || { printf '%s [control-plane] FATAL: CONTROL_PLANE_FUNCTIONS lists "%s" more than once (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_dup}" "${CONTROL_PLANE_FUNCTIONS}" >&2; exit 1; }
 unset _dup
 # ---- admin dashboard (step 12) -----------------------------------------------
 # One static HTML page of the plane's clusters, workloads and their pods,
-# rewritten every CP_DASHBOARD_INTERVAL seconds by CP_DASHBOARD_SCRIPT
-# (hack/admin-dashboard.sh in the repository) and served by CP_DASHBOARD_BIN
-# (cmd/dashboard) on 127.0.0.1:CP_DASHBOARD_PORT. That loopback listener is
+# rewritten every CONTROL_PLANE_DASHBOARD_INTERVAL seconds by CONTROL_PLANE_DASHBOARD_SCRIPT
+# (hack/admin-dashboard.sh in the repository) and served by CONTROL_PLANE_DASHBOARD_BIN
+# (cmd/dashboard) on 127.0.0.1:CONTROL_PLANE_DASHBOARD_PORT. That loopback listener is
 # always on and is reached with a port forward into the container: the page has
 # no login of its own, so it is never published directly, and the binary
-# refuses any --listen address that is not loopback. CP_DASHBOARD_PUBLIC opts in
-# to a second listener on CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT
-# (0.0.0.0 in the image), published through a Railway domain with HTTP Basic auth (user admin, CP_DASHBOARD_PASSWORD) and
+# refuses any --listen address that is not loopback. CONTROL_PLANE_DASHBOARD_PUBLIC opts in
+# to a second listener on CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT
+# (0.0.0.0 in the image), published through a Railway domain with HTTP Basic auth (user admin, CONTROL_PLANE_DASHBOARD_PASSWORD) and
 # TLS terminated at Railway's edge; with it off (the default), the dashboard is
 # loopback only, as before. When it is true but the domain or the password is
 # missing or wrong, only the public listener is off and the loopback one keeps
@@ -221,88 +253,88 @@ unset _dup
 # unaffected. It is an extra, not a component: a missing binary, script, jq or
 # timeout, a bad value below, or the death of either process leaves the
 # control plane running (start_dashboard).
-CP_DASHBOARD="${CP_DASHBOARD:-true}"
-CP_DASHBOARD_PORT="${CP_DASHBOARD_PORT:-8096}"
+CONTROL_PLANE_DASHBOARD="${CONTROL_PLANE_DASHBOARD:-true}"
+CONTROL_PLANE_DASHBOARD_PORT="${CONTROL_PLANE_DASHBOARD_PORT:-8096}"
 # true adds the second, public listener above; false (or any other value, said
 # so once) leaves it off.
-CP_DASHBOARD_PUBLIC="${CP_DASHBOARD_PUBLIC:-false}"
+CONTROL_PLANE_DASHBOARD_PUBLIC="${CONTROL_PLANE_DASHBOARD_PUBLIC:-false}"
 # The port the public listener binds and the port a Railway domain must
 # target (railway domain --port ... --service ...). A port from 1024 to 65535,
-# distinct from CP_DASHBOARD_PORT, from every PLANE_PORT_VARS entry and from
+# distinct from CONTROL_PLANE_DASHBOARD_PORT, from every PLANE_PORT_VARS entry and from
 # the function port range (dashboard_public_problem); a bad one turns off the
 # public listener alone, with a WARNING. Unused while
-# CP_DASHBOARD_PUBLIC is false. No EXPOSE line is needed: a Railway domain
+# CONTROL_PLANE_DASHBOARD_PUBLIC is false. No EXPOSE line is needed: a Railway domain
 # targets the port inside the container.
-CP_DASHBOARD_PUBLIC_PORT="${CP_DASHBOARD_PUBLIC_PORT:-8097}"
+CONTROL_PLANE_DASHBOARD_PUBLIC_PORT="${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT:-8097}"
 # The address the public listener binds on, 0.0.0.0 or 127.0.0.1: 0.0.0.0 in the
 # image, where Railway's edge is the only way in. The native harness sets
 # 127.0.0.1 so an ordinary `up` on a shared dev host cannot expose the page to
 # the local network; the public listener is still exercised end to end through
 # loopback.
-CP_DASHBOARD_PUBLIC_BIND="${CP_DASHBOARD_PUBLIC_BIND:-0.0.0.0}"
+CONTROL_PLANE_DASHBOARD_PUBLIC_BIND="${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:-0.0.0.0}"
 # The public listener's Basic auth password for user admin: 16 bytes at
 # least, no control characters. It has no default here; it comes from
-# CP_DASHBOARD_PASSWORD in the environment (a Railway service variable). It is
+# CONTROL_PLANE_DASHBOARD_PASSWORD in the environment (a Railway service variable). It is
 # never logged and never put on a command line: main() takes it out of the
 # environment before any component starts, and start_dashboard moves it into a
 # mode 600 file under the run dir and passes the server --password-file.
 # Seconds between two runs of the script, 10 at least: one run reads the plane
 # and every target cluster, each read bounded by the script's own timeout.
-CP_DASHBOARD_INTERVAL="${CP_DASHBOARD_INTERVAL:-60}"
+CONTROL_PLANE_DASHBOARD_INTERVAL="${CONTROL_PLANE_DASHBOARD_INTERVAL:-60}"
 # Seconds one run of the script may take, 30 at least. The per-read timeout
 # bounds each kubectl call, not their sum over many clusters, and not a read
 # that hangs outside it; a run past this deadline is stopped (TERM, KILL 10 s
 # later), the previous page stays and the loop goes on.
-CP_DASHBOARD_RUN_TIMEOUT="${CP_DASHBOARD_RUN_TIMEOUT:-300}"
+CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT="${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT:-300}"
 # Seconds, 1 to 3600: first restart delay of a dashboard process that died;
 # doubles while the process keeps dying within ten minutes of its start,
 # capped at 3600 (dashboard_revive). The native harness sets it low.
-CP_DASHBOARD_RESTART_DELAY="${CP_DASHBOARD_RESTART_DELAY:-60}"
+CONTROL_PLANE_DASHBOARD_RESTART_DELAY="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY:-60}"
 # Both live beside the other binaries in the image. The native harness points
-# CP_BIN_DIR at its own directory: it either puts `dashboard` and
+# CONTROL_PLANE_BIN_DIR at its own directory: it either puts `dashboard` and
 # `admin-dashboard.sh` there or sets these two, and without them (or without
 # jq or GNU timeout on the host) the plane boots with the dashboard reported
 # unavailable.
-CP_DASHBOARD_BIN="${CP_DASHBOARD_BIN:-${CP_BIN_DIR}/dashboard}"
-CP_DASHBOARD_SCRIPT="${CP_DASHBOARD_SCRIPT:-${CP_BIN_DIR}/admin-dashboard.sh}"
+CONTROL_PLANE_DASHBOARD_BIN="${CONTROL_PLANE_DASHBOARD_BIN:-${CONTROL_PLANE_BIN_DIR}/dashboard}"
+CONTROL_PLANE_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${CONTROL_PLANE_BIN_DIR}/admin-dashboard.sh}"
 
 # Every port the plane itself listens on, by variable name: what the function
 # port range below and the dashboard port (dashboard_config_problem) must stay
-# clear of. A new CP_*_PORT goes in here.
-PLANE_PORT_VARS="CP_APISERVER_PORT CP_ETCD_CLIENT_PORT CP_ETCD_PEER_PORT CP_KCM_PORT CP_CROSSPLANE_METRICS_PORT CP_CROSSPLANE_HEALTH_PORT CP_CROSSPLANE_WEBHOOK_PORT CP_PROVIDER_METRICS_PORT CP_PROVIDER_DIGITALOCEAN_METRICS_PORT CP_PROVIDER_KUBERNETES_METRICS_PORT CP_PROVIDER_KUBERNETES_HEALTH_PORT CP_PROVIDER_HELM_METRICS_PORT CP_PROVIDER_HELM_HEALTH_PORT CP_PROVIDER_HELM_WEBHOOK_PORT"
+# clear of. A new CONTROL_PLANE_*_PORT goes in here.
+PLANE_PORT_VARS="CONTROL_PLANE_APISERVER_PORT CONTROL_PLANE_ETCD_CLIENT_PORT CONTROL_PLANE_ETCD_PEER_PORT CONTROL_PLANE_KCM_PORT CONTROL_PLANE_CROSSPLANE_METRICS_PORT CONTROL_PLANE_CROSSPLANE_HEALTH_PORT CONTROL_PLANE_CROSSPLANE_WEBHOOK_PORT CONTROL_PLANE_PROVIDER_METRICS_PORT CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT"
 
-[[ "${CP_FUNCTION_PORT_BASE}" =~ ^[1-9][0-9]*$ ]] && [ "${CP_FUNCTION_PORT_BASE}" -ge 1024 ] \
-  && [ $(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} )) -le 65536 ] \
-  || { printf '%s [control-plane] FATAL: CP_FUNCTION_PORT_BASE must be a port from 1024 with room for %s function(s) below 65536 (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${#FUNCTION_NAMES[@]}" "${CP_FUNCTION_PORT_BASE}" >&2; exit 1; }
+[[ "${CONTROL_PLANE_FUNCTION_PORT_BASE}" =~ ^[1-9][0-9]*$ ]] && [ "${CONTROL_PLANE_FUNCTION_PORT_BASE}" -ge 1024 ] \
+  && [ $(( CONTROL_PLANE_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} )) -le 65536 ] \
+  || { printf '%s [control-plane] FATAL: CONTROL_PLANE_FUNCTION_PORT_BASE must be a port from 1024 with room for %s function(s) below 65536 (got "%s")\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${#FUNCTION_NAMES[@]}" "${CONTROL_PLANE_FUNCTION_PORT_BASE}" >&2; exit 1; }
 # The function range must not include a port the plane itself listens on: a
 # function that lost the race for, say, 8080 would die before readiness and
-# fail the boot with a less direct message. Every CP_*_PORT above is defined
+# fail the boot with a less direct message. Every CONTROL_PLANE_*_PORT above is defined
 # by this point, which is why this block sits below them. The dashboard port
 # is not in this list on purpose: a clash with it costs the dashboard, not the
 # boot (dashboard_config_problem checks it against this range and the list).
 if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
-  _lo="${CP_FUNCTION_PORT_BASE}"; _hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+  _lo="${CONTROL_PLANE_FUNCTION_PORT_BASE}"; _hi=$(( CONTROL_PLANE_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
   for _v in ${PLANE_PORT_VARS}; do
     [[ "${!_v}" =~ ^[0-9]+$ ]] || continue   # a non-numeric port fails where it is used
     if [ "${!_v}" -ge "${_lo}" ] && [ "${!_v}" -le "${_hi}" ]; then
-      printf '%s [control-plane] FATAL: the function port range 127.0.0.1:%s-%s (CP_FUNCTION_PORT_BASE=%s, one port per CP_FUNCTIONS entry) overlaps %s=%s; move CP_FUNCTION_PORT_BASE\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_lo}" "${_hi}" "${CP_FUNCTION_PORT_BASE}" "${_v}" "${!_v}" >&2; exit 1
+      printf '%s [control-plane] FATAL: the function port range 127.0.0.1:%s-%s (CONTROL_PLANE_FUNCTION_PORT_BASE=%s, one port per CONTROL_PLANE_FUNCTIONS entry) overlaps %s=%s; move CONTROL_PLANE_FUNCTION_PORT_BASE\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${_lo}" "${_hi}" "${CONTROL_PLANE_FUNCTION_PORT_BASE}" "${_v}" "${!_v}" >&2; exit 1
     fi
   done
   unset _lo _hi _v
 fi
 
 # CRD source directories, colon separated: one per supervised provider (steps
-# 7-10). The image ships all of them under CP_HOME/crds; the native proof
+# 7-10). The image ships all of them under CONTROL_PLANE_HOME/crds; the native proof
 # points these at checkouts. Each dir is required (apply_crd_dir).
-CP_CRD_DIRS="${CP_CRD_DIRS:-${CP_HOME}/crds/railway:${CP_HOME}/crds/digitalocean:${CP_HOME}/crds/kubernetes:${CP_HOME}/crds/helm}"
-CP_CROSSPLANE_CRDS_DIR="${CP_CROSSPLANE_CRDS_DIR:-${CP_HOME}/crds/crossplane}"
-CP_WEBHOOK_CONFIGS_DIR="${CP_WEBHOOK_CONFIGS_DIR:-${CP_HOME}/crds/webhookconfigurations}"
+CONTROL_PLANE_CRD_DIRS="${CONTROL_PLANE_CRD_DIRS:-${CONTROL_PLANE_HOME}/crds/railway:${CONTROL_PLANE_HOME}/crds/digitalocean:${CONTROL_PLANE_HOME}/crds/kubernetes:${CONTROL_PLANE_HOME}/crds/helm}"
+CONTROL_PLANE_CROSSPLANE_CRDS_DIR="${CONTROL_PLANE_CROSSPLANE_CRDS_DIR:-${CONTROL_PLANE_HOME}/crds/crossplane}"
+CONTROL_PLANE_WEBHOOK_CONFIGS_DIR="${CONTROL_PLANE_WEBHOOK_CONFIGS_DIR:-${CONTROL_PLANE_HOME}/crds/webhookconfigurations}"
 # The plane's own product API (group platform.railway.crossplane.io): XRDs and
 # Compositions applied recursively from this dir once every provider is up
 # (step 11, the last of the components, before the optional step 12, the admin
-# dashboard; a failure there warns and does not stop the boot). Same idiom as CP_FUNCTIONS: unset means the default, the empty string
+# dashboard; a failure there warns and does not stop the boot). Same idiom as CONTROL_PLANE_FUNCTIONS: unset means the default, the empty string
 # disables the step.
-CP_COMPOSITIONS_DIR="${CP_COMPOSITIONS_DIR-${CP_HOME}/compositions}"
+CONTROL_PLANE_COMPOSITIONS_DIR="${CONTROL_PLANE_COMPOSITIONS_DIR-${CONTROL_PLANE_HOME}/compositions}"
 
 # Terraform wiring, mirroring cluster/images/provider-upjet-railway. One
 # Terraform binary and one CLI config (the mirror's include = ["*/*"] covers
@@ -319,27 +351,27 @@ TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION="${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSI
 # quota, snapshots and memory". Only what each variable does is noted here.
 # etcd backend quota: "auto" (half the state-root filesystem, at most 2 GiB)
 # or an integer number of bytes from 100 MiB to 8 GiB that must fit the volume.
-CP_ETCD_QUOTA_BYTES="${CP_ETCD_QUOTA_BYTES:-auto}"
+CONTROL_PLANE_ETCD_QUOTA_BYTES="${CONTROL_PLANE_ETCD_QUOTA_BYTES:-auto}"
 # Seconds between maintenance passes (defrag when fragmented, snapshot,
 # prune), rounded up to the 5 s tick; 0 disables the periodic pass. SIGUSR1
 # runs one now (at most once a minute). An alarm is polled for every 60 s
 # regardless and triggers a recovery pass at most every 10 minutes.
-CP_ETCD_MAINTENANCE_INTERVAL="${CP_ETCD_MAINTENANCE_INTERVAL:-21600}"
-# Snapshots kept under CP_STATE_DIR/snapshots, newest first; 0 takes none.
-CP_ETCD_SNAPSHOT_KEEP="${CP_ETCD_SNAPSHOT_KEEP:-2}"
+CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL="${CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL:-21600}"
+# Snapshots kept under CONTROL_PLANE_STATE_DIR/snapshots, newest first; 0 takes none.
+CONTROL_PLANE_ETCD_SNAPSHOT_KEEP="${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP:-2}"
 # Container memory limit in bytes from which each Go component's GOMEMLIMIT is
 # derived. Empty: read the cgroup (v2 memory.max, then v1); no limit there
-# means no GOMEMLIMIT. false in CP_GOMEMLIMIT_ENABLED sets none. The share of
-# one component is overridden with CP_GOMEMLIMIT_PCT_<NAME>, e.g.
-# CP_GOMEMLIMIT_PCT_KUBE_APISERVER=50 (names upper-cased, dashes to underscores).
-CP_MEMORY_LIMIT_BYTES="${CP_MEMORY_LIMIT_BYTES:-}"
-CP_GOMEMLIMIT_ENABLED="${CP_GOMEMLIMIT_ENABLED:-true}"
+# means no GOMEMLIMIT. false in CONTROL_PLANE_GOMEMLIMIT_ENABLED sets none. The share of
+# one component is overridden with CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME>, e.g.
+# CONTROL_PLANE_GOMEMLIMIT_PCT_KUBE_APISERVER=50 (names upper-cased, dashes to underscores).
+CONTROL_PLANE_MEMORY_LIMIT_BYTES="${CONTROL_PLANE_MEMORY_LIMIT_BYTES:-}"
+CONTROL_PLANE_GOMEMLIMIT_ENABLED="${CONTROL_PLANE_GOMEMLIMIT_ENABLED:-true}"
 
-CP_READY_TIMEOUT="${CP_READY_TIMEOUT:-180}"
+CONTROL_PLANE_READY_TIMEOUT="${CONTROL_PLANE_READY_TIMEOUT:-180}"
 
-KUBECONFIG_INTERNAL="${CP_HOME}/kubeconfig"
-KUBECONFIG_EXTERNAL="${CP_HOME}/kubeconfig-external"
-KUBECONFIG_EXTERNAL_TOKEN="${CP_HOME}/kubeconfig-external-token"
+KUBECONFIG_INTERNAL="${CONTROL_PLANE_HOME}/kubeconfig"
+KUBECONFIG_EXTERNAL="${CONTROL_PLANE_HOME}/kubeconfig-external"
+KUBECONFIG_EXTERNAL_TOKEN="${CONTROL_PLANE_HOME}/kubeconfig-external-token"
 
 # ------------------------------------------------------------------------------
 # Helpers
@@ -358,8 +390,8 @@ wait_ready() {
   log "waiting for ${desc} (timeout ${timeout}s)"
   until "$@" >/dev/null 2>&1; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      log "---- last 60 lines of ${CP_LOG_DIR} ----"
-      tail -n 60 "${CP_LOG_DIR}"/*.log >&2 2>/dev/null || true
+      log "---- last 60 lines of ${CONTROL_PLANE_LOG_DIR} ----"
+      tail -n 60 "${CONTROL_PLANE_LOG_DIR}"/*.log >&2 2>/dev/null || true
       fail "${desc} did not become ready within ${timeout}s"
     fi
     sleep 1
@@ -382,29 +414,29 @@ start_bg() {
   # share of the container limit (gomemlimit_share), so the garbage collectors
   # back off before the kernel's OOM killer picks a victim.
   local -a prefix=()
-  if [ "${CP_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
+  if [ "${CONTROL_PLANE_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
     local share; share="$(gomemlimit_share "${name}")"
     [ "${share}" -eq 0 ] || prefix=(env "GOMEMLIMIT=$(( MEMORY_LIMIT_BYTES * share / 100 / 1048576 ))MiB")
   fi
   if command -v setsid >/dev/null 2>&1; then
-    setsid ${prefix[@]+"${prefix[@]}"} "$@" >>"${CP_LOG_DIR}/${name}.log" 2>&1 &
+    setsid ${prefix[@]+"${prefix[@]}"} "$@" >>"${CONTROL_PLANE_LOG_DIR}/${name}.log" 2>&1 &
   else
-    ${prefix[@]+"${prefix[@]}"} "$@" >>"${CP_LOG_DIR}/${name}.log" 2>&1 &
+    ${prefix[@]+"${prefix[@]}"} "$@" >>"${CONTROL_PLANE_LOG_DIR}/${name}.log" 2>&1 &
   fi
   local pid=$!
   PIDS+=("$pid")
   NAMES+=("$name")
-  log "${name} pid=${pid} log=${CP_LOG_DIR}/${name}.log"
+  log "${name} pid=${pid} log=${CONTROL_PLANE_LOG_DIR}/${name}.log"
 }
 
 # Stop in reverse start order, one component at a time: TERM the process group
 # (so terraform grandchildren forked by the provider go too), give it
-# CP_SHUTDOWN_TIMEOUT seconds, then KILL. Observed without this: kube-apiserver
+# CONTROL_PLANE_SHUTDOWN_TIMEOUT seconds, then KILL. Observed without this: kube-apiserver
 # outlived the supervisor by a quarter of an hour after a failed boot.
 # The budget is per component, so the worst case is COMPONENT_COUNT x
-# CP_SHUTDOWN_TIMEOUT: the eight core processes (etcd, kube-apiserver,
+# CONTROL_PLANE_SHUTDOWN_TIMEOUT: the eight core processes (etcd, kube-apiserver,
 # kube-controller-manager, crossplane and the four providers) plus one per
-# composition function in CP_FUNCTIONS (10 x 10 s = 100 s with the default
+# composition function in CONTROL_PLANE_FUNCTIONS (10 x 10 s = 100 s with the default
 # two). Keep the platform's drain window (Railway:
 # RAILWAY_DEPLOYMENT_DRAINING_SECONDS) above that; apply_railway_defaults warns
 # when it is not. A clean stop of the original five core processes took 7 s in
@@ -420,8 +452,8 @@ start_bg() {
 # (dashboard_work_sweep all): one guarded rm -rf whose result is ignored. The
 # public listener's password file (step 12) goes in the same place, one guarded
 # rm -f, so a shutdown never leaves it behind on the ephemeral run dir.
-CP_SHUTDOWN_TIMEOUT="${CP_SHUTDOWN_TIMEOUT:-10}"
-[[ "${CP_SHUTDOWN_TIMEOUT}" =~ ^[0-9]+$ ]] || CP_SHUTDOWN_TIMEOUT=10
+CONTROL_PLANE_SHUTDOWN_TIMEOUT="${CONTROL_PLANE_SHUTDOWN_TIMEOUT:-10}"
+[[ "${CONTROL_PLANE_SHUTDOWN_TIMEOUT}" =~ ^[0-9]+$ ]] || CONTROL_PLANE_SHUTDOWN_TIMEOUT=10
 COMPONENT_COUNT=$(( 8 + ${#FUNCTION_NAMES[@]} ))
 shutdown() {
   local rc=$?
@@ -452,12 +484,12 @@ shutdown() {
       continue
     fi
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    for (( t=0; t<CP_SHUTDOWN_TIMEOUT; t++ )); do
+    for (( t=0; t<CONTROL_PLANE_SHUTDOWN_TIMEOUT; t++ )); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 1
     done
     if kill -0 "$pid" 2>/dev/null; then
-      log "${NAMES[$i]} (pid $pid) ignored TERM for ${CP_SHUTDOWN_TIMEOUT}s -- killing"
+      log "${NAMES[$i]} (pid $pid) ignored TERM for ${CONTROL_PLANE_SHUTDOWN_TIMEOUT}s -- killing"
       kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
@@ -474,14 +506,14 @@ shutdown() {
   exit "$rc"
 }
 
-kc() { "${CP_BIN_DIR}/kubectl" --kubeconfig "${KUBECONFIG_INTERNAL}" "$@"; }
+kc() { "${CONTROL_PLANE_BIN_DIR}/kubectl" --kubeconfig "${KUBECONFIG_INTERNAL}" "$@"; }
 
 # ------------------------------------------------------------------------------
 # Step -2: root only long enough to own the volume (B2)
 #
 # Railway mounts volumes root-owned. A container that starts unprivileged can
 # never fix that, so the image starts as root, chowns the state root and the
-# ephemeral dirs to CP_RUN_UID, and re-execs this same script as that uid with
+# ephemeral dirs to CONTROL_PLANE_RUN_UID, and re-execs this same script as that uid with
 # the same arguments and environment. The whole control plane then runs
 # unprivileged. The chown is recursive only for a tree in which some inode is
 # not owned by the target uid:gid (an interim root-run deployment leaves
@@ -490,76 +522,76 @@ kc() { "${CP_BIN_DIR}/kubectl" --kubeconfig "${KUBECONFIG_INTERNAL}" "$@"; }
 # Layout guard, shared by the root phase (so nothing is chowned recursively on
 # a misconfigured path) and prepare_state_dir.
 check_layout() {
-  case "${CP_STATE_DIR%/}" in
-    ""|"/") fail "CP_STATE_DIR must be a real directory, not '${CP_STATE_DIR}'" ;;
-    "${CP_HOME%/}") fail "CP_STATE_DIR must not equal CP_HOME (${CP_HOME}); mount the volume at a subdirectory such as ${CP_HOME}/state" ;;
+  case "${CONTROL_PLANE_STATE_DIR%/}" in
+    ""|"/") fail "CONTROL_PLANE_STATE_DIR must be a real directory, not '${CONTROL_PLANE_STATE_DIR}'" ;;
+    "${CONTROL_PLANE_HOME%/}") fail "CONTROL_PLANE_STATE_DIR must not equal CONTROL_PLANE_HOME (${CONTROL_PLANE_HOME}); mount the volume at a subdirectory such as ${CONTROL_PLANE_HOME}/state" ;;
   esac
   local d
-  for d in "${CP_LOG_DIR}" "${CP_RUN_DIR}" "${CP_HOME}/cache"; do
-    case "${d%/}/" in "${CP_STATE_DIR%/}/"*) fail "CP_STATE_DIR (${CP_STATE_DIR}) must not contain ephemeral dir ${d}" ;; esac
+  for d in "${CONTROL_PLANE_LOG_DIR}" "${CONTROL_PLANE_RUN_DIR}" "${CONTROL_PLANE_HOME}/cache"; do
+    case "${d%/}/" in "${CONTROL_PLANE_STATE_DIR%/}/"*) fail "CONTROL_PLANE_STATE_DIR (${CONTROL_PLANE_STATE_DIR}) must not contain ephemeral dir ${d}" ;; esac
   done
 }
 
 # safe_root_path DIR: refuse to run root-time mkdir/chown on anything that is
-# not a plain data directory: /, a system tree, or anything holding CP_BIN_DIR.
+# not a plain data directory: /, a system tree, or anything holding CONTROL_PLANE_BIN_DIR.
 safe_root_path() {
   local d r b
-  d="$1"; r="$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")"; b="$(readlink -f "${CP_BIN_DIR}" 2>/dev/null || printf '%s' "${CP_BIN_DIR}")"
+  d="$1"; r="$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")"; b="$(readlink -f "${CONTROL_PLANE_BIN_DIR}" 2>/dev/null || printf '%s' "${CONTROL_PLANE_BIN_DIR}")"
   case "${r}" in
     ""|/|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/root|/root/*)
-      fail "refusing to take ownership of ${d} (resolves to '${r}'); CP_STATE_DIR/CP_HOME/CP_LOG_DIR/CP_RUN_DIR must be plain data directories" ;;
+      fail "refusing to take ownership of ${d} (resolves to '${r}'); CONTROL_PLANE_STATE_DIR/CONTROL_PLANE_HOME/CONTROL_PLANE_LOG_DIR/CONTROL_PLANE_RUN_DIR must be plain data directories" ;;
   esac
-  case "${b}/" in "${r%/}/"*) fail "refusing to take ownership of ${d}: it contains CP_BIN_DIR (${CP_BIN_DIR})" ;; esac
+  case "${b}/" in "${r%/}/"*) fail "refusing to take ownership of ${d}: it contains CONTROL_PLANE_BIN_DIR (${CONTROL_PLANE_BIN_DIR})" ;; esac
 }
 
-# own_tree DIR: chown -R DIR to CP_RUN_UID:CP_RUN_GID if any inode in it (on
-# the same filesystem) has a different owner or group, or if CP_FORCE_CHOWN.
+# own_tree DIR: chown -R DIR to CONTROL_PLANE_RUN_UID:CONTROL_PLANE_RUN_GID if any inode in it (on
+# the same filesystem) has a different owner or group, or if CONTROL_PLANE_FORCE_CHOWN.
 # A healthy tree costs one short find; a tree left root-owned by an earlier
-# root-run boot gets fixed wholesale. -xdev keeps a chown of CP_HOME from
+# root-run boot gets fixed wholesale. -xdev keeps a chown of CONTROL_PLANE_HOME from
 # descending into the state volume mounted under it (that one is done on its own).
 own_tree() {
   local d="$1"
   [ -d "$d" ] || return 0
-  if [ "${CP_FORCE_CHOWN}" = "true" ] \
-     || find "$d" -xdev \( ! -user "${CP_RUN_UID}" -o ! -group "${CP_RUN_GID}" \) -print -quit 2>/dev/null | grep -q .; then
-    log "chown -R ${CP_RUN_UID}:${CP_RUN_GID} $d"
-    chown -hR "${CP_RUN_UID}:${CP_RUN_GID}" "$d"   # -h: never follow a symlink operand
+  if [ "${CONTROL_PLANE_FORCE_CHOWN}" = "true" ] \
+     || find "$d" -xdev \( ! -user "${CONTROL_PLANE_RUN_UID}" -o ! -group "${CONTROL_PLANE_RUN_GID}" \) -print -quit 2>/dev/null | grep -q .; then
+    log "chown -R ${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID} $d"
+    chown -hR "${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID}" "$d"   # -h: never follow a symlink operand
   fi
 }
 
 drop_privileges_if_root() {
   [ "$(id -u)" = "0" ] || return 0
-  if [ "${CP_STAY_ROOT}" = "true" ]; then
-    log "WARNING: CP_STAY_ROOT=true: everything, the internet-facing API server included, runs as root"
+  if [ "${CONTROL_PLANE_STAY_ROOT}" = "true" ]; then
+    log "WARNING: CONTROL_PLANE_STAY_ROOT=true: everything, the internet-facing API server included, runs as root"
     return 0
   fi
   # System tools first while we are root; the harness prepends its own bin dir.
   PATH="/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
-  [ -z "${CP_PRIVS_DROPPED:-}" ] \
-    || fail "still uid 0 after dropping privileges to ${CP_RUN_UID}:${CP_RUN_GID}; refusing to loop. Set CP_STAY_ROOT=true only if you accept running as root"
-  [[ "${CP_RUN_UID}" =~ ^[0-9]+$ ]] && [[ "${CP_RUN_GID}" =~ ^[0-9]+$ ]] \
-    || fail "CP_RUN_UID and CP_RUN_GID must be numeric (got '${CP_RUN_UID}' / '${CP_RUN_GID}')"
-  { [ "${CP_RUN_UID}" != "0" ] && [ "${CP_RUN_GID}" != "0" ]; } \
-    || fail "CP_RUN_UID/CP_RUN_GID=0 would keep root privileges; set CP_STAY_ROOT=true if that is really what you want"
+  [ -z "${CONTROL_PLANE_PRIVS_DROPPED:-}" ] \
+    || fail "still uid 0 after dropping privileges to ${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID}; refusing to loop. Set CONTROL_PLANE_STAY_ROOT=true only if you accept running as root"
+  [[ "${CONTROL_PLANE_RUN_UID}" =~ ^[0-9]+$ ]] && [[ "${CONTROL_PLANE_RUN_GID}" =~ ^[0-9]+$ ]] \
+    || fail "CONTROL_PLANE_RUN_UID and CONTROL_PLANE_RUN_GID must be numeric (got '${CONTROL_PLANE_RUN_UID}' / '${CONTROL_PLANE_RUN_GID}')"
+  { [ "${CONTROL_PLANE_RUN_UID}" != "0" ] && [ "${CONTROL_PLANE_RUN_GID}" != "0" ]; } \
+    || fail "CONTROL_PLANE_RUN_UID/CONTROL_PLANE_RUN_GID=0 would keep root privileges; set CONTROL_PLANE_STAY_ROOT=true if that is really what you want"
   command -v su-exec >/dev/null 2>&1 \
-    || fail "running as root but su-exec is not installed (apk add su-exec); set CP_STAY_ROOT=true only if you accept running everything as root"
+    || fail "running as root but su-exec is not installed (apk add su-exec); set CONTROL_PLANE_STAY_ROOT=true only if you accept running everything as root"
   check_layout
-  log "started as root: taking ownership for ${CP_RUN_UID}:${CP_RUN_GID}, then dropping privileges"
+  log "started as root: taking ownership for ${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID}, then dropping privileges"
   # Create only what the unprivileged process could not create itself (the
   # mount and its parents); main() makes the ephemeral dirs after the drop.
   local d
-  for d in "${CP_STATE_DIR}" "${CP_HOME}" "${CP_LOG_DIR}" "${CP_RUN_DIR}"; do
+  for d in "${CONTROL_PLANE_STATE_DIR}" "${CONTROL_PLANE_HOME}" "${CONTROL_PLANE_LOG_DIR}" "${CONTROL_PLANE_RUN_DIR}"; do
     safe_root_path "$d"
   done
-  for d in "${CP_STATE_DIR}" "${CP_HOME}" "${CP_LOG_DIR}" "${CP_RUN_DIR}"; do
+  for d in "${CONTROL_PLANE_STATE_DIR}" "${CONTROL_PLANE_HOME}" "${CONTROL_PLANE_LOG_DIR}" "${CONTROL_PLANE_RUN_DIR}"; do
     mkdir -p "$d"
   done
-  own_tree "${CP_STATE_DIR}"
-  own_tree "${CP_HOME}"
-  own_tree "${CP_LOG_DIR}"
-  own_tree "${CP_RUN_DIR}"
+  own_tree "${CONTROL_PLANE_STATE_DIR}"
+  own_tree "${CONTROL_PLANE_HOME}"
+  own_tree "${CONTROL_PLANE_LOG_DIR}"
+  own_tree "${CONTROL_PLANE_RUN_DIR}"
   local self; self="$(readlink -f "${BASH_SOURCE[0]}")"
-  exec su-exec "${CP_RUN_UID}:${CP_RUN_GID}" env HOME="${CP_HOME}" CP_PRIVS_DROPPED=1 "${self}" "$@"
+  exec su-exec "${CONTROL_PLANE_RUN_UID}:${CONTROL_PLANE_RUN_GID}" env HOME="${CONTROL_PLANE_HOME}" CONTROL_PLANE_PRIVS_DROPPED=1 "${self}" "$@"
 }
 
 # ------------------------------------------------------------------------------
@@ -568,7 +600,7 @@ drop_privileges_if_root() {
 # What the platform tells the service about itself. The TCP proxy in
 # front of the API server is known through RAILWAY_TCP_PROXY_DOMAIN and
 # RAILWAY_TCP_PROXY_PORT: the proxy hostname is a platform fact, so it always
-# joins the serving certificate's SANs, and unless CP_EXTERNAL_URL is set the
+# joins the serving certificate's SANs, and unless CONTROL_PLANE_EXTERNAL_URL is set the
 # exported kubeconfig points at domain:port. A template deploy then needs no
 # networking variables at all. The rest are checks against the mistakes a
 # deploy can make: the volume somewhere other than the state root (reported
@@ -584,39 +616,39 @@ apply_railway_defaults() {
     fail "RAILWAY_TCP_PROXY_DOMAIN is not a hostname: '${dom}'"
   fi
   if [ -n "${dom}" ]; then
-    if ! printf ',%s,' "${CP_APISERVER_CERT_SANS//[[:space:]]/}" | grep -qF ",${dom},"; then
-      CP_APISERVER_CERT_SANS="${CP_APISERVER_CERT_SANS:+${CP_APISERVER_CERT_SANS},}${dom}"
+    if ! printf ',%s,' "${CONTROL_PLANE_APISERVER_CERT_SANS//[[:space:]]/}" | grep -qF ",${dom},"; then
+      CONTROL_PLANE_APISERVER_CERT_SANS="${CONTROL_PLANE_APISERVER_CERT_SANS:+${CONTROL_PLANE_APISERVER_CERT_SANS},}${dom}"
       log "Railway TCP proxy ${dom} added to the serving certificate SANs"
     fi
-    if [ -n "${CP_EXTERNAL_URL}" ]; then
+    if [ -n "${CONTROL_PLANE_EXTERNAL_URL}" ]; then
       :   # an explicit URL wins
     elif [[ "${port}" =~ ^[0-9]+$ ]] && [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ]; then
-      CP_EXTERNAL_URL="https://${dom}:${port}"
-      log "external URL defaults to ${CP_EXTERNAL_URL} (Railway TCP proxy)"
+      CONTROL_PLANE_EXTERNAL_URL="https://${dom}:${port}"
+      log "external URL defaults to ${CONTROL_PLANE_EXTERNAL_URL} (Railway TCP proxy)"
     else
-      log "WARNING: RAILWAY_TCP_PROXY_PORT is '${port}', not a port; the exported kubeconfig will carry the API server's own port, which is wrong behind the proxy. Set CP_EXTERNAL_URL"
+      log "WARNING: RAILWAY_TCP_PROXY_PORT is '${port}', not a port; the exported kubeconfig will carry the API server's own port, which is wrong behind the proxy. Set CONTROL_PLANE_EXTERNAL_URL"
     fi
   else
-    log "WARNING: this Railway service has no TCP proxy (RAILWAY_TCP_PROXY_DOMAIN unset); the API server is unreachable from outside until one exists on port ${CP_APISERVER_PORT}, and the serving certificate is reissued with its hostname on the boot after that"
+    log "WARNING: this Railway service has no TCP proxy (RAILWAY_TCP_PROXY_DOMAIN unset); the API server is unreachable from outside until one exists on port ${CONTROL_PLANE_APISERVER_PORT}, and the serving certificate is reissued with its hostname on the boot after that"
   fi
   # The state root must be on the volume: equal to the mount path or under it.
   local mp="${RAILWAY_VOLUME_MOUNT_PATH:-}"
   if [ -n "${mp}" ]; then
-    case "${CP_STATE_DIR%/}/" in
+    case "${CONTROL_PLANE_STATE_DIR%/}/" in
       "${mp%/}/"*) ;;
-      *) log "WARNING: the Railway volume is mounted at ${mp} but CP_STATE_DIR is ${CP_STATE_DIR}; mount the volume at ${CP_STATE_DIR} (or set CP_STATE_DIR=${mp}). The persistence check below will fail" ;;
+      *) log "WARNING: the Railway volume is mounted at ${mp} but CONTROL_PLANE_STATE_DIR is ${CONTROL_PLANE_STATE_DIR}; mount the volume at ${CONTROL_PLANE_STATE_DIR} (or set CONTROL_PLANE_STATE_DIR=${mp}). The persistence check below will fail" ;;
     esac
   fi
-  local drain="${RAILWAY_DEPLOYMENT_DRAINING_SECONDS:-0}" need=$(( CP_SHUTDOWN_TIMEOUT * COMPONENT_COUNT ))
+  local drain="${RAILWAY_DEPLOYMENT_DRAINING_SECONDS:-0}" need=$(( CONTROL_PLANE_SHUTDOWN_TIMEOUT * COMPONENT_COUNT ))
   [[ "${drain}" =~ ^[0-9]+$ ]] || drain=0
   [ "${drain}" -ge "${need}" ] \
-    || log "WARNING: RAILWAY_DEPLOYMENT_DRAINING_SECONDS is ${drain} (Railway's default is 0); ${need} is recommended so a redeploy lets every component stop before SIGKILL (a clean stop takes about 10 s, the worst case ${COMPONENT_COUNT} components x CP_SHUTDOWN_TIMEOUT ${CP_SHUTDOWN_TIMEOUT} s)"
+    || log "WARNING: RAILWAY_DEPLOYMENT_DRAINING_SECONDS is ${drain} (Railway's default is 0); ${need} is recommended so a redeploy lets every component stop before SIGKILL (a clean stop takes about 10 s, the worst case ${COMPONENT_COUNT} components x CONTROL_PLANE_SHUTDOWN_TIMEOUT ${CONTROL_PLANE_SHUTDOWN_TIMEOUT} s)"
 }
 
 # ------------------------------------------------------------------------------
 # Step -1: the state root
 #
-# Create or adopt $CP_STATE_DIR, refuse to run if it is not writable, warn if
+# Create or adopt $CONTROL_PLANE_STATE_DIR, refuse to run if it is not writable, warn if
 # the PKI or etcd directories were pointed somewhere else, and keep a VERSION
 # stamp so an accidental rollback of the image onto newer stored state fails
 # before etcd or the API server get a chance to corrupt it.
@@ -627,8 +659,8 @@ stamp_read()  { [ -f "$1" ] && cat "$1" || true; }
 stamp_write() { printf '%s' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 
 component_versions() {
-  printf 'etcd=%s\n' "$("${CP_BIN_DIR}/etcd" --version 2>/dev/null | awk '/etcd Version/{print $3; exit}')"
-  printf 'kubernetes=%s\n' "$("${CP_BIN_DIR}/kube-apiserver" --version 2>/dev/null | awk 'NR==1{print $2}')"
+  printf 'etcd=%s\n' "$("${CONTROL_PLANE_BIN_DIR}/etcd" --version 2>/dev/null | awk '/etcd Version/{print $3; exit}')"
+  printf 'kubernetes=%s\n' "$("${CONTROL_PLANE_BIN_DIR}/kube-apiserver" --version 2>/dev/null | awk 'NR==1{print $2}')"
 }
 
 # kv "<multi-line k=v text>" key  -> value
@@ -648,47 +680,47 @@ prepare_state_dir() {
   check_layout
   local d
 
-  mkdir -p "${CP_STATE_DIR}" 2>/dev/null || true
-  [ -d "${CP_STATE_DIR}" ] || fail "state dir ${CP_STATE_DIR} does not exist and cannot be created"
-  [ -w "${CP_STATE_DIR}" ] || fail "state dir ${CP_STATE_DIR} is not writable by uid $(id -u) (root-owned mount? see Step -2: start as root and the supervisor chowns it)"
-  chmod 700 "${CP_STATE_DIR}" 2>/dev/null || true
-  [ "$(stat -c %a "${CP_STATE_DIR}")" = "700" ] || fail "state dir ${CP_STATE_DIR} is mode $(stat -c %a "${CP_STATE_DIR}"), not 700, and chmod failed (owner uid $(stat -c %u "${CP_STATE_DIR}"), we are $(id -u))"
-  mkdir -p "${CP_PKI_DIR}" "${CP_ETCD_DATA_DIR}"
-  for d in "${CP_PKI_DIR}" "${CP_ETCD_DATA_DIR}"; do
+  mkdir -p "${CONTROL_PLANE_STATE_DIR}" 2>/dev/null || true
+  [ -d "${CONTROL_PLANE_STATE_DIR}" ] || fail "state dir ${CONTROL_PLANE_STATE_DIR} does not exist and cannot be created"
+  [ -w "${CONTROL_PLANE_STATE_DIR}" ] || fail "state dir ${CONTROL_PLANE_STATE_DIR} is not writable by uid $(id -u) (root-owned mount? see Step -2: start as root and the supervisor chowns it)"
+  chmod 700 "${CONTROL_PLANE_STATE_DIR}" 2>/dev/null || true
+  [ "$(stat -c %a "${CONTROL_PLANE_STATE_DIR}")" = "700" ] || fail "state dir ${CONTROL_PLANE_STATE_DIR} is mode $(stat -c %a "${CONTROL_PLANE_STATE_DIR}"), not 700, and chmod failed (owner uid $(stat -c %u "${CONTROL_PLANE_STATE_DIR}"), we are $(id -u))"
+  mkdir -p "${CONTROL_PLANE_PKI_DIR}" "${CONTROL_PLANE_ETCD_DATA_DIR}"
+  for d in "${CONTROL_PLANE_PKI_DIR}" "${CONTROL_PLANE_ETCD_DATA_DIR}"; do
     [ -w "$d" ] || fail "$d is not writable by uid $(id -u)"
   done
   # Re-tighten modes on state created by an earlier boot with a looser umask.
-  chmod -R go-rwx "${CP_PKI_DIR}" "${CP_ETCD_DATA_DIR}" 2>/dev/null || true
+  chmod -R go-rwx "${CONTROL_PLANE_PKI_DIR}" "${CONTROL_PLANE_ETCD_DATA_DIR}" 2>/dev/null || true
 
   # Is anything actually mounted here? If the state root shares a filesystem
-  # with CP_HOME it is on the ephemeral layer and B1 is back. The image sets
-  # CP_REQUIRE_PERSISTENT=true so a forgotten volume fails the boot.
+  # with CONTROL_PLANE_HOME it is on the ephemeral layer and B1 is back. The image sets
+  # CONTROL_PLANE_REQUIRE_PERSISTENT=true so a forgotten volume fails the boot.
   local dev_state dev_home dev_pki dev_etcd
-  dev_state="$(stat -c %d "${CP_STATE_DIR}")"; dev_home="$(stat -c %d "${CP_HOME}")"
+  dev_state="$(stat -c %d "${CONTROL_PLANE_STATE_DIR}")"; dev_home="$(stat -c %d "${CONTROL_PLANE_HOME}")"
   if [ "${dev_state}" = "${dev_home}" ]; then
-    if [ "${CP_REQUIRE_PERSISTENT}" = "true" ]; then
-      fail "${CP_STATE_DIR} is on the same filesystem as ${CP_HOME}: no volume is mounted there, so state would not survive a redeploy. Mount the service volume at ${CP_STATE_DIR}, or set CP_REQUIRE_PERSISTENT=false for a throwaway run"
+    if [ "${CONTROL_PLANE_REQUIRE_PERSISTENT}" = "true" ]; then
+      fail "${CONTROL_PLANE_STATE_DIR} is on the same filesystem as ${CONTROL_PLANE_HOME}: no volume is mounted there, so state would not survive a redeploy. Mount the service volume at ${CONTROL_PLANE_STATE_DIR}, or set CONTROL_PLANE_REQUIRE_PERSISTENT=false for a throwaway run"
     fi
-    log "note: ${CP_STATE_DIR} is on the same filesystem as ${CP_HOME} (no volume mounted); fine for a local or throwaway run"
+    log "note: ${CONTROL_PLANE_STATE_DIR} is on the same filesystem as ${CONTROL_PLANE_HOME} (no volume mounted); fine for a local or throwaway run"
   fi
-  dev_pki="$(stat -c %d "${CP_PKI_DIR}")"; dev_etcd="$(stat -c %d "${CP_ETCD_DATA_DIR}")"
+  dev_pki="$(stat -c %d "${CONTROL_PLANE_PKI_DIR}")"; dev_etcd="$(stat -c %d "${CONTROL_PLANE_ETCD_DATA_DIR}")"
   if [ "${dev_pki}" != "${dev_state}" ] || [ "${dev_etcd}" != "${dev_state}" ]; then
-    log "WARNING: CP_PKI_DIR (${CP_PKI_DIR}) and CP_ETCD_DATA_DIR (${CP_ETCD_DATA_DIR}) are not on the same filesystem as CP_STATE_DIR (${CP_STATE_DIR})."
+    log "WARNING: CONTROL_PLANE_PKI_DIR (${CONTROL_PLANE_PKI_DIR}) and CONTROL_PLANE_ETCD_DATA_DIR (${CONTROL_PLANE_ETCD_DATA_DIR}) are not on the same filesystem as CONTROL_PLANE_STATE_DIR (${CONTROL_PLANE_STATE_DIR})."
     log "         A redeploy that keeps one but not the other invalidates every issued kubeconfig."
   fi
 
   # Partially populated root. etcd data without the PKI that signed what is in
   # it is exactly the B1 failure: refuse rather than mint a new CA over it.
-  if [ -d "${CP_ETCD_DATA_DIR}/member" ] && [ ! -f "${CP_PKI_DIR}/ca.crt" ]; then
-    fail "etcd data exists under ${CP_ETCD_DATA_DIR} but ${CP_PKI_DIR}/ca.crt is missing. Restore the pki/ directory from backup, or move the etcd data away to start a fresh cluster"
+  if [ -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ] && [ ! -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ]; then
+    fail "etcd data exists under ${CONTROL_PLANE_ETCD_DATA_DIR} but ${CONTROL_PLANE_PKI_DIR}/ca.crt is missing. Restore the pki/ directory from backup, or move the etcd data away to start a fresh cluster"
   fi
-  if [ -f "${CP_PKI_DIR}/ca.crt" ] && [ ! -d "${CP_ETCD_DATA_DIR}/member" ]; then
+  if [ -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ] && [ ! -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ]; then
     log "PKI present but no etcd data: same cluster identity, fresh (empty) etcd"
   fi
 
   # VERSION stamp: a high-water mark of the etcd and Kubernetes versions that
   # have ever written this state. An image older than the mark is refused.
-  local stamp="${CP_STATE_DIR}/VERSION" current stored k cur old keep=""
+  local stamp="${CONTROL_PLANE_STATE_DIR}/VERSION" current stored k cur old keep=""
   current="$(component_versions)"
   for k in etcd kubernetes; do
     cur="$(kv "${current}" "$k")"
@@ -698,10 +730,10 @@ prepare_state_dir() {
   for k in etcd kubernetes; do
     cur="$(kv "${current}" "$k")"; old="$(kv "${stored}" "$k")"
     if [ -n "${old}" ] && version_lt "${cur}" "${old}"; then
-      if [ "${CP_ALLOW_DOWNGRADE}" = "true" ]; then
-        log "WARNING: ${k} ${cur} is older than the ${old} that wrote ${stamp}; continuing because CP_ALLOW_DOWNGRADE=true (the stamp keeps ${old})"
+      if [ "${CONTROL_PLANE_ALLOW_DOWNGRADE}" = "true" ]; then
+        log "WARNING: ${k} ${cur} is older than the ${old} that wrote ${stamp}; continuing because CONTROL_PLANE_ALLOW_DOWNGRADE=true (the stamp keeps ${old})"
       else
-        fail "${k} ${cur} in this image is older than ${old} recorded in ${stamp}. Downgrades are unsupported; deploy an image >= ${old}, or set CP_ALLOW_DOWNGRADE=true if you accept the risk"
+        fail "${k} ${cur} in this image is older than ${old} recorded in ${stamp}. Downgrades are unsupported; deploy an image >= ${old}, or set CONTROL_PLANE_ALLOW_DOWNGRADE=true if you accept the risk"
       fi
       keep="${keep}${k}=${old}"$'\n'
     else
@@ -713,15 +745,15 @@ prepare_state_dir() {
       keep="${keep}${k}=${cur}"$'\n'
     fi
   done
-  [ -n "${stored}" ] || log "new state root at ${CP_STATE_DIR}"
+  [ -n "${stored}" ] || log "new state root at ${CONTROL_PLANE_STATE_DIR}"
   stamp_write "${stamp}" "${keep}"
-  log "state root ${CP_STATE_DIR} ready: $(printf '%s' "${keep}" | tr '\n' ' ')"
+  log "state root ${CONTROL_PLANE_STATE_DIR} ready: $(printf '%s' "${keep}" | tr '\n' ' ')"
 }
 
 # ------------------------------------------------------------------------------
 # Step 0: PKI + auth material
 #
-# Written under $CP_PKI_DIR in the persistent state root (see CP_STATE_DIR).
+# Written under $CONTROL_PLANE_PKI_DIR in the persistent state root (see CONTROL_PLANE_STATE_DIR).
 # Material found there is reused; the serving certificate is regenerated
 # whenever the requested SAN set changes (e.g. once the Railway TCP proxy
 # hostname is known).
@@ -749,8 +781,8 @@ san_entry() {
 }
 
 bootstrap_pki() {
-  mkdir -p "${CP_PKI_DIR}"
-  chmod 700 "${CP_PKI_DIR}"
+  mkdir -p "${CONTROL_PLANE_PKI_DIR}"
+  chmod 700 "${CONTROL_PLANE_PKI_DIR}"
 
   # kube-apiserver refuses to start unless --service-cluster-ip-range is in the
   # same address family as the advertise address. Railway containers are
@@ -758,7 +790,7 @@ bootstrap_pki() {
   # routable IPv4 and only fall back to IPv6 (switching the service CIDR with
   # it). Nothing here ever allocates a ClusterIP -- there are no Pods -- so the
   # range only has to be self-consistent.
-  local advertise="${CP_APISERVER_ADVERTISE_ADDRESS}"
+  local advertise="${CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS}"
   if [ -z "${advertise}" ]; then
     advertise="$( { ip -4 route get 1.1.1.1 2>/dev/null || true; } \
                   | awk '{for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit}}' )"
@@ -766,12 +798,12 @@ bootstrap_pki() {
     [ -n "${advertise}" ] || advertise="$(host_addrs | grep -E '^[0-9a-fA-F:]+:' | head -1)"
     [ -n "${advertise}" ] || advertise="127.0.0.1"
   fi
-  CP_APISERVER_ADVERTISE_ADDRESS="${advertise}"
+  CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS="${advertise}"
 
   if [ "$(san_family "${advertise}")" = "IP6" ] && \
-     [ "${CP_SERVICE_CLUSTER_IP_RANGE}" = "10.96.0.0/24" ]; then
+     [ "${CONTROL_PLANE_SERVICE_CLUSTER_IP_RANGE}" = "10.96.0.0/24" ]; then
     log "advertise address ${advertise} is IPv6; switching service CIDR to fd00:10:96::/112"
-    CP_SERVICE_CLUSTER_IP_RANGE="fd00:10:96::/112"
+    CONTROL_PLANE_SERVICE_CLUSTER_IP_RANGE="fd00:10:96::/112"
   fi
 
   # ---- CA -------------------------------------------------------------------
@@ -786,16 +818,16 @@ bootstrap_pki() {
   # user through the aggregation layer, so it must not be the same trust root
   # that ordinary client certificates come from.
   ensure_ca front-proxy-ca front-proxy-ca
-  if ! keypair_ok "${CP_PKI_DIR}/front-proxy-client.crt" "${CP_PKI_DIR}/front-proxy-client.key"; then
+  if ! keypair_ok "${CONTROL_PLANE_PKI_DIR}/front-proxy-client.crt" "${CONTROL_PLANE_PKI_DIR}/front-proxy-client.key"; then
     log "issuing front-proxy client certificate"
     sign_cert front-proxy-client front-proxy-ca "/CN=front-proxy-client" clientAuth "" 3650
   fi
 
   # ---- service account signing key -----------------------------------------
-  if [ ! -f "${CP_PKI_DIR}/sa.key" ]; then
+  if [ ! -f "${CONTROL_PLANE_PKI_DIR}/sa.key" ]; then
     log "generating service account signing key"
-    openssl genrsa -out "${CP_PKI_DIR}/sa.key" 2048 2>/dev/null
-    openssl rsa -in "${CP_PKI_DIR}/sa.key" -pubout -out "${CP_PKI_DIR}/sa.pub" 2>/dev/null
+    openssl genrsa -out "${CONTROL_PLANE_PKI_DIR}/sa.key" 2048 2>/dev/null
+    openssl rsa -in "${CONTROL_PLANE_PKI_DIR}/sa.key" -pubout -out "${CONTROL_PLANE_PKI_DIR}/sa.pub" 2>/dev/null
   fi
 
   # ---- apiserver serving certificate ---------------------------------------
@@ -803,9 +835,9 @@ bootstrap_pki() {
   local h; h="$(hostname 2>/dev/null || echo localhost)"
   sans="${sans},DNS:${h}"
   sans="${sans},$(san_entry "${advertise}")"
-  if [ -n "${CP_APISERVER_CERT_SANS}" ]; then
+  if [ -n "${CONTROL_PLANE_APISERVER_CERT_SANS}" ]; then
     local extra s
-    IFS=',' read -ra extra <<< "${CP_APISERVER_CERT_SANS}"
+    IFS=',' read -ra extra <<< "${CONTROL_PLANE_APISERVER_CERT_SANS}"
     for s in "${extra[@]}"; do
       s="$(echo "$s" | tr -d '[:space:]')"
       [ -n "$s" ] || continue
@@ -813,13 +845,13 @@ bootstrap_pki() {
     done
   fi
 
-  if [ ! -f "${CP_PKI_DIR}/apiserver.sans" ] || \
-     [ "$(cat "${CP_PKI_DIR}/apiserver.sans")" != "${sans}" ] || \
-     ! cert_within_policy "${CP_PKI_DIR}/apiserver.crt" "${CP_SERVING_CERT_DAYS}" $(( 30 * 86400 )) || \
-     ! keypair_ok "${CP_PKI_DIR}/apiserver.crt" "${CP_PKI_DIR}/apiserver.key"; then
-    log "issuing apiserver serving certificate (${CP_SERVING_CERT_DAYS} days) for ${sans}"
-    sign_cert apiserver ca "/CN=kube-apiserver" serverAuth "${sans}" "${CP_SERVING_CERT_DAYS}"
-    printf '%s' "${sans}" > "${CP_PKI_DIR}/apiserver.sans"
+  if [ ! -f "${CONTROL_PLANE_PKI_DIR}/apiserver.sans" ] || \
+     [ "$(cat "${CONTROL_PLANE_PKI_DIR}/apiserver.sans")" != "${sans}" ] || \
+     ! cert_within_policy "${CONTROL_PLANE_PKI_DIR}/apiserver.crt" "${CONTROL_PLANE_SERVING_CERT_DAYS}" $(( 30 * 86400 )) || \
+     ! keypair_ok "${CONTROL_PLANE_PKI_DIR}/apiserver.crt" "${CONTROL_PLANE_PKI_DIR}/apiserver.key"; then
+    log "issuing apiserver serving certificate (${CONTROL_PLANE_SERVING_CERT_DAYS} days) for ${sans}"
+    sign_cert apiserver ca "/CN=kube-apiserver" serverAuth "${sans}" "${CONTROL_PLANE_SERVING_CERT_DAYS}"
+    printf '%s' "${sans}" > "${CONTROL_PLANE_PKI_DIR}/apiserver.sans"
   fi
 
   # ---- etcd PKI -------------------------------------------------------------
@@ -832,13 +864,13 @@ bootstrap_pki() {
   # identities. Rotation: remove etcd-ca.crt and etcd-ca.key and reboot;
   # everything below is reissued and the data stays readable.
   ensure_ca etcd-ca etcd-ca
-  if ! cert_within_policy "${CP_PKI_DIR}/etcd-server.crt" "${CP_SERVING_CERT_DAYS}" $(( 30 * 86400 )) \
-     || ! keypair_ok "${CP_PKI_DIR}/etcd-server.crt" "${CP_PKI_DIR}/etcd-server.key" \
-     || ! openssl verify -CAfile "${CP_PKI_DIR}/etcd-ca.crt" "${CP_PKI_DIR}/etcd-server.crt" >/dev/null 2>&1; then
-    issue_etcd_cert etcd-server etcd-server "serverAuth,clientAuth" "DNS:localhost,IP:127.0.0.1,IP:::1" "${CP_SERVING_CERT_DAYS}"
+  if ! cert_within_policy "${CONTROL_PLANE_PKI_DIR}/etcd-server.crt" "${CONTROL_PLANE_SERVING_CERT_DAYS}" $(( 30 * 86400 )) \
+     || ! keypair_ok "${CONTROL_PLANE_PKI_DIR}/etcd-server.crt" "${CONTROL_PLANE_PKI_DIR}/etcd-server.key" \
+     || ! openssl verify -CAfile "${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt" "${CONTROL_PLANE_PKI_DIR}/etcd-server.crt" >/dev/null 2>&1; then
+    issue_etcd_cert etcd-server etcd-server "serverAuth,clientAuth" "DNS:localhost,IP:127.0.0.1,IP:::1" "${CONTROL_PLANE_SERVING_CERT_DAYS}"
   fi
-  issue_etcd_cert etcd-client-apiserver  kube-apiserver           clientAuth "" "${CP_INTERNAL_CERT_DAYS}"
-  issue_etcd_cert etcd-client-supervisor control-plane-supervisor clientAuth "" "${CP_INTERNAL_CERT_DAYS}"
+  issue_etcd_cert etcd-client-apiserver  kube-apiserver           clientAuth "" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}"
+  issue_etcd_cert etcd-client-supervisor control-plane-supervisor clientAuth "" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}"
 
   # ---- client certificates --------------------------------------------------
   # admin: O=system:masters, which RBAC treats as superuser.
@@ -849,38 +881,38 @@ bootstrap_pki() {
   # Crossplane, provider, controller manager); minted fresh every boot and never
   # exported, so their lifetime is irrelevant to anything outside the container
   # and a long-running container never loses its own credentials.
-  issue_client_cert admin              "control-plane-admin"            "system:masters" "${CP_CLIENT_CERT_DAYS}"
-  issue_client_cert admin-internal     "control-plane-internal"         "system:masters" "${CP_INTERNAL_CERT_DAYS}" always
-  issue_client_cert controller-manager "system:kube-controller-manager" "system:masters" "${CP_INTERNAL_CERT_DAYS}" always
+  issue_client_cert admin              "control-plane-admin"            "system:masters" "${CONTROL_PLANE_CLIENT_CERT_DAYS}"
+  issue_client_cert admin-internal     "control-plane-internal"         "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
+  issue_client_cert controller-manager "system:kube-controller-manager" "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
 
   # ---- static bearer token --------------------------------------------------
   # Convenient for clients that cannot carry a client certificate. NEVER
   # anonymous: --anonymous-auth=false is passed to the apiserver.
-  if [ "${CP_ADMIN_TOKEN_ENABLED}" != "true" ]; then
-    CP_ADMIN_TOKEN=""
-    rm -f "${CP_PKI_DIR}/tokens.csv"   # a disabled credential must not linger on the volume
+  if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" != "true" ]; then
+    CONTROL_PLANE_ADMIN_TOKEN=""
+    rm -f "${CONTROL_PLANE_PKI_DIR}/tokens.csv"   # a disabled credential must not linger on the volume
     return 0
   fi
-  # Persisted with the PKI. If CP_ADMIN_TOKEN is set in the environment it wins,
+  # Persisted with the PKI. If CONTROL_PLANE_ADMIN_TOKEN is set in the environment it wins,
   # so changing the platform variable rotates the token on the next boot. Unset,
   # the stored token is reused (or generated on first boot) -- so removing the
   # variable does NOT rotate; set a new value to rotate. The value is never
-  # logged (see CP_LOG_ADMIN_TOKEN).
-  local tok="${CP_ADMIN_TOKEN:-}"
+  # logged (see CONTROL_PLANE_LOG_ADMIN_TOKEN).
+  local tok="${CONTROL_PLANE_ADMIN_TOKEN:-}"
   if [ -n "${tok}" ] && ! [[ "${tok}" =~ ^[A-Za-z0-9._-]{32,}$ ]]; then
-    fail "CP_ADMIN_TOKEN must be at least 32 characters of [A-Za-z0-9._-] (it is a cluster-admin bearer token written into tokens.csv)"
+    fail "CONTROL_PLANE_ADMIN_TOKEN must be at least 32 characters of [A-Za-z0-9._-] (it is a cluster-admin bearer token written into tokens.csv)"
   fi
-  if [ -z "${tok}" ] && [ -f "${CP_PKI_DIR}/tokens.csv" ]; then
-    tok="$(cut -d, -f1 "${CP_PKI_DIR}/tokens.csv")"
+  if [ -z "${tok}" ] && [ -f "${CONTROL_PLANE_PKI_DIR}/tokens.csv" ]; then
+    tok="$(cut -d, -f1 "${CONTROL_PLANE_PKI_DIR}/tokens.csv")"
   fi
   [ -n "${tok}" ] || tok="$(openssl rand -hex 32)"
-  if [ ! -f "${CP_PKI_DIR}/tokens.csv" ] || [ "$(cut -d, -f1 "${CP_PKI_DIR}/tokens.csv")" != "${tok}" ]; then
-    [ -f "${CP_PKI_DIR}/tokens.csv" ] && log "rotating admin bearer token from CP_ADMIN_TOKEN"
+  if [ ! -f "${CONTROL_PLANE_PKI_DIR}/tokens.csv" ] || [ "$(cut -d, -f1 "${CONTROL_PLANE_PKI_DIR}/tokens.csv")" != "${tok}" ]; then
+    [ -f "${CONTROL_PLANE_PKI_DIR}/tokens.csv" ] && log "rotating admin bearer token from CONTROL_PLANE_ADMIN_TOKEN"
     printf '%s,control-plane-admin,control-plane-admin,"system:masters"\n' "${tok}" \
-      > "${CP_PKI_DIR}/tokens.csv"
-    chmod 600 "${CP_PKI_DIR}/tokens.csv"
+      > "${CONTROL_PLANE_PKI_DIR}/tokens.csv"
+    chmod 600 "${CONTROL_PLANE_PKI_DIR}/tokens.csv"
   fi
-  CP_ADMIN_TOKEN="${tok}"
+  CONTROL_PLANE_ADMIN_TOKEN="${tok}"
 }
 
 # cert_fresh FILE SECONDS: true when FILE exists and is valid for at least SECONDS more.
@@ -897,7 +929,7 @@ cert_within_policy() {
 # either file is missing (a crash between the two writes must not leave a
 # key without its certificate). Both files land atomically; the key is 0600.
 ensure_ca() {
-  local prefix="${CP_PKI_DIR}/$1" cn="$2"
+  local prefix="${CONTROL_PLANE_PKI_DIR}/$1" cn="$2"
   [ -f "${prefix}.key" ] && [ -f "${prefix}.crt" ] && return 0
   log "generating ${cn}"
   openssl genrsa -out "${prefix}.key.tmp" 4096 2>/dev/null
@@ -922,8 +954,8 @@ keypair_ok() {
 # place, so a crash leaves either the old pair or the new one.
 sign_cert() {
   local name="$1" ca="$2" subj="$3" eku="$4" sans="$5" days="$6"
-  [[ "${name}" = /* ]] || name="${CP_PKI_DIR}/${name}"
-  [[ "${ca}" = /* ]]   || ca="${CP_PKI_DIR}/${ca}"
+  [[ "${name}" = /* ]] || name="${CONTROL_PLANE_PKI_DIR}/${name}"
+  [[ "${ca}" = /* ]]   || ca="${CONTROL_PLANE_PKI_DIR}/${ca}"
   openssl genrsa -out "${name}.key.tmp" 2048 2>/dev/null
   chmod 600 "${name}.key.tmp"
   openssl req -new -key "${name}.key.tmp" -subj "${subj}" -out "${name}.csr" 2>/dev/null
@@ -946,8 +978,8 @@ issue_etcd_cert() {
 issue_client_cert() {
   local name="$1" cn="$2" org="$3" days="$4" mode="${5:-policy}"
   if [ "${mode}" != "always" ]; then
-    cert_within_policy "${CP_PKI_DIR}/${name}.crt" "${days}" \
-      && keypair_ok "${CP_PKI_DIR}/${name}.crt" "${CP_PKI_DIR}/${name}.key" && return 0
+    cert_within_policy "${CONTROL_PLANE_PKI_DIR}/${name}.crt" "${days}" \
+      && keypair_ok "${CONTROL_PLANE_PKI_DIR}/${name}.crt" "${CONTROL_PLANE_PKI_DIR}/${name}.key" && return 0
   fi
   log "issuing client certificate ${name} (CN=${cn}, O=${org}, ${days} days)"
   sign_cert "${name}" ca "/O=${org}/CN=${cn}" clientAuth "" "${days}"
@@ -956,9 +988,9 @@ issue_client_cert() {
 write_kubeconfig() {
   local out="$1" server="$2" identity="$3"
   local ca crt key
-  ca="$(base64 < "${CP_PKI_DIR}/ca.crt" | tr -d '\n')"
-  crt="$(base64 < "${CP_PKI_DIR}/${identity}.crt" | tr -d '\n')"
-  key="$(base64 < "${CP_PKI_DIR}/${identity}.key" | tr -d '\n')"
+  ca="$(base64 < "${CONTROL_PLANE_PKI_DIR}/ca.crt" | tr -d '\n')"
+  crt="$(base64 < "${CONTROL_PLANE_PKI_DIR}/${identity}.crt" | tr -d '\n')"
+  key="$(base64 < "${CONTROL_PLANE_PKI_DIR}/${identity}.key" | tr -d '\n')"
   cat > "${out}" <<EOF
 apiVersion: v1
 kind: Config
@@ -987,7 +1019,7 @@ EOF
 # system:masters group -- it comes from the same static token file.
 write_kubeconfig_token() {
   local out="$1" server="$2"
-  local ca; ca="$(base64 < "${CP_PKI_DIR}/ca.crt" | tr -d '\n')"
+  local ca; ca="$(base64 < "${CONTROL_PLANE_PKI_DIR}/ca.crt" | tr -d '\n')"
   cat > "${out}" <<EOF
 apiVersion: v1
 kind: Config
@@ -1005,7 +1037,7 @@ current-context: control-plane
 users:
 - name: control-plane-admin
   user:
-    token: ${CP_ADMIN_TOKEN}
+    token: ${CONTROL_PLANE_ADMIN_TOKEN}
 EOF
   chmod 600 "${out}"
 }
@@ -1028,32 +1060,32 @@ mib() { printf '%s' "$(( $1 / 1048576 ))"; }
 ETCD_QUOTA_MIN=104857600     # 100 MiB
 ETCD_QUOTA_MAX=8589934592    # 8 GiB, etcd's own ceiling
 check_capacity() {
-  [[ "${CP_ETCD_MAINTENANCE_INTERVAL}" =~ ^[0-9]+$ ]] && [[ "${CP_ETCD_SNAPSHOT_KEEP}" =~ ^[0-9]+$ ]] \
-    || fail "CP_ETCD_MAINTENANCE_INTERVAL and CP_ETCD_SNAPSHOT_KEEP must be integers (got '${CP_ETCD_MAINTENANCE_INTERVAL}' / '${CP_ETCD_SNAPSHOT_KEEP}')"
+  [[ "${CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL}" =~ ^[0-9]+$ ]] && [[ "${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP}" =~ ^[0-9]+$ ]] \
+    || fail "CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL and CONTROL_PLANE_ETCD_SNAPSHOT_KEEP must be integers (got '${CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL}' / '${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP}')"
   local total avail how=""
-  read -r total avail < <(fs_bytes "${CP_STATE_DIR}") && [[ "${total}" =~ ^[0-9]+$ ]] \
-    || fail "cannot read the size of the filesystem under ${CP_STATE_DIR} (df)"
+  read -r total avail < <(fs_bytes "${CONTROL_PLANE_STATE_DIR}") && [[ "${total}" =~ ^[0-9]+$ ]] \
+    || fail "cannot read the size of the filesystem under ${CONTROL_PLANE_STATE_DIR} (df)"
   # Disk-full under etcd is how databases get corrupted; the quota exists so
   # etcd refuses writes first. The other half of the volume is for the WAL, a
   # defrag copy and the snapshots.
-  if [ "${CP_ETCD_QUOTA_BYTES}" = "auto" ]; then
-    CP_ETCD_QUOTA_BYTES=$(( total / 2 / 1048576 * 1048576 ))
-    [ "${CP_ETCD_QUOTA_BYTES}" -le 2147483648 ] || CP_ETCD_QUOTA_BYTES=2147483648
-    [ "${CP_ETCD_QUOTA_BYTES}" -ge "${ETCD_QUOTA_MIN}" ] \
-      || fail "the filesystem under ${CP_STATE_DIR} is $(mib "${total}") MiB; half of it is under the 100 MiB minimum etcd quota. Use a larger volume"
+  if [ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" = "auto" ]; then
+    CONTROL_PLANE_ETCD_QUOTA_BYTES=$(( total / 2 / 1048576 * 1048576 ))
+    [ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" -le 2147483648 ] || CONTROL_PLANE_ETCD_QUOTA_BYTES=2147483648
+    [ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" -ge "${ETCD_QUOTA_MIN}" ] \
+      || fail "the filesystem under ${CONTROL_PLANE_STATE_DIR} is $(mib "${total}") MiB; half of it is under the 100 MiB minimum etcd quota. Use a larger volume"
     how=" (auto)"
   else
-    [[ "${CP_ETCD_QUOTA_BYTES}" =~ ^[0-9]+$ ]] \
-      && [ "${CP_ETCD_QUOTA_BYTES}" -ge "${ETCD_QUOTA_MIN}" ] && [ "${CP_ETCD_QUOTA_BYTES}" -le "${ETCD_QUOTA_MAX}" ] \
-      || fail "CP_ETCD_QUOTA_BYTES must be 'auto' or an integer between ${ETCD_QUOTA_MIN} (100 MiB) and ${ETCD_QUOTA_MAX} (8 GiB), got '${CP_ETCD_QUOTA_BYTES}'"
-    [ "${total}" -ge "${CP_ETCD_QUOTA_BYTES}" ] \
-      || fail "the filesystem under ${CP_STATE_DIR} is $(mib "${total}") MiB, smaller than CP_ETCD_QUOTA_BYTES ($(mib "${CP_ETCD_QUOTA_BYTES}") MiB): etcd would hit disk-full before its quota. Lower the quota, set it to auto, or use a larger volume"
-    [ "${total}" -ge $(( CP_ETCD_QUOTA_BYTES * 2 )) ] \
-      || log "WARNING: the filesystem under ${CP_STATE_DIR} ($(mib "${total}") MiB) is under twice the quota; a defrag copy and snapshots of a database at the quota would not fit"
+    [[ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" =~ ^[0-9]+$ ]] \
+      && [ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" -ge "${ETCD_QUOTA_MIN}" ] && [ "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" -le "${ETCD_QUOTA_MAX}" ] \
+      || fail "CONTROL_PLANE_ETCD_QUOTA_BYTES must be 'auto' or an integer between ${ETCD_QUOTA_MIN} (100 MiB) and ${ETCD_QUOTA_MAX} (8 GiB), got '${CONTROL_PLANE_ETCD_QUOTA_BYTES}'"
+    [ "${total}" -ge "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" ] \
+      || fail "the filesystem under ${CONTROL_PLANE_STATE_DIR} is $(mib "${total}") MiB, smaller than CONTROL_PLANE_ETCD_QUOTA_BYTES ($(mib "${CONTROL_PLANE_ETCD_QUOTA_BYTES}") MiB): etcd would hit disk-full before its quota. Lower the quota, set it to auto, or use a larger volume"
+    [ "${total}" -ge $(( CONTROL_PLANE_ETCD_QUOTA_BYTES * 2 )) ] \
+      || log "WARNING: the filesystem under ${CONTROL_PLANE_STATE_DIR} ($(mib "${total}") MiB) is under twice the quota; a defrag copy and snapshots of a database at the quota would not fit"
   fi
-  [ "${avail}" -ge "${CP_ETCD_QUOTA_BYTES}" ] \
-    || log "WARNING: only $(mib "${avail}") MiB free under ${CP_STATE_DIR}; etcd cannot grow to its quota ($(mib "${CP_ETCD_QUOTA_BYTES}") MiB) without filling the volume"
-  log "etcd quota $(mib "${CP_ETCD_QUOTA_BYTES}") MiB${how} on a $(mib "${total}") MiB filesystem ($(mib "${avail}") MiB free); maintenance every ${CP_ETCD_MAINTENANCE_INTERVAL}s keeping ${CP_ETCD_SNAPSHOT_KEEP} snapshot(s)"
+  [ "${avail}" -ge "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" ] \
+    || log "WARNING: only $(mib "${avail}") MiB free under ${CONTROL_PLANE_STATE_DIR}; etcd cannot grow to its quota ($(mib "${CONTROL_PLANE_ETCD_QUOTA_BYTES}") MiB) without filling the volume"
+  log "etcd quota $(mib "${CONTROL_PLANE_ETCD_QUOTA_BYTES}") MiB${how} on a $(mib "${total}") MiB filesystem ($(mib "${avail}") MiB free); maintenance every ${CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL}s keeping ${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP} snapshot(s)"
 }
 
 # Share of the container memory limit each component gets as GOMEMLIMIT, in
@@ -1065,11 +1097,11 @@ check_capacity() {
 # provider-helm hold client caches for the target clusters and get 6 each;
 # the original five were lowered to make room (35/15/15/10/10 before). A
 # function renders templates for one request at a time and idles at about
-# 30 MiB RSS, hence the small share. Membership in CP_FUNCTIONS, not a name
+# 30 MiB RSS, hence the small share. Membership in CONTROL_PLANE_FUNCTIONS, not a name
 # prefix, decides what a function is: a function called anything gets its 3%.
 # GOMEMLIMIT is a soft limit: it makes a Go runtime collect harder as it
 # approaches, not die. Prints the variable name and returns 1 on a malformed
-# CP_GOMEMLIMIT_PCT_<NAME> override.
+# CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME> override.
 GOMEMLIMIT_COMPONENTS="kube-apiserver etcd provider-upjet-railway kube-controller-manager crossplane provider-upjet-digitalocean provider-kubernetes provider-helm${FUNCTION_NAMES[*]+ ${FUNCTION_NAMES[*]}}"
 GOMEMLIMIT_FUNCTION_MIN_BYTES=67108864   # 64 MiB: below it a function's GC never rests
 gomemlimit_share() {
@@ -1089,7 +1121,7 @@ gomemlimit_share() {
         [ "${f}" != "$1" ] || pct=3
       done ;;
   esac
-  var="CP_GOMEMLIMIT_PCT_$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
+  var="CONTROL_PLANE_GOMEMLIMIT_PCT_$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
   ov="${!var:-}"
   if [ -n "${ov}" ]; then
     [[ "${ov}" =~ ^[0-9]+$ ]] && [ "${ov}" -le 100 ] || { printf '%s' "${var}"; return 1; }
@@ -1100,16 +1132,16 @@ gomemlimit_share() {
 
 MEMORY_LIMIT_BYTES=""
 detect_memory_limit() {
-  local v="${CP_MEMORY_LIMIT_BYTES}" src="CP_MEMORY_LIMIT_BYTES" n share sum=0 shares=""
+  local v="${CONTROL_PLANE_MEMORY_LIMIT_BYTES}" src="CONTROL_PLANE_MEMORY_LIMIT_BYTES" n share sum=0 shares=""
   for n in ${GOMEMLIMIT_COMPONENTS}; do
     share="$(gomemlimit_share "${n}")" || fail "${share} must be a percentage (0-100)"
     sum=$(( sum + share )); shares="${shares}${shares:+, }${n} ${share}%"
   done
   # Over 100 the shares promise more than the container has; at the default 3%
   # each, four functions reach exactly 100 and the fifth is where that happens.
-  [ "${sum}" -le 100 ] || fail "GOMEMLIMIT shares add up to ${sum}% (${shares}); keep the total at or under 100 (fewer functions in CP_FUNCTIONS, or lower CP_GOMEMLIMIT_PCT_<NAME> overrides)"
+  [ "${sum}" -le 100 ] || fail "GOMEMLIMIT shares add up to ${sum}% (${shares}); keep the total at or under 100 (fewer functions in CONTROL_PLANE_FUNCTIONS, or lower CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME> overrides)"
   if [ -n "${v}" ]; then
-    [[ "${v}" =~ ^[0-9]+$ ]] || fail "CP_MEMORY_LIMIT_BYTES must be an integer number of bytes, got '${v}'"
+    [[ "${v}" =~ ^[0-9]+$ ]] || fail "CONTROL_PLANE_MEMORY_LIMIT_BYTES must be an integer number of bytes, got '${v}'"
   else
     if [ -r /sys/fs/cgroup/memory.max ]; then
       v="$(cat /sys/fs/cgroup/memory.max)"; src="cgroup v2 memory.max"
@@ -1120,10 +1152,10 @@ detect_memory_limit() {
     [[ "${v}" =~ ^[0-9]+$ ]] && [ "${v}" -lt 4611686018427387904 ] || v=""
   fi
   MEMORY_LIMIT_BYTES="${v}"
-  if [ "${CP_GOMEMLIMIT_ENABLED}" != "true" ]; then
-    log "GOMEMLIMIT disabled (CP_GOMEMLIMIT_ENABLED=false)"
+  if [ "${CONTROL_PLANE_GOMEMLIMIT_ENABLED}" != "true" ]; then
+    log "GOMEMLIMIT disabled (CONTROL_PLANE_GOMEMLIMIT_ENABLED=false)"
   elif [ -z "${v}" ]; then
-    log "WARNING: no container memory limit found (cgroup unlimited or not visible, CP_MEMORY_LIMIT_BYTES unset): GOMEMLIMIT not set. Pass CP_MEMORY_LIMIT_BYTES on platforms that do not expose the limit"
+    log "WARNING: no container memory limit found (cgroup unlimited or not visible, CONTROL_PLANE_MEMORY_LIMIT_BYTES unset): GOMEMLIMIT not set. Pass CONTROL_PLANE_MEMORY_LIMIT_BYTES on platforms that do not expose the limit"
   else
     [ "${v}" -ge 1073741824 ] \
       || log "WARNING: memory limit is $(mib "${v}") MiB; the control plane was not tested under 1 GiB"
@@ -1136,26 +1168,26 @@ detect_memory_limit() {
       [ "${fshare}" -gt 0 ] || continue   # 0 means no GOMEMLIMIT for it
       fbytes=$(( v * fshare / 100 ))
       [ "${fbytes}" -ge "${GOMEMLIMIT_FUNCTION_MIN_BYTES}" ] \
-        || log "WARNING: GOMEMLIMIT for ${fn} would be $(mib "${fbytes}") MiB (${fshare}% of $(mib "${v}") MiB), under the $(mib "${GOMEMLIMIT_FUNCTION_MIN_BYTES}") MiB a function needs to idle (about 30 MiB RSS) without collecting continuously; give the container more memory or raise CP_GOMEMLIMIT_PCT_$(printf '%s' "${fn}" | tr 'a-z-' 'A-Z_')"
+        || log "WARNING: GOMEMLIMIT for ${fn} would be $(mib "${fbytes}") MiB (${fshare}% of $(mib "${v}") MiB), under the $(mib "${GOMEMLIMIT_FUNCTION_MIN_BYTES}") MiB a function needs to idle (about 30 MiB RSS) without collecting continuously; give the container more memory or raise CONTROL_PLANE_GOMEMLIMIT_PCT_$(printf '%s' "${fn}" | tr 'a-z-' 'A-Z_')"
     done
     log "memory limit $(mib "${v}") MiB (${src}); GOMEMLIMIT shares: ${shares}"
   fi
 }
 
-ETCD_SNAPSHOT_DIR="${CP_STATE_DIR}/snapshots"
-ETCD_ENDPOINT="https://127.0.0.1:${CP_ETCD_CLIENT_PORT}"
-ETCD_PEER_URL="https://127.0.0.1:${CP_ETCD_PEER_PORT}"
+ETCD_SNAPSHOT_DIR="${CONTROL_PLANE_STATE_DIR}/snapshots"
+ETCD_ENDPOINT="https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}"
+ETCD_PEER_URL="https://127.0.0.1:${CONTROL_PLANE_ETCD_PEER_PORT}"
 # The supervisor's own etcd client identity (minted every boot in bootstrap_pki).
-ETCDCTL_TLS=(--cacert="${CP_PKI_DIR}/etcd-ca.crt"
-             --cert="${CP_PKI_DIR}/etcd-client-supervisor.crt" --key="${CP_PKI_DIR}/etcd-client-supervisor.key")
+ETCDCTL_TLS=(--cacert="${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt"
+             --cert="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.crt" --key="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.key")
 # Long timeouts for the maintenance calls (a defrag or snapshot of a database
 # near the quota), short ones for the probes that gate or poll. etcdctl keeps
 # retrying a refused connection until the command timeout, so a pass against
 # a dead etcd takes up to that long per call; it runs in the background.
-etcdctl_maint() { "${CP_BIN_DIR}/etcdctl" --endpoints "${ETCD_ENDPOINT}" "${ETCDCTL_TLS[@]}" --dial-timeout 5s --command-timeout 180s "$@"; }
-etcdctl_probe() { "${CP_BIN_DIR}/etcdctl" --endpoints "${ETCD_ENDPOINT}" "${ETCDCTL_TLS[@]}" --dial-timeout 2s --command-timeout 5s "$@"; }
+etcdctl_maint() { "${CONTROL_PLANE_BIN_DIR}/etcdctl" --endpoints "${ETCD_ENDPOINT}" "${ETCDCTL_TLS[@]}" --dial-timeout 5s --command-timeout 180s "$@"; }
+etcdctl_probe() { "${CONTROL_PLANE_BIN_DIR}/etcdctl" --endpoints "${ETCD_ENDPOINT}" "${ETCDCTL_TLS[@]}" --dial-timeout 2s --command-timeout 5s "$@"; }
 # etcd wants TLS1.2/TLS1.3 where kube-apiserver wants VersionTLS12/VersionTLS13.
-etcd_tls_min_version() { case "${CP_TLS_MIN_VERSION}" in VersionTLS13) echo TLS1.3 ;; *) echo TLS1.2 ;; esac; }
+etcd_tls_min_version() { case "${CONTROL_PLANE_TLS_MIN_VERSION}" in VersionTLS13) echo TLS1.3 ;; *) echo TLS1.2 ;; esac; }
 # etcd_status_field NAME -> the integer field NAME of `endpoint status`, or
 # "" when etcd does not answer. Never fails: callers run under set -e.
 etcd_status_field() {
@@ -1199,35 +1231,35 @@ etcd_maintenance() {
       fi
     fi
   fi
-  read -r _ avail < <(fs_bytes "${CP_STATE_DIR}") || avail=0
+  read -r _ avail < <(fs_bytes "${CONTROL_PLANE_STATE_DIR}") || avail=0
   if [ -n "${alarms}" ] || [ "${frag}" -ge 104857600 ] || { [ "${before}" -gt 0 ] && [ $(( frag * 4 )) -ge "${before}" ]; }; then
     if [ "${avail}" -ge "${before}" ]; then
       etcdctl_maint defrag >/dev/null 2>&1 || log "WARNING: etcd defrag failed (${reason})"
     else
-      log "WARNING: skipping etcd defrag: it needs $(mib "${before}") MiB free under ${CP_STATE_DIR} and only $(mib "${avail}") MiB is"
+      log "WARNING: skipping etcd defrag: it needs $(mib "${before}") MiB free under ${CONTROL_PLANE_STATE_DIR} and only $(mib "${avail}") MiB is"
     fi
   fi
   after="$(etcd_status_field dbSize)"; after="${after:-${before}}"
   if [ -n "${alarms}" ]; then
     if ! alarms_only_nospace "${alarms}"; then
       log "WARNING: etcd alarm that is not NOSPACE, leaving it raised: ${alarms}"
-    elif [ "${after}" -lt $(( CP_ETCD_QUOTA_BYTES * 9 / 10 )) ]; then
+    elif [ "${after}" -lt $(( CONTROL_PLANE_ETCD_QUOTA_BYTES * 9 / 10 )) ]; then
       if etcdctl_maint alarm disarm >/dev/null 2>&1; then
         log "etcd alarm cleared after defrag ($(mib "${after}") MiB in use): ${alarms}"
       else
         log "WARNING: could not disarm etcd alarm: ${alarms}"
       fi
     else
-      log "WARNING: etcd alarm active with the database at $(mib "${after}") MiB of a $(mib "${CP_ETCD_QUOTA_BYTES}") MiB quota: ${alarms}. Writes are refused until space is freed: delete objects (the alarm poll recovers within 10 minutes); if the plane cannot boot, raise CP_ETCD_QUOTA_BYTES or restore a snapshot"
+      log "WARNING: etcd alarm active with the database at $(mib "${after}") MiB of a $(mib "${CONTROL_PLANE_ETCD_QUOTA_BYTES}") MiB quota: ${alarms}. Writes are refused until space is freed: delete objects (the alarm poll recovers within 10 minutes); if the plane cannot boot, raise CONTROL_PLANE_ETCD_QUOTA_BYTES or restore a snapshot"
     fi
   fi
   mkdir -p "${ETCD_SNAPSHOT_DIR}"; chmod 700 "${ETCD_SNAPSHOT_DIR}"   # a default ACL can beat umask
   local -a snaps=()
   mapfile -t snaps < <(printf '%s\n' "${ETCD_SNAPSHOT_DIR}"/etcd-*.db | sort -r)
   [ -e "${snaps[0]:-}" ] || snaps=()
-  if [ "${CP_ETCD_SNAPSHOT_KEEP}" -eq 0 ]; then
+  if [ "${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP}" -eq 0 ]; then
     [ "${#snaps[@]}" -eq 0 ] || rm -f -- "${snaps[@]}"
-    log "etcd maintenance (${reason}): db $(mib "${before}") -> $(mib "${after}") MiB; snapshots disabled (CP_ETCD_SNAPSHOT_KEEP=0)"
+    log "etcd maintenance (${reason}): db $(mib "${before}") -> $(mib "${after}") MiB; snapshots disabled (CONTROL_PLANE_ETCD_SNAPSHOT_KEEP=0)"
     return 0
   fi
   newest="${snaps[0]:-}"
@@ -1236,19 +1268,19 @@ etcd_maintenance() {
     log "etcd maintenance (boot): db $(mib "${before}") -> $(mib "${after}") MiB; keeping $(basename "${newest}") (under an hour old) instead of a new snapshot"
     return 0
   fi
-  n=$(( CP_ETCD_SNAPSHOT_KEEP - 1 ))
+  n=$(( CONTROL_PLANE_ETCD_SNAPSHOT_KEEP - 1 ))
   [ "${#snaps[@]}" -le "${n}" ] || rm -f -- "${snaps[@]:${n}}"
-  read -r _ avail < <(fs_bytes "${CP_STATE_DIR}") || avail=0
+  read -r _ avail < <(fs_bytes "${CONTROL_PLANE_STATE_DIR}") || avail=0
   # Headroom: the snapshot itself plus the database growing meanwhile.
   want=$(( after * 2 + 67108864 ))
   f="${ETCD_SNAPSHOT_DIR}/etcd-$(date -u +%Y%m%dT%H%M%SZ).db"
   if [ "${avail}" -lt "${want}" ]; then
-    log "WARNING: skipping the etcd snapshot: $(mib "${avail}") MiB free under ${CP_STATE_DIR}, want $(mib "${want}") MiB"
+    log "WARNING: skipping the etcd snapshot: $(mib "${avail}") MiB free under ${CONTROL_PLANE_STATE_DIR}, want $(mib "${want}") MiB"
   elif [ -e "${f}" ]; then
     log "etcd maintenance (${reason}): a snapshot was taken this same second, not taking another"
   elif etcdctl_maint snapshot save "${f}" >/dev/null 2>&1; then
     chmod 600 "${f}"
-    log "etcd maintenance (${reason}): db $(mib "${before}") -> $(mib "${after}") MiB (fragmentation was $(mib "${frag}") MiB); snapshot $(basename "${f}") ($(mib "$(stat -c %s "${f}" || echo 0)") MiB), keeping ${CP_ETCD_SNAPSHOT_KEEP}; $(mib "${avail}") MiB free"
+    log "etcd maintenance (${reason}): db $(mib "${before}") -> $(mib "${after}") MiB (fragmentation was $(mib "${frag}") MiB); snapshot $(basename "${f}") ($(mib "$(stat -c %s "${f}" || echo 0)") MiB), keeping ${CONTROL_PLANE_ETCD_SNAPSHOT_KEEP}; $(mib "${avail}") MiB free"
   else
     rm -f -- "${f}" "${f}.part"
     log "WARNING: etcd snapshot save failed (${reason})"
@@ -1293,35 +1325,35 @@ run_maintenance() {
 # Step 1: etcd
 # ------------------------------------------------------------------------------
 start_etcd() {
-  # Existence, ownership and mode of ${CP_ETCD_DATA_DIR} were checked in
+  # Existence, ownership and mode of ${CONTROL_PLANE_ETCD_DATA_DIR} were checked in
   # prepare_state_dir.
-  start_bg etcd "${CP_BIN_DIR}/etcd" \
+  start_bg etcd "${CONTROL_PLANE_BIN_DIR}/etcd" \
     --name control-plane \
-    --data-dir "${CP_ETCD_DATA_DIR}" \
-    --listen-client-urls "https://127.0.0.1:${CP_ETCD_CLIENT_PORT}" \
-    --advertise-client-urls "https://127.0.0.1:${CP_ETCD_CLIENT_PORT}" \
-    --cert-file "${CP_PKI_DIR}/etcd-server.crt" \
-    --key-file "${CP_PKI_DIR}/etcd-server.key" \
-    --trusted-ca-file "${CP_PKI_DIR}/etcd-ca.crt" \
+    --data-dir "${CONTROL_PLANE_ETCD_DATA_DIR}" \
+    --listen-client-urls "https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}" \
+    --advertise-client-urls "https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}" \
+    --cert-file "${CONTROL_PLANE_PKI_DIR}/etcd-server.crt" \
+    --key-file "${CONTROL_PLANE_PKI_DIR}/etcd-server.key" \
+    --trusted-ca-file "${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt" \
     --client-cert-auth \
     --listen-peer-urls "${ETCD_PEER_URL}" \
     --initial-advertise-peer-urls "${ETCD_PEER_URL}" \
     --initial-cluster "control-plane=${ETCD_PEER_URL}" \
-    --peer-cert-file "${CP_PKI_DIR}/etcd-server.crt" \
-    --peer-key-file "${CP_PKI_DIR}/etcd-server.key" \
-    --peer-trusted-ca-file "${CP_PKI_DIR}/etcd-ca.crt" \
+    --peer-cert-file "${CONTROL_PLANE_PKI_DIR}/etcd-server.crt" \
+    --peer-key-file "${CONTROL_PLANE_PKI_DIR}/etcd-server.key" \
+    --peer-trusted-ca-file "${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt" \
     --peer-client-cert-auth \
     --tls-min-version "$(etcd_tls_min_version)" \
     --initial-cluster-state new \
     --auto-compaction-retention 1 \
-    --quota-backend-bytes "${CP_ETCD_QUOTA_BYTES}" \
+    --quota-backend-bytes "${CONTROL_PLANE_ETCD_QUOTA_BYTES}" \
     --log-level warn
 
   # Two gates. "serving" is satisfied by an etcd that answers, alarm or not,
   # so the maintenance pass gets a chance to clear a NOSPACE alarm left by
   # the previous run (endpoint health reports an alarmed member unhealthy,
   # which would otherwise wedge the boot). "healthy" then demands the real thing.
-  wait_ready "etcd serving" "${CP_READY_TIMEOUT}" etcdctl_probe endpoint status
+  wait_ready "etcd serving" "${CONTROL_PLANE_READY_TIMEOUT}" etcdctl_probe endpoint status
   etcd_update_peer_url
   etcd_maintenance boot || log "WARNING: etcd maintenance (boot) did not complete"
   # Healthy means no alarm. Booting on through a NOSPACE alarm was tried and
@@ -1336,16 +1368,16 @@ start_etcd() {
   else
     alarms="$(etcd_alarms)"
     if alarms_only_nospace "${alarms}"; then
-      fail "etcd is still under a NOSPACE alarm after compaction and defrag: live data fills over 90% of the $(mib "${CP_ETCD_QUOTA_BYTES}") MiB quota. Raise CP_ETCD_QUOTA_BYTES (the volume permitting) and redeploy, then delete objects; or restore an older snapshot from ${ETCD_SNAPSHOT_DIR}"
+      fail "etcd is still under a NOSPACE alarm after compaction and defrag: live data fills over 90% of the $(mib "${CONTROL_PLANE_ETCD_QUOTA_BYTES}") MiB quota. Raise CONTROL_PLANE_ETCD_QUOTA_BYTES (the volume permitting) and redeploy, then delete objects; or restore an older snapshot from ${ETCD_SNAPSHOT_DIR}"
     fi
-    fail "etcd is not healthy after maintenance (${alarms:-no alarm reported}); see ${CP_LOG_DIR}/etcd.log"
+    fail "etcd is not healthy after maintenance (${alarms:-no alarm reported}); see ${CONTROL_PLANE_LOG_DIR}/etcd.log"
   fi
 }
 
 # ------------------------------------------------------------------------------
 # Step 1b: secrets at rest and audit policy (B3)
 #
-# Files under CP_RUN_DIR, written each boot. See docs/architecture/control-plane.md.
+# Files under CONTROL_PLANE_RUN_DIR, written each boot. See docs/architecture/control-plane.md.
 # ------------------------------------------------------------------------------
 key_fp() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 # Exactly the base64 of 32 bytes: 43 base64 characters and one '=' pad. Anything
@@ -1356,20 +1388,20 @@ key_ok() {
     && [ "$(printf '%s' "$1" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" = "32" ]
 }
 
-ENCRYPTION_CONFIG="${CP_RUN_DIR}/encryption-config.yaml"
-ENCRYPTION_STAMP="${CP_STATE_DIR}/ENCRYPTION"
+ENCRYPTION_CONFIG="${CONTROL_PLANE_RUN_DIR}/encryption-config.yaml"
+ENCRYPTION_STAMP="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION"
 ENCRYPTION_REWRAP=false
 ENCRYPTION_FP=""
 
 prepare_encryption() {
-  local key prev keyfile="${CP_PKI_DIR}/encryption.key"
-  key="$(printf '%s' "${CP_ENCRYPTION_KEY}" | tr -d '[:space:]')"
-  prev="$(printf '%s' "${CP_ENCRYPTION_KEY_PREVIOUS}" | tr -d '[:space:]')"
+  local key prev keyfile="${CONTROL_PLANE_PKI_DIR}/encryption.key"
+  key="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY}" | tr -d '[:space:]')"
+  prev="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS}" | tr -d '[:space:]')"
   # Never let the key material reach the components' environments.
-  unset CP_ENCRYPTION_KEY CP_ENCRYPTION_KEY_PREVIOUS
+  unset CONTROL_PLANE_ENCRYPTION_KEY CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS
   if [ -z "${key}" ]; then
-    if [ "${CP_REQUIRE_EXTERNAL_KEY}" = "true" ]; then
-      fail "CP_ENCRYPTION_KEY is unset. Generate one with 'openssl rand -base64 32', store it in the platform's secret store (never on the volume), and pass it as CP_ENCRYPTION_KEY"
+    if [ "${CONTROL_PLANE_REQUIRE_EXTERNAL_KEY}" = "true" ]; then
+      fail "CONTROL_PLANE_ENCRYPTION_KEY is unset. Generate one with 'openssl rand -base64 32', store it in the platform's secret store (never on the volume), and pass it as CONTROL_PLANE_ENCRYPTION_KEY"
     fi
     if [ -f "${keyfile}" ]; then
       key="$(cat "${keyfile}")"
@@ -1378,10 +1410,10 @@ prepare_encryption() {
       printf '%s' "${key}" > "${keyfile}"; chmod 600 "${keyfile}"
       log "generated a secrets encryption key at ${keyfile}"
     fi
-    log "WARNING: the secrets encryption key lives at ${keyfile}, on the same volume as the data it protects; pass CP_ENCRYPTION_KEY from a secret store for a real deployment"
+    log "WARNING: the secrets encryption key lives at ${keyfile}, on the same volume as the data it protects; pass CONTROL_PLANE_ENCRYPTION_KEY from a secret store for a real deployment"
   fi
-  key_ok "${key}" || fail "CP_ENCRYPTION_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)"
-  [ -z "${prev}" ] || key_ok "${prev}" || fail "CP_ENCRYPTION_KEY_PREVIOUS must be exactly the base64 of 32 random bytes"
+  key_ok "${key}" || fail "CONTROL_PLANE_ENCRYPTION_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)"
+  [ -z "${prev}" ] || key_ok "${prev}" || fail "CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS must be exactly the base64 of 32 random bytes"
   [ "${prev}" != "${key}" ] || prev=""   # same key twice is not a rotation
 
   ENCRYPTION_FP="$(key_fp "${key}")"
@@ -1394,7 +1426,7 @@ prepare_encryption() {
       log "rotating the secrets encryption key (${stored} -> ${ENCRYPTION_FP}); Secrets are re-encrypted once the API server is up"
       ENCRYPTION_REWRAP=true
     else
-      fail "Secrets in etcd were encrypted with key ${stored}, but CP_ENCRYPTION_KEY has fingerprint ${ENCRYPTION_FP}. Restore the right key, or pass the old one as CP_ENCRYPTION_KEY_PREVIOUS to rotate"
+      fail "Secrets in etcd were encrypted with key ${stored}, but CONTROL_PLANE_ENCRYPTION_KEY has fingerprint ${ENCRYPTION_FP}. Restore the right key, or pass the old one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS to rotate"
     fi
   fi
 
@@ -1427,12 +1459,12 @@ finish_encryption() {
       [ "${attempt}" -lt 3 ] && sleep 1 || { failed=$((failed+1)); log "WARNING: could not re-encrypt ${ref} after 3 attempts"; }
     done
   done
-  [ "${failed}" -eq 0 ] || fail "${failed} of ${n} Secret(s) could not be re-encrypted under key ${ENCRYPTION_FP}; the stamp stays at the previous key, keep CP_ENCRYPTION_KEY_PREVIOUS set and retry"
+  [ "${failed}" -eq 0 ] || fail "${failed} of ${n} Secret(s) could not be re-encrypted under key ${ENCRYPTION_FP}; the stamp stays at the previous key, keep CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS set and retry"
   [ "${n}" -eq 0 ] || log "re-encrypted ${n} Secret(s) under key ${ENCRYPTION_FP}"
   stamp_write "${ENCRYPTION_STAMP}" "${ENCRYPTION_FP}"
 }
 
-AUDIT_POLICY="${CP_RUN_DIR}/audit-policy.yaml"
+AUDIT_POLICY="${CONTROL_PLANE_RUN_DIR}/audit-policy.yaml"
 write_audit_policy() {
   cat > "${AUDIT_POLICY}" <<'EOF'
 apiVersion: audit.k8s.io/v1
@@ -1465,15 +1497,15 @@ EOF
 }
 
 apiserver_audit_flags() {
-  [ "${CP_AUDIT_ENABLED}" = "true" ] || return 0
-  printf -- '--audit-policy-file=%s\n--audit-log-path=%s\n--audit-log-format=json\n' "${AUDIT_POLICY}" "${CP_AUDIT_LOG_PATH}"
-  [ "${CP_AUDIT_LOG_PATH}" = "-" ] || printf -- '--audit-log-maxsize=%s\n--audit-log-maxbackup=%s\n--audit-log-maxage=%s\n' \
-    "${CP_AUDIT_LOG_MAXSIZE_MB}" "${CP_AUDIT_LOG_MAXBACKUP}" "${CP_AUDIT_LOG_MAXAGE_DAYS}"
+  [ "${CONTROL_PLANE_AUDIT_ENABLED}" = "true" ] || return 0
+  printf -- '--audit-policy-file=%s\n--audit-log-path=%s\n--audit-log-format=json\n' "${AUDIT_POLICY}" "${CONTROL_PLANE_AUDIT_LOG_PATH}"
+  [ "${CONTROL_PLANE_AUDIT_LOG_PATH}" = "-" ] || printf -- '--audit-log-maxsize=%s\n--audit-log-maxbackup=%s\n--audit-log-maxage=%s\n' \
+    "${CONTROL_PLANE_AUDIT_LOG_MAXSIZE_MB}" "${CONTROL_PLANE_AUDIT_LOG_MAXBACKUP}" "${CONTROL_PLANE_AUDIT_LOG_MAXAGE_DAYS}"
 }
 
 apiserver_token_flags() {
-  [ "${CP_ADMIN_TOKEN_ENABLED}" = "true" ] || return 0
-  printf -- '--token-auth-file=%s\n' "${CP_PKI_DIR}/tokens.csv"
+  [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ] || return 0
+  printf -- '--token-auth-file=%s\n' "${CONTROL_PLANE_PKI_DIR}/tokens.csv"
 }
 
 # ------------------------------------------------------------------------------
@@ -1489,37 +1521,37 @@ apiserver_token_flags() {
 start_apiserver() {
   # The policy is written here, in the parent shell, so a failure is fatal
   # instead of silently starting the API server without audit.
-  if [ "${CP_AUDIT_ENABLED}" = "true" ]; then
+  if [ "${CONTROL_PLANE_AUDIT_ENABLED}" = "true" ]; then
     write_audit_policy
     [ -s "${AUDIT_POLICY}" ] || fail "audit policy ${AUDIT_POLICY} was not written"
   fi
   local extra=()
   mapfile -t extra < <(apiserver_audit_flags; apiserver_token_flags)
-  start_bg kube-apiserver "${CP_BIN_DIR}/kube-apiserver" \
-    --etcd-servers "https://127.0.0.1:${CP_ETCD_CLIENT_PORT}" \
-    --etcd-cafile "${CP_PKI_DIR}/etcd-ca.crt" \
-    --etcd-certfile "${CP_PKI_DIR}/etcd-client-apiserver.crt" \
-    --etcd-keyfile "${CP_PKI_DIR}/etcd-client-apiserver.key" \
-    --bind-address "${CP_APISERVER_BIND_ADDRESS}" \
-    --secure-port "${CP_APISERVER_PORT}" \
-    --advertise-address "${CP_APISERVER_ADVERTISE_ADDRESS}" \
-    --tls-cert-file "${CP_PKI_DIR}/apiserver.crt" \
-    --tls-private-key-file "${CP_PKI_DIR}/apiserver.key" \
-    --client-ca-file "${CP_PKI_DIR}/ca.crt" \
+  start_bg kube-apiserver "${CONTROL_PLANE_BIN_DIR}/kube-apiserver" \
+    --etcd-servers "https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}" \
+    --etcd-cafile "${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt" \
+    --etcd-certfile "${CONTROL_PLANE_PKI_DIR}/etcd-client-apiserver.crt" \
+    --etcd-keyfile "${CONTROL_PLANE_PKI_DIR}/etcd-client-apiserver.key" \
+    --bind-address "${CONTROL_PLANE_APISERVER_BIND_ADDRESS}" \
+    --secure-port "${CONTROL_PLANE_APISERVER_PORT}" \
+    --advertise-address "${CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS}" \
+    --tls-cert-file "${CONTROL_PLANE_PKI_DIR}/apiserver.crt" \
+    --tls-private-key-file "${CONTROL_PLANE_PKI_DIR}/apiserver.key" \
+    --client-ca-file "${CONTROL_PLANE_PKI_DIR}/ca.crt" \
     --encryption-provider-config "${ENCRYPTION_CONFIG}" \
-    --tls-min-version "${CP_TLS_MIN_VERSION}" \
-    --service-account-key-file "${CP_PKI_DIR}/sa.pub" \
-    --service-account-signing-key-file "${CP_PKI_DIR}/sa.key" \
+    --tls-min-version "${CONTROL_PLANE_TLS_MIN_VERSION}" \
+    --service-account-key-file "${CONTROL_PLANE_PKI_DIR}/sa.pub" \
+    --service-account-signing-key-file "${CONTROL_PLANE_PKI_DIR}/sa.key" \
     --service-account-issuer "https://kubernetes.default.svc.cluster.local" \
     --api-audiences "https://kubernetes.default.svc.cluster.local" \
-    --service-cluster-ip-range "${CP_SERVICE_CLUSTER_IP_RANGE}" \
-    --requestheader-client-ca-file "${CP_PKI_DIR}/front-proxy-ca.crt" \
+    --service-cluster-ip-range "${CONTROL_PLANE_SERVICE_CLUSTER_IP_RANGE}" \
+    --requestheader-client-ca-file "${CONTROL_PLANE_PKI_DIR}/front-proxy-ca.crt" \
     --requestheader-allowed-names front-proxy-client \
     --requestheader-username-headers X-Remote-User \
     --requestheader-group-headers X-Remote-Group \
     --requestheader-extra-headers-prefix X-Remote-Extra- \
-    --proxy-client-cert-file "${CP_PKI_DIR}/front-proxy-client.crt" \
-    --proxy-client-key-file "${CP_PKI_DIR}/front-proxy-client.key" \
+    --proxy-client-cert-file "${CONTROL_PLANE_PKI_DIR}/front-proxy-client.crt" \
+    --proxy-client-key-file "${CONTROL_PLANE_PKI_DIR}/front-proxy-client.key" \
     --authorization-mode Node,RBAC \
     --anonymous-auth=false \
     --allow-privileged=false \
@@ -1528,7 +1560,7 @@ start_apiserver() {
     --v=1 \
     "${extra[@]}"
 
-  wait_ready "kube-apiserver /readyz" "${CP_READY_TIMEOUT}" \
+  wait_ready "kube-apiserver /readyz" "${CONTROL_PLANE_READY_TIMEOUT}" \
     kc get --raw=/readyz
   finish_encryption
 }
@@ -1543,30 +1575,30 @@ start_apiserver() {
 # is node-independent; the node/endpoint/deployment controllers stay off.
 # ------------------------------------------------------------------------------
 start_controller_manager() {
-  [ "${CP_ENABLE_CONTROLLER_MANAGER}" = "true" ] || { log "kube-controller-manager disabled"; return 0; }
+  [ "${CONTROL_PLANE_ENABLE_CONTROLLER_MANAGER}" = "true" ] || { log "kube-controller-manager disabled"; return 0; }
 
-  write_kubeconfig "${CP_RUN_DIR}/controller-manager.kubeconfig" \
-    "https://127.0.0.1:${CP_APISERVER_PORT}" controller-manager
+  write_kubeconfig "${CONTROL_PLANE_RUN_DIR}/controller-manager.kubeconfig" \
+    "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" controller-manager
 
-  start_bg kube-controller-manager "${CP_BIN_DIR}/kube-controller-manager" \
-    --kubeconfig "${CP_RUN_DIR}/controller-manager.kubeconfig" \
-    --authentication-kubeconfig "${CP_RUN_DIR}/controller-manager.kubeconfig" \
-    --authorization-kubeconfig "${CP_RUN_DIR}/controller-manager.kubeconfig" \
-    --controllers "${CP_CONTROLLERS}" \
+  start_bg kube-controller-manager "${CONTROL_PLANE_BIN_DIR}/kube-controller-manager" \
+    --kubeconfig "${CONTROL_PLANE_RUN_DIR}/controller-manager.kubeconfig" \
+    --authentication-kubeconfig "${CONTROL_PLANE_RUN_DIR}/controller-manager.kubeconfig" \
+    --authorization-kubeconfig "${CONTROL_PLANE_RUN_DIR}/controller-manager.kubeconfig" \
+    --controllers "${CONTROL_PLANE_CONTROLLERS}" \
     --leader-elect=false \
     --use-service-account-credentials=false \
-    --root-ca-file "${CP_PKI_DIR}/ca.crt" \
-    --service-account-private-key-file "${CP_PKI_DIR}/sa.key" \
+    --root-ca-file "${CONTROL_PLANE_PKI_DIR}/ca.crt" \
+    --service-account-private-key-file "${CONTROL_PLANE_PKI_DIR}/sa.key" \
     --bind-address 127.0.0.1 \
-    --secure-port "${CP_KCM_PORT}" \
+    --secure-port "${CONTROL_PLANE_KCM_PORT}" \
     --profiling=false \
     --v=1
 
   # Probe the controller manager itself, not the API server. /healthz is in
   # kube-controller-manager's default --authorization-always-allow-paths, so no
   # credential is needed; -k because it serves a self-signed cert.
-  wait_ready "kube-controller-manager /healthz" "${CP_READY_TIMEOUT}" \
-    curl -fsSk "https://127.0.0.1:${CP_KCM_PORT}/healthz"
+  wait_ready "kube-controller-manager /healthz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsSk "https://127.0.0.1:${CONTROL_PLANE_KCM_PORT}/healthz"
 }
 
 # ------------------------------------------------------------------------------
@@ -1608,7 +1640,7 @@ apply_crd_dir() {
   local d="$1" mode="${2:-}"
   # Every configured CRD dir is required: silently skipping one just moves
   # the failure to a 120s "not Established" timeout with no explanation.
-  [ -d "$d" ] || fail "CRD dir $d does not exist (CP_CROSSPLANE_CRDS_DIR / CP_CRD_DIRS)"
+  [ -d "$d" ] || fail "CRD dir $d does not exist (CONTROL_PLANE_CROSSPLANE_CRDS_DIR / CONTROL_PLANE_CRD_DIRS)"
   log "applying CRDs from $d"
   # Server-side apply: several of these CRDs are far too large for the
   # last-applied-configuration annotation that client-side apply writes.
@@ -1619,7 +1651,7 @@ apply_crd_dir() {
   # The same file set `kubectl apply -f DIR` would take, in a stable order.
   local -a files=()
   mapfile -t files < <(find "$d" -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) | sort)
-  [ "${#files[@]}" -gt 0 ] || fail "CRD dir $d holds no .yaml/.yml/.json file (CP_CRD_DIRS)"
+  [ "${#files[@]}" -gt 0 ] || fail "CRD dir $d holds no .yaml/.yml/.json file (CONTROL_PLANE_CRD_DIRS)"
   # One stream, one kubectl: the files are joined with document separators (an
   # empty document between two `---` is ignored by kubectl). Lines are dropped
   # from a 2-space `conversion:` key up to, not including, the next line that
@@ -1635,7 +1667,7 @@ apply_crd_dir() {
 
 # assert_no_conversion_webhooks: read back, from the API server, the conversion
 # strategy of every CRD in the provider API groups (the groups of the dirs in
-# CP_CRD_DIRS: railway, digitalocean, kubernetes and helm, each in its legacy
+# CONTROL_PLANE_CRD_DIRS: railway, digitalocean, kubernetes and helm, each in its legacy
 # and its .m. namespaced form; Crossplane's own groups are not matched) and
 # fail if any still routes conversions to a webhook. One kubectl call prints
 # "name strategy" per CRD (the supervisor does not depend on jq); a CRD without a conversion
@@ -1647,20 +1679,20 @@ assert_no_conversion_webhooks() {
   checked="$(printf '%s\n' "${listing}" | grep -E '(railway|digitalocean|\.kubernetes|\.helm)\.(m\.)?crossplane\.io ' || true)"
   n="$(printf '%s\n' "${checked}" | grep -c . || true)"
   webhooks="$(printf '%s\n' "${checked}" | awk '$2=="Webhook"{print $1}' | tr '\n' ' ')"
-  [ -z "${webhooks}" ] || fail "CRD(s) ${webhooks}still route conversions to a webhook (spec.conversion.strategy Webhook) with CP_ENABLE_WEBHOOKS=false: no webhook server answers here, so every request for a non-storage version of that kind would be refused. The strip in apply_crd_dir missed the stanza; check that the file writes it as a 2-space 'conversion:' key under spec, or set CP_ENABLE_WEBHOOKS=true and serve the webhook"
-  log "conversion strategy checked on ${n} provider CRD(s): none routes conversions to a webhook (CP_ENABLE_WEBHOOKS=false; the stanza is stripped on the way in, the files on disk are unchanged)"
+  [ -z "${webhooks}" ] || fail "CRD(s) ${webhooks}still route conversions to a webhook (spec.conversion.strategy Webhook) with CONTROL_PLANE_ENABLE_WEBHOOKS=false: no webhook server answers here, so every request for a non-storage version of that kind would be refused. The strip in apply_crd_dir missed the stanza; check that the file writes it as a 2-space 'conversion:' key under spec, or set CONTROL_PLANE_ENABLE_WEBHOOKS=true and serve the webhook"
+  log "conversion strategy checked on ${n} provider CRD(s): none routes conversions to a webhook (CONTROL_PLANE_ENABLE_WEBHOOKS=false; the stanza is stripped on the way in, the files on disk are unchanged)"
 }
 
 apply_crds() {
-  kc create namespace "${CP_CROSSPLANE_NAMESPACE}" \
+  kc create namespace "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
     --dry-run=client -o yaml | kc apply -f - >/dev/null
 
-  apply_crd_dir "${CP_CROSSPLANE_CRDS_DIR}"
+  apply_crd_dir "${CONTROL_PLANE_CROSSPLANE_CRDS_DIR}"
   # functions/functionrevisions: register_functions writes them before
   # Crossplane starts, so they are gated here rather than assumed.
   wait_ready "crossplane core CRDs established" 120 \
     bash -c "$(declare -f kc crd_established); \
-             CP_BIN_DIR='${CP_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
+             CONTROL_PLANE_BIN_DIR='${CONTROL_PLANE_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
              crd_established locks.pkg.crossplane.io \
              && crd_established compositions.apiextensions.crossplane.io \
              && crd_established deploymentruntimeconfigs.pkg.crossplane.io \
@@ -1668,12 +1700,12 @@ apply_crds() {
              && crd_established functionrevisions.pkg.crossplane.io"
 
   # The providers' CRDs. With webhooks off (the default) the conversion stanza
-  # is stripped on the way in (apply_crd_dir); with CP_ENABLE_WEBHOOKS=true the
+  # is stripped on the way in (apply_crd_dir); with CONTROL_PLANE_ENABLE_WEBHOOKS=true the
   # files go in as shipped, and serving those conversions is the operator's
   # problem, as it is for Crossplane's own.
   local d dirs mode=strip
-  [ "${CP_ENABLE_WEBHOOKS}" != "true" ] || mode=""
-  IFS=':' read -ra dirs <<< "${CP_CRD_DIRS}"
+  [ "${CONTROL_PLANE_ENABLE_WEBHOOKS}" != "true" ] || mode=""
+  IFS=':' read -ra dirs <<< "${CONTROL_PLANE_CRD_DIRS}"
   for d in "${dirs[@]}"; do apply_crd_dir "$d" "${mode}"; done
   # What the API server holds is the proof, not what was stripped on the way.
   [ "${mode}" != "strip" ] || assert_no_conversion_webhooks
@@ -1683,7 +1715,7 @@ apply_crds() {
   # write_railway_credentials writes and whose Project the compositions compose.
   wait_ready "railway CRDs established" 120 \
     bash -c "$(declare -f kc crd_established); \
-             CP_BIN_DIR='${CP_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
+             CONTROL_PLANE_BIN_DIR='${CONTROL_PLANE_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
              crd_established projects.railway.crossplane.io \
              && crd_established providerconfigs.railway.crossplane.io \
              && crd_established projects.railway.m.crossplane.io \
@@ -1695,7 +1727,7 @@ apply_crds() {
   # compositions point them at.
   wait_ready "digitalocean, kubernetes and helm CRDs established" 120 \
     bash -c "$(declare -f kc crd_established); \
-             CP_BIN_DIR='${CP_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
+             CONTROL_PLANE_BIN_DIR='${CONTROL_PLANE_BIN_DIR}' KUBECONFIG_INTERNAL='${KUBECONFIG_INTERNAL}'; \
              crd_established clusters.kubernetes.digitalocean.m.crossplane.io \
              && crd_established providerconfigs.digitalocean.crossplane.io \
              && crd_established clusterproviderconfigs.digitalocean.m.crossplane.io \
@@ -1706,19 +1738,19 @@ apply_crds() {
 
   local init_args=(
     core init
-    --namespace "${CP_CROSSPLANE_NAMESPACE}"
-    --cr-ds-path "${CP_CROSSPLANE_CRDS_DIR}"
+    --namespace "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}"
+    --cr-ds-path "${CONTROL_PLANE_CROSSPLANE_CRDS_DIR}"
     --tlsca-secret-name crossplane-root-ca
     --tls-client-secret-name crossplane-tls-client
   )
-  if [ "${CP_ENABLE_WEBHOOKS}" = "true" ]; then
+  if [ "${CONTROL_PLANE_ENABLE_WEBHOOKS}" = "true" ]; then
     init_args+=(
       --webhook-enabled=true
       --tls-server-secret-name crossplane-tls-server
       --webhook-service-name crossplane-webhooks
-      --webhook-service-namespace "${CP_CROSSPLANE_NAMESPACE}"
-      --webhook-service-port "${CP_CROSSPLANE_WEBHOOK_PORT}"
-      --webhook-configurations-path "${CP_WEBHOOK_CONFIGS_DIR}"
+      --webhook-service-namespace "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}"
+      --webhook-service-port "${CONTROL_PLANE_CROSSPLANE_WEBHOOK_PORT}"
+      --webhook-configurations-path "${CONTROL_PLANE_WEBHOOK_CONFIGS_DIR}"
     )
   else
     init_args+=(--webhook-enabled=false)
@@ -1728,14 +1760,14 @@ apply_crds() {
   local attempt
   for attempt in 1 2 3 4 5; do
     if KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-       POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-       XPKG_CACHE_DIR="${CP_HOME}/cache/xpkg" \
-       "${CP_BIN_DIR}/crossplane" "${init_args[@]}" \
-       >>"${CP_LOG_DIR}/crossplane-init.log" 2>&1; then
+       POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+       XPKG_CACHE_DIR="${CONTROL_PLANE_HOME}/cache/xpkg" \
+       "${CONTROL_PLANE_BIN_DIR}/crossplane" "${init_args[@]}" \
+       >>"${CONTROL_PLANE_LOG_DIR}/crossplane-init.log" 2>&1; then
       log "READY: crossplane core init"
       break
     fi
-    [ "${attempt}" -lt 5 ] || { tail -n 40 "${CP_LOG_DIR}/crossplane-init.log" >&2
+    [ "${attempt}" -lt 5 ] || { tail -n 40 "${CONTROL_PLANE_LOG_DIR}/crossplane-init.log" >&2
                                 fail "crossplane core init failed after 5 attempts"; }
     log "crossplane core init attempt ${attempt} failed; retrying"
     sleep 5
@@ -1770,7 +1802,7 @@ unpack_tls_secret() {
     # go-template rather than jsonpath: the keys contain dots, and quoting the
     # jsonpath escape through two layers of shell is a reliable way to get
     # silently-empty output.
-    kc -n "${CP_CROSSPLANE_NAMESPACE}" get secret "${secret}" \
+    kc -n "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" get secret "${secret}" \
       -o "go-template={{index .data \"${k}\"}}" | base64 -d > "${dir}/${k}"
     [ -s "${dir}/${k}" ] || fail "secret ${secret} has no ${k}"
   done
@@ -1778,12 +1810,12 @@ unpack_tls_secret() {
 }
 
 # The client identity Crossplane presents to functions, unpacked to
-# CP_RUN_DIR/tls/client. Loaded by `crossplane core start` (step 5) and used
+# CONTROL_PLANE_RUN_DIR/tls/client. Loaded by `crossplane core start` (step 5) and used
 # again by the functions' readiness probe (step 6); idempotent.
 unpack_crossplane_client_tls() {
   wait_ready "crossplane TLS client secret" 60 \
-    kc -n "${CP_CROSSPLANE_NAMESPACE}" get secret crossplane-tls-client
-  unpack_tls_secret crossplane-tls-client "${CP_RUN_DIR}/tls/client"
+    kc -n "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" get secret crossplane-tls-client
+  unpack_tls_secret crossplane-tls-client "${CONTROL_PLANE_RUN_DIR}/tls/client"
 }
 
 # ------------------------------------------------------------------------------
@@ -1802,19 +1834,19 @@ start_crossplane() {
 
   local args=(
     core start
-    --namespace "${CP_CROSSPLANE_NAMESPACE}"
-    --tls-client-certs-dir "${CP_RUN_DIR}/tls/client"
+    --namespace "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}"
+    --tls-client-certs-dir "${CONTROL_PLANE_RUN_DIR}/tls/client"
     --package-runtime External
     --leader-election=false
-    --metrics-port "${CP_CROSSPLANE_METRICS_PORT}"
-    --health-probe-port "${CP_CROSSPLANE_HEALTH_PORT}"
+    --metrics-port "${CONTROL_PLANE_CROSSPLANE_METRICS_PORT}"
+    --health-probe-port "${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT}"
   )
-  if [ "${CP_ENABLE_WEBHOOKS}" = "true" ]; then
-    unpack_tls_secret crossplane-tls-server "${CP_RUN_DIR}/tls/server"
+  if [ "${CONTROL_PLANE_ENABLE_WEBHOOKS}" = "true" ]; then
+    unpack_tls_secret crossplane-tls-server "${CONTROL_PLANE_RUN_DIR}/tls/server"
     args+=(
       --webhook-enabled=true
-      --tls-server-certs-dir "${CP_RUN_DIR}/tls/server"
-      --webhook-port "${CP_CROSSPLANE_WEBHOOK_PORT}"
+      --tls-server-certs-dir "${CONTROL_PLANE_RUN_DIR}/tls/server"
+      --webhook-port "${CONTROL_PLANE_CROSSPLANE_WEBHOOK_PORT}"
     )
   else
     args+=(--webhook-enabled=false)
@@ -1822,13 +1854,13 @@ start_crossplane() {
 
   start_bg crossplane env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-    POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-    XPKG_CACHE_DIR="${CP_HOME}/cache/xpkg" \
-    XFN_CACHE_DIR="${CP_HOME}/cache/xfn" \
-    "${CP_BIN_DIR}/crossplane" "${args[@]}"
+    POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+    XPKG_CACHE_DIR="${CONTROL_PLANE_HOME}/cache/xpkg" \
+    XFN_CACHE_DIR="${CONTROL_PLANE_HOME}/cache/xfn" \
+    "${CONTROL_PLANE_BIN_DIR}/crossplane" "${args[@]}"
 
-  wait_ready "crossplane core /readyz" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_CROSSPLANE_HEALTH_PORT}/readyz"
+  wait_ready "crossplane core /readyz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsS "http://127.0.0.1:${CONTROL_PLANE_CROSSPLANE_HEALTH_PORT}/readyz"
 }
 
 # ------------------------------------------------------------------------------
@@ -1876,9 +1908,9 @@ SUPERVISOR_LABEL_KEY="app.kubernetes.io/managed-by"
 SUPERVISOR_LABEL_VALUE="control-plane-supervisor"
 
 # function_port INDEX -> the port of the INDEX-th (0-based) function in
-# CP_FUNCTIONS: CP_FUNCTION_PORT_BASE + INDEX (validated in the configuration
+# CONTROL_PLANE_FUNCTIONS: CONTROL_PLANE_FUNCTION_PORT_BASE + INDEX (validated in the configuration
 # block, which needs only the base and the count).
-function_port() { printf '%s' $(( CP_FUNCTION_PORT_BASE + $1 )); }
+function_port() { printf '%s' $(( CONTROL_PLANE_FUNCTION_PORT_BASE + $1 )); }
 
 # function_tls_ok PORT: the readiness predicate for one function, an mTLS
 # handshake made the way Crossplane makes it: its client certificate, the
@@ -1889,8 +1921,8 @@ function_port() { printf '%s' $(( CP_FUNCTION_PORT_BASE + $1 )); }
 function_tls_ok() {
   local out
   out="$(openssl s_client -alpn h2 -connect "127.0.0.1:$1" \
-           -CAfile "${CP_RUN_DIR}/tls/root-ca/tls.crt" \
-           -cert "${CP_RUN_DIR}/tls/client/tls.crt" -key "${CP_RUN_DIR}/tls/client/tls.key" \
+           -CAfile "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.crt" \
+           -cert "${CONTROL_PLANE_RUN_DIR}/tls/client/tls.crt" -key "${CONTROL_PLANE_RUN_DIR}/tls/client/tls.key" \
            </dev/null 2>&1)" || true
   printf '%s' "${out}" | grep -q 'Verify return code: 0 (ok)' \
     && printf '%s' "${out}" | grep -q 'ALPN protocol: h2' \
@@ -1898,29 +1930,29 @@ function_tls_ok() {
 }
 
 start_functions() {
-  [ "${#FUNCTION_NAMES[@]}" -gt 0 ] || { log "composition functions disabled (CP_FUNCTIONS empty)"; return 0; }
+  [ "${#FUNCTION_NAMES[@]}" -gt 0 ] || { log "composition functions disabled (CONTROL_PLANE_FUNCTIONS empty)"; return 0; }
   local i name port dir
   for name in "${FUNCTION_NAMES[@]}"; do
-    [ -x "${CP_BIN_DIR}/${name}" ] || fail "CP_FUNCTIONS names ${name} but ${CP_BIN_DIR}/${name} is not an executable; build it into the image (Dockerfile, functions-build) or remove it from CP_FUNCTIONS"
+    [ -x "${CONTROL_PLANE_BIN_DIR}/${name}" ] || fail "CONTROL_PLANE_FUNCTIONS names ${name} but ${CONTROL_PLANE_BIN_DIR}/${name} is not an executable; build it into the image (Dockerfile, functions-build) or remove it from CONTROL_PLANE_FUNCTIONS"
   done
 
   wait_ready "crossplane root CA secret" 60 \
-    kc -n "${CP_CROSSPLANE_NAMESPACE}" get secret crossplane-root-ca
-  unpack_tls_secret crossplane-root-ca "${CP_RUN_DIR}/tls/root-ca" tls.crt tls.key
+    kc -n "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" get secret crossplane-root-ca
+  unpack_tls_secret crossplane-root-ca "${CONTROL_PLANE_RUN_DIR}/tls/root-ca" tls.crt tls.key
   unpack_crossplane_client_tls
 
   # Sign every certificate first, then drop the key, then start anything: no
   # function process ever runs while the borrowed key is on disk.
   for name in "${FUNCTION_NAMES[@]}"; do
-    dir="${CP_RUN_DIR}/tls/functions/${name}"
+    dir="${CONTROL_PLANE_RUN_DIR}/tls/functions/${name}"
     mkdir -p "${dir}"
     chmod 700 "${dir}"
     # CN and a DNS SAN of the function's own name, for anything that dials it
     # by name; Crossplane dials 127.0.0.1, which is the SAN that matters.
-    log "issuing serving certificate for ${name} (${CP_INTERNAL_CERT_DAYS} days, Crossplane root CA)"
-    sign_cert "${dir}/tls" "${CP_RUN_DIR}/tls/root-ca/tls" "/CN=${name}" serverAuth \
-      "DNS:localhost,DNS:${name},IP:127.0.0.1,IP:::1" "${CP_INTERNAL_CERT_DAYS}"
-    cp -f "${CP_RUN_DIR}/tls/root-ca/tls.crt" "${dir}/ca.crt"
+    log "issuing serving certificate for ${name} (${CONTROL_PLANE_INTERNAL_CERT_DAYS} days, Crossplane root CA)"
+    sign_cert "${dir}/tls" "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls" "/CN=${name}" serverAuth \
+      "DNS:localhost,DNS:${name},IP:127.0.0.1,IP:::1" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}"
+    cp -f "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.crt" "${dir}/ca.crt"
     chmod 600 "${dir}"/*
   done
 
@@ -1931,21 +1963,21 @@ start_functions() {
   # function_tls_ok and the per-function ca.crt copies need it. start_functions
   # runs once per boot (main), so nothing signs again until the next boot
   # unpacks the Secret afresh.
-  rm -f "${CP_RUN_DIR}/tls/root-ca/tls.key" "${CP_RUN_DIR}/tls/root-ca/tls.srl"
-  [ ! -e "${CP_RUN_DIR}/tls/root-ca/tls.key" ] || fail "could not remove the borrowed root CA key ${CP_RUN_DIR}/tls/root-ca/tls.key"
-  log "root CA key removed from ${CP_RUN_DIR}/tls/root-ca after signing ${#FUNCTION_NAMES[@]} function certificate(s)"
+  rm -f "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.key" "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.srl"
+  [ ! -e "${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.key" ] || fail "could not remove the borrowed root CA key ${CONTROL_PLANE_RUN_DIR}/tls/root-ca/tls.key"
+  log "root CA key removed from ${CONTROL_PLANE_RUN_DIR}/tls/root-ca after signing ${#FUNCTION_NAMES[@]} function certificate(s)"
 
   for i in "${!FUNCTION_NAMES[@]}"; do
     name="${FUNCTION_NAMES[$i]}"; port="$(function_port "$i")"
-    dir="${CP_RUN_DIR}/tls/functions/${name}"
+    dir="${CONTROL_PLANE_RUN_DIR}/tls/functions/${name}"
     # --tls-certs-dir is the flag's real name (kong derives it from the SDK's
     # TLSCertsDir field; the help text's "--tls-server-certs-dir" is only the
     # environment variable TLS_SERVER_CERTS_DIR). No kubeconfig: a function
     # never talks to the API server, only answers Crossplane over gRPC.
-    start_bg "${name}" "${CP_BIN_DIR}/${name}" \
+    start_bg "${name}" "${CONTROL_PLANE_BIN_DIR}/${name}" \
       --address "127.0.0.1:${port}" \
       --tls-certs-dir "${dir}"
-    wait_ready "${name} mTLS on 127.0.0.1:${port}" "${CP_READY_TIMEOUT}" function_tls_ok "${port}"
+    wait_ready "${name} mTLS on 127.0.0.1:${port}" "${CONTROL_PLANE_READY_TIMEOUT}" function_tls_ok "${port}"
   done
 }
 
@@ -2000,16 +2032,16 @@ EOF
     log "function ${name} registered: port ${port}, FunctionRevision/${name}-local endpoint 127.0.0.1:${port}, capabilities [composition]"
   done
 
-  # Ports are positional, so a name removed from or reordered in CP_FUNCTIONS
+  # Ports are positional, so a name removed from or reordered in CONTROL_PLANE_FUNCTIONS
   # leaves the previous boot's FunctionRevision/<old>-local pointing at a port
   # another function now owns, and Crossplane would route <old>'s pipeline
   # steps to the wrong process. Delete every object carrying this supervisor's
   # label that no configured name accounts for. Unlabelled objects were not
-  # written here and are never touched. Runs with CP_FUNCTIONS empty too: that
+  # written here and are never touched. Runs with CONTROL_PLANE_FUNCTIONS empty too: that
   # is the "every name removed" case.
   local selector="${SUPERVISOR_LABEL_KEY}=${SUPERVISOR_LABEL_VALUE}" listing obj kind oname keep
   listing="$(kc get function.pkg.crossplane.io,functionrevision.pkg.crossplane.io -l "${selector}" -o name)" \
-    || fail "could not list the Function/FunctionRevision objects labelled ${selector}; a stale registration from an earlier CP_FUNCTIONS could route a pipeline to the wrong port"
+    || fail "could not list the Function/FunctionRevision objects labelled ${selector}; a stale registration from an earlier CONTROL_PLANE_FUNCTIONS could route a pipeline to the wrong port"
   while IFS= read -r obj; do
     [ -n "${obj}" ] || continue
     kind="${obj%%/*}"; oname="${obj#*/}"
@@ -2022,7 +2054,7 @@ EOF
     done
     [ "${keep}" -eq 0 ] || continue
     if kc delete "${obj}" --ignore-not-found >/dev/null; then
-      log "deleted stale ${obj} (labelled ${selector}, no longer in CP_FUNCTIONS)"
+      log "deleted stale ${obj} (labelled ${selector}, no longer in CONTROL_PLANE_FUNCTIONS)"
     else
       fail "could not delete stale ${obj}; its status.endpoint may point at a port another function now owns"
     fi
@@ -2033,7 +2065,7 @@ EOF
 # Step 11: compositions
 #
 # The plane's own product API: the XRDs and Compositions under
-# CP_COMPOSITIONS_DIR (group platform.railway.crossplane.io). Last, after every
+# CONTROL_PLANE_COMPOSITIONS_DIR (group platform.railway.crossplane.io). Last, after every
 # provider is up: nothing in it needs them, and a product-API typo must not
 # take the plane down; the harness's XRD and ValidPipeline checks catch
 # regressions. So every failure in here (a missing dir, a rejected apply, an
@@ -2054,27 +2086,27 @@ xrd_established() {
 
 COMPOSITIONS_STATUS="WARNING: not applied (see log)"
 apply_compositions() {
-  if [ -z "${CP_COMPOSITIONS_DIR}" ]; then
-    COMPOSITIONS_STATUS="none (CP_COMPOSITIONS_DIR empty)"
-    log "compositions disabled (CP_COMPOSITIONS_DIR empty)"
+  if [ -z "${CONTROL_PLANE_COMPOSITIONS_DIR}" ]; then
+    COMPOSITIONS_STATUS="none (CONTROL_PLANE_COMPOSITIONS_DIR empty)"
+    log "compositions disabled (CONTROL_PLANE_COMPOSITIONS_DIR empty)"
     return 0
   fi
-  if [ ! -d "${CP_COMPOSITIONS_DIR}" ]; then
-    log "WARNING: compositions dir ${CP_COMPOSITIONS_DIR} does not exist, so the product API is not installed; ship the dir in the image or point CP_COMPOSITIONS_DIR at it (or set it to the empty string to run without the product API)"
+  if [ ! -d "${CONTROL_PLANE_COMPOSITIONS_DIR}" ]; then
+    log "WARNING: compositions dir ${CONTROL_PLANE_COMPOSITIONS_DIR} does not exist, so the product API is not installed; ship the dir in the image or point CONTROL_PLANE_COMPOSITIONS_DIR at it (or set it to the empty string to run without the product API)"
     return 0
   fi
-  log "applying compositions from ${CP_COMPOSITIONS_DIR}"
+  log "applying compositions from ${CONTROL_PLANE_COMPOSITIONS_DIR}"
   # Server-side apply so a reboot re-asserts the same objects; -o name gives
   # the applied list, from which the XRDs to gate on are taken. Only stdout is
   # captured: kubectl's diagnostics reach the log, so a bad manifest says
   # which one.
   local applied
-  if ! applied="$(kc apply --server-side --force-conflicts -R -f "${CP_COMPOSITIONS_DIR}" -o name)"; then
-    log "WARNING: could not apply the compositions from ${CP_COMPOSITIONS_DIR}, so the product API is missing or stale; kubectl's diagnostics above name the manifest. Fix it and redeploy, or apply the dir by hand with the external kubeconfig"
+  if ! applied="$(kc apply --server-side --force-conflicts -R -f "${CONTROL_PLANE_COMPOSITIONS_DIR}" -o name)"; then
+    log "WARNING: could not apply the compositions from ${CONTROL_PLANE_COMPOSITIONS_DIR}, so the product API is missing or stale; kubectl's diagnostics above name the manifest. Fix it and redeploy, or apply the dir by hand with the external kubeconfig"
     return 0
   fi
   if [ -z "${applied}" ]; then
-    log "WARNING: no object was applied from ${CP_COMPOSITIONS_DIR} (no .yaml/.yml/.json file under it?), so the product API is not installed; add the XRDs and Compositions there, or set CP_COMPOSITIONS_DIR to the empty string"
+    log "WARNING: no object was applied from ${CONTROL_PLANE_COMPOSITIONS_DIR} (no .yaml/.yml/.json file under it?), so the product API is not installed; add the XRDs and Compositions there, or set CONTROL_PLANE_COMPOSITIONS_DIR to the empty string"
     return 0
   fi
   local -a xrds=()
@@ -2087,7 +2119,7 @@ apply_compositions() {
       sleep 1
     done
     if ! xrd_established "${x}"; then
-      log "WARNING: XRD ${x} did not become Established within 120s, so no XR of that kind can be created yet; see its status.conditions (kubectl describe xrd ${x}) and ${CP_LOG_DIR}/crossplane.log. Fix the XRD and redeploy; Crossplane keeps reconciling it meanwhile"
+      log "WARNING: XRD ${x} did not become Established within 120s, so no XR of that kind can be created yet; see its status.conditions (kubectl describe xrd ${x}) and ${CONTROL_PLANE_LOG_DIR}/crossplane.log. Fix the XRD and redeploy; Crossplane keeps reconciling it meanwhile"
       return 0
     fi
     log "READY: XRD ${x} established"
@@ -2100,17 +2132,17 @@ apply_compositions() {
 # Step 12: admin dashboard
 #
 # Two supervised processes, started after everything else:
-#   dashboard            CP_DASHBOARD_BIN, a web server for one file on
-#                        127.0.0.1:CP_DASHBOARD_PORT (GET / and GET /healthz;
+#   dashboard            CONTROL_PLANE_DASHBOARD_BIN, a web server for one file on
+#                        127.0.0.1:CONTROL_PLANE_DASHBOARD_PORT (GET / and GET /healthz;
 #                        503 until the page exists) and, when
-#                        CP_DASHBOARD_PUBLIC is on, a second listener on
-#                        CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT behind Basic auth
+#                        CONTROL_PLANE_DASHBOARD_PUBLIC is on, a second listener on
+#                        CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT behind Basic auth
 #                        (--public-listen, --public-host, --password-file);
-#   dashboard-generator  a bash loop that runs CP_DASHBOARD_SCRIPT every
-#                        CP_DASHBOARD_INTERVAL seconds with the in-container
+#   dashboard-generator  a bash loop that runs CONTROL_PLANE_DASHBOARD_SCRIPT every
+#                        CONTROL_PLANE_DASHBOARD_INTERVAL seconds with the in-container
 #                        kubeconfig; the script replaces the page atomically.
 # The page is derived data, so it lives under the ephemeral run dir, never on
-# the volume: CP_RUN_DIR/dashboard (mode 700), index.html (mode 600, set by the
+# the volume: CONTROL_PLANE_RUN_DIR/dashboard (mode 700), index.html (mode 600, set by the
 # script). The page of an earlier boot is removed first, so the server answers
 # 503 rather than something stale until the first run has finished.
 #
@@ -2119,20 +2151,20 @@ apply_compositions() {
 #     missing or wrong is one WARNING that names it, DASHBOARD_STATUS carries
 #     the outcome to the UP banner, and main calls this as `start_dashboard ||
 #     ...`, which also turns errexit off inside it;
-#   * a bad CP_DASHBOARD_PORT, CP_DASHBOARD_INTERVAL, CP_DASHBOARD_RUN_TIMEOUT
-#     or CP_DASHBOARD_RESTART_DELAY, or a port the plane already uses, is
+#   * a bad CONTROL_PLANE_DASHBOARD_PORT, CONTROL_PLANE_DASHBOARD_INTERVAL, CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT
+#     or CONTROL_PLANE_DASHBOARD_RESTART_DELAY, or a port the plane already uses, is
 #     found by dashboard_config_problem and costs the dashboard, not the boot
 #     (unlike the function port range, which is fatal because Crossplane needs
 #     the functions);
 #   * both processes are started through start_bg, so they have their own
-#     session and process group, their log under CP_LOG_DIR and their place in
+#     session and process group, their log under CONTROL_PLANE_LOG_DIR and their place in
 #     shutdown, but the supervise loop treats their slots differently
 #     (DASHBOARD_SLOTS): where any other component's exit tears the container
 #     down, an exit of one of these two is a WARNING and a restart in the same
-#     slot (dashboard_revive), CP_DASHBOARD_RESTART_DELAY seconds later at
+#     slot (dashboard_revive), CONTROL_PLANE_DASHBOARD_RESTART_DELAY seconds later at
 #     first (60), doubling up to an hour while it keeps dying within ten
 #     minutes of its start;
-#   * one run of the script has a deadline (CP_DASHBOARD_RUN_TIMEOUT, GNU
+#   * one run of the script has a deadline (CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT, GNU
 #     timeout), so a read that hangs costs one run, not the page for good.
 #
 # No credential is on a command line: the generator's arguments are the paths
@@ -2141,7 +2173,7 @@ apply_compositions() {
 # listener is on, is given --public-listen, --public-host and --password-file,
 # the last one the path of a mode 600 file holding the password: the password
 # itself is on no command line and in no log, and the file is removed at boot
-# and at shutdown. CP_DASHBOARD_PASSWORD itself leaves the supervisor's
+# and at shutdown. CONTROL_PLANE_DASHBOARD_PASSWORD itself leaves the supervisor's
 # environment in main() before any component starts (the same rule as the two
 # provider tokens), so no component ever carries it. The generator's
 # environment is not the supervisor's:
@@ -2150,7 +2182,7 @@ apply_compositions() {
 # when the operator gave dashboard-generator a share (start_bg would set it,
 # and env -i would drop it again), and ADMIN_DASHBOARD_REQUEST_TIMEOUT when it
 # is set. Nothing else is inherited, because the supervisor's environment can
-# hold credentials at this point (CP_ADMIN_TOKEN when the bearer token is on,
+# hold credentials at this point (CONTROL_PLANE_ADMIN_TOKEN when the bearer token is on,
 # and whatever the platform injected) and the script, kubectl and jq need none
 # of them: the script reads the plane through the kubeconfig file it is given.
 # TZ and LANG are left out too: the script formats its times with `date -u`.
@@ -2170,7 +2202,7 @@ apply_compositions() {
 # (dashboard_work_prepare):
 #   /dev/shm/control-plane-dashboard.XXXXXXXX   tmpfs, so nothing reaches a
 #                                               disk; the usual case;
-#   CP_RUN_DIR/dashboard/work                   when /dev/shm is not a writable
+#   CONTROL_PLANE_RUN_DIR/dashboard/work                   when /dev/shm is not a writable
 #                                               directory: the container's
 #                                               ephemeral disk, never the
 #                                               volume, said in one log line.
@@ -2191,11 +2223,11 @@ apply_compositions() {
 #     directory can stay in /dev/shm, with content only if a run was in
 #     flight at that moment.
 # ------------------------------------------------------------------------------
-DASHBOARD_DIR="${CP_RUN_DIR}/dashboard"
+DASHBOARD_DIR="${CONTROL_PLANE_RUN_DIR}/dashboard"
 DASHBOARD_PAGE="${DASHBOARD_DIR}/index.html"
 DASHBOARD_WORK=""
 # Extra arguments for the server when the public listener is on (--public-listen
-# CP_DASHBOARD_PUBLIC_BIND:CP_DASHBOARD_PUBLIC_PORT, --public-host RAILWAY_PUBLIC_DOMAIN,
+# CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT, --public-host RAILWAY_PUBLIC_DOMAIN,
 # --password-file ${DASHBOARD_DIR}/dashboard.password); empty otherwise, so
 # dashboard_launch appends nothing. Set by start_dashboard and kept for the
 # restarts dashboard_revive does.
@@ -2258,7 +2290,7 @@ while :; do
   if [ "${rc}" -eq 0 ]; then
     printf "%s %s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(head -c 4096 "${out}")"
   elif [ "${rc}" -eq 124 ] || { [ "${rc}" -eq 137 ] && [ "${SECONDS}" -ge "$5" ]; }; then
-    printf "%s WARNING: %s did not finish within %ss (CP_DASHBOARD_RUN_TIMEOUT) and was stopped; the page keeps what the last good run wrote (none yet: the server answers 503); next run in %ss\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$5" "$4"
+    printf "%s WARNING: %s did not finish within %ss (CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT) and was stopped; the page keeps what the last good run wrote (none yet: the server answers 503); next run in %ss\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$5" "$4"
   else
     printf "%s WARNING: %s exited with status %s; the page keeps what the last good run wrote (none yet: the server answers 503); next run in %ss\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${rc}" "$4"
   fi
@@ -2278,30 +2310,30 @@ done'
 # bad one turns off only the public listener (start_dashboard).
 dashboard_config_problem() {
   local v lo hi f
-  if ! [[ "${CP_DASHBOARD_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PORT}" -gt 65535 ]; then
-    printf 'CP_DASHBOARD_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PORT}"; return 0
+  if ! [[ "${CONTROL_PLANE_DASHBOARD_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CONTROL_PLANE_DASHBOARD_PORT}" -lt 1024 ] || [ "${CONTROL_PLANE_DASHBOARD_PORT}" -gt 65535 ]; then
+    printf 'CONTROL_PLANE_DASHBOARD_PORT must be a port from 1024 to 65535 (got "%s")' "${CONTROL_PLANE_DASHBOARD_PORT}"; return 0
   fi
-  if ! [[ "${CP_DASHBOARD_INTERVAL}" =~ ^[1-9][0-9]{1,8}$ ]]; then
-    printf 'CP_DASHBOARD_INTERVAL must be an integer number of seconds, 10 or more (got "%s")' "${CP_DASHBOARD_INTERVAL}"; return 0
+  if ! [[ "${CONTROL_PLANE_DASHBOARD_INTERVAL}" =~ ^[1-9][0-9]{1,8}$ ]]; then
+    printf 'CONTROL_PLANE_DASHBOARD_INTERVAL must be an integer number of seconds, 10 or more (got "%s")' "${CONTROL_PLANE_DASHBOARD_INTERVAL}"; return 0
   fi
-  if ! [[ "${CP_DASHBOARD_RUN_TIMEOUT}" =~ ^[1-9][0-9]{1,8}$ ]] || [ "${CP_DASHBOARD_RUN_TIMEOUT}" -lt 30 ]; then
-    printf 'CP_DASHBOARD_RUN_TIMEOUT must be an integer number of seconds, 30 or more (got "%s")' "${CP_DASHBOARD_RUN_TIMEOUT}"; return 0
+  if ! [[ "${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT}" =~ ^[1-9][0-9]{1,8}$ ]] || [ "${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT}" -lt 30 ]; then
+    printf 'CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT must be an integer number of seconds, 30 or more (got "%s")' "${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT}"; return 0
   fi
   # The upper bound is the cap of the doubling: a larger base would be cut
   # down to it on the second death.
-  if ! [[ "${CP_DASHBOARD_RESTART_DELAY}" =~ ^[1-9][0-9]{0,3}$ ]] || [ "${CP_DASHBOARD_RESTART_DELAY}" -gt 3600 ]; then
-    printf 'CP_DASHBOARD_RESTART_DELAY must be an integer number of seconds from 1 to 3600 (got "%s")' "${CP_DASHBOARD_RESTART_DELAY}"; return 0
+  if ! [[ "${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}" =~ ^[1-9][0-9]{0,3}$ ]] || [ "${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}" -gt 3600 ]; then
+    printf 'CONTROL_PLANE_DASHBOARD_RESTART_DELAY must be an integer number of seconds from 1 to 3600 (got "%s")' "${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}"; return 0
   fi
   for v in ${PLANE_PORT_VARS}; do
     [[ "${!v}" =~ ^[0-9]+$ ]] || continue
-    if [ "${!v}" -eq "${CP_DASHBOARD_PORT}" ]; then
-      printf 'CP_DASHBOARD_PORT=%s is also %s; move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${v}"; return 0
+    if [ "${!v}" -eq "${CONTROL_PLANE_DASHBOARD_PORT}" ]; then
+      printf 'CONTROL_PLANE_DASHBOARD_PORT=%s is also %s; move CONTROL_PLANE_DASHBOARD_PORT' "${CONTROL_PLANE_DASHBOARD_PORT}" "${v}"; return 0
     fi
   done
   if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
-    lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
-    if [ "${CP_DASHBOARD_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PORT}" -le "${hi}" ]; then
-      printf 'CP_DASHBOARD_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PORT' "${CP_DASHBOARD_PORT}" "${lo}" "${hi}"; return 0
+    lo="${CONTROL_PLANE_FUNCTION_PORT_BASE}"; hi=$(( CONTROL_PLANE_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+    if [ "${CONTROL_PLANE_DASHBOARD_PORT}" -ge "${lo}" ] && [ "${CONTROL_PLANE_DASHBOARD_PORT}" -le "${hi}" ]; then
+      printf 'CONTROL_PLANE_DASHBOARD_PORT=%s is inside the function port range %s-%s (CONTROL_PLANE_FUNCTION_PORT_BASE); move CONTROL_PLANE_DASHBOARD_PORT' "${CONTROL_PLANE_DASHBOARD_PORT}" "${lo}" "${hi}"; return 0
     fi
   fi
   # The public listener's own settings are checked by dashboard_public_problem
@@ -2311,7 +2343,7 @@ dashboard_config_problem() {
   # name would write into the same file.
   for f in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
     case "${f}" in dashboard|dashboard-generator)
-      printf 'CP_FUNCTIONS has an entry named "%s", the name of a dashboard process; rename the function binary' "${f}"; return 0 ;;
+      printf 'CONTROL_PLANE_FUNCTIONS has an entry named "%s", the name of a dashboard process; rename the function binary' "${f}"; return 0 ;;
     esac
   done
   # start_bg reads these overrides; a malformed one would break it mid-start.
@@ -2322,31 +2354,31 @@ dashboard_config_problem() {
 }
 
 # dashboard_public_problem: print why the public listener's port or bind
-# address cannot be used, or nothing. Called only with CP_DASHBOARD_PUBLIC=true
+# address cannot be used, or nothing. Called only with CONTROL_PLANE_DASHBOARD_PUBLIC=true
 # and after dashboard_config_problem has accepted the loopback settings.
 dashboard_public_problem() {
   local v lo hi
-  if ! [[ "${CP_DASHBOARD_PUBLIC_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -lt 1024 ] || [ "${CP_DASHBOARD_PUBLIC_PORT}" -gt 65535 ]; then
-    printf 'CP_DASHBOARD_PUBLIC_PORT must be a port from 1024 to 65535 (got "%s")' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+  if ! [[ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" -lt 1024 ] || [ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" -gt 65535 ]; then
+    printf 'CONTROL_PLANE_DASHBOARD_PUBLIC_PORT must be a port from 1024 to 65535 (got "%s")' "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}"; return 0
   fi
   # All interfaces for Railway's edge, or loopback for the native harness.
-  case "${CP_DASHBOARD_PUBLIC_BIND}" in
+  case "${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}" in
     0.0.0.0|127.0.0.1) ;;
-    *) printf 'CP_DASHBOARD_PUBLIC_BIND must be 0.0.0.0 or 127.0.0.1 (got "%s")' "${CP_DASHBOARD_PUBLIC_BIND}"; return 0 ;;
+    *) printf 'CONTROL_PLANE_DASHBOARD_PUBLIC_BIND must be 0.0.0.0 or 127.0.0.1 (got "%s")' "${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}"; return 0 ;;
   esac
-  if [ "${CP_DASHBOARD_PUBLIC_PORT}" -eq "${CP_DASHBOARD_PORT}" ]; then
-    printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also CP_DASHBOARD_PORT; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}"; return 0
+  if [ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" -eq "${CONTROL_PLANE_DASHBOARD_PORT}" ]; then
+    printf 'CONTROL_PLANE_DASHBOARD_PUBLIC_PORT=%s is also CONTROL_PLANE_DASHBOARD_PORT; move CONTROL_PLANE_DASHBOARD_PUBLIC_PORT' "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}"; return 0
   fi
   for v in ${PLANE_PORT_VARS}; do
     [[ "${!v}" =~ ^[0-9]+$ ]] || continue
-    if [ "${!v}" -eq "${CP_DASHBOARD_PUBLIC_PORT}" ]; then
-      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is also %s; move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${v}"; return 0
+    if [ "${!v}" -eq "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" ]; then
+      printf 'CONTROL_PLANE_DASHBOARD_PUBLIC_PORT=%s is also %s; move CONTROL_PLANE_DASHBOARD_PUBLIC_PORT' "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" "${v}"; return 0
     fi
   done
   if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
-    lo="${CP_FUNCTION_PORT_BASE}"; hi=$(( CP_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
-    if [ "${CP_DASHBOARD_PUBLIC_PORT}" -ge "${lo}" ] && [ "${CP_DASHBOARD_PUBLIC_PORT}" -le "${hi}" ]; then
-      printf 'CP_DASHBOARD_PUBLIC_PORT=%s is inside the function port range %s-%s (CP_FUNCTION_PORT_BASE); move CP_DASHBOARD_PUBLIC_PORT' "${CP_DASHBOARD_PUBLIC_PORT}" "${lo}" "${hi}"; return 0
+    lo="${CONTROL_PLANE_FUNCTION_PORT_BASE}"; hi=$(( CONTROL_PLANE_FUNCTION_PORT_BASE + ${#FUNCTION_NAMES[@]} - 1 ))
+    if [ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" -ge "${lo}" ] && [ "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" -le "${hi}" ]; then
+      printf 'CONTROL_PLANE_DASHBOARD_PUBLIC_PORT=%s is inside the function port range %s-%s (CONTROL_PLANE_FUNCTION_PORT_BASE); move CONTROL_PLANE_DASHBOARD_PUBLIC_PORT' "${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" "${lo}" "${hi}"; return 0
     fi
   fi
   return 0
@@ -2361,26 +2393,26 @@ dashboard_public_problem() {
 # puts `env GOMEMLIMIT=...` in front of a component that has a share, which the
 # `env -i` after it would drop; the same value is therefore put back in the
 # allow-list. dashboard-generator has no share unless
-# CP_GOMEMLIMIT_PCT_DASHBOARD_GENERATOR gives it one (it is bash; the value
+# CONTROL_PLANE_GOMEMLIMIT_PCT_DASHBOARD_GENERATOR gives it one (it is bash; the value
 # would reach the kubectl processes of a run).
 dashboard_launch() {
   local -a genv=()
   local share
   case "$1" in
-    0) start_bg dashboard "${CP_DASHBOARD_BIN}" \
-         --listen "127.0.0.1:${CP_DASHBOARD_PORT}" \
+    0) start_bg dashboard "${CONTROL_PLANE_DASHBOARD_BIN}" \
+         --listen "127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}" \
          --file "${DASHBOARD_PAGE}" \
          ${DASHBOARD_PUBLIC_SERVER_ARGS[@]+"${DASHBOARD_PUBLIC_SERVER_ARGS[@]}"} ;;
-    1) genv=("PATH=${PATH}" "HOME=${HOME:-${CP_HOME}}" "KUBECTL=${CP_BIN_DIR}/kubectl" "XDG_RUNTIME_DIR=${DASHBOARD_WORK}")
+    1) genv=("PATH=${PATH}" "HOME=${HOME:-${CONTROL_PLANE_HOME}}" "KUBECTL=${CONTROL_PLANE_BIN_DIR}/kubectl" "XDG_RUNTIME_DIR=${DASHBOARD_WORK}")
        [ -z "${ADMIN_DASHBOARD_REQUEST_TIMEOUT:-}" ] || genv+=("ADMIN_DASHBOARD_REQUEST_TIMEOUT=${ADMIN_DASHBOARD_REQUEST_TIMEOUT}")
-       if [ "${CP_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
+       if [ "${CONTROL_PLANE_GOMEMLIMIT_ENABLED}" = "true" ] && [ -n "${MEMORY_LIMIT_BYTES}" ]; then
          share="$(gomemlimit_share dashboard-generator)" || share=0
          [ "${share}" -eq 0 ] || genv+=("GOMEMLIMIT=$(( MEMORY_LIMIT_BYTES * share / 100 / 1048576 ))MiB")
        fi
        start_bg dashboard-generator env -i "${genv[@]}" \
          bash -c "${DASHBOARD_GENERATOR_LOOP}" dashboard-generator \
-         "${CP_DASHBOARD_SCRIPT}" "${KUBECONFIG_INTERNAL}" "${DASHBOARD_PAGE}" \
-         "${CP_DASHBOARD_INTERVAL}" "${CP_DASHBOARD_RUN_TIMEOUT}" \
+         "${CONTROL_PLANE_DASHBOARD_SCRIPT}" "${KUBECONFIG_INTERNAL}" "${DASHBOARD_PAGE}" \
+         "${CONTROL_PLANE_DASHBOARD_INTERVAL}" "${CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT}" \
          "${DASHBOARD_WORK}" ;;
   esac
   DASHBOARD_STARTED[$1]="$(date +%s)"
@@ -2407,7 +2439,7 @@ dashboard_work_prepare() {
   fi
   d="${DASHBOARD_DIR}/work"
   # Only a path dashboard_work_sweep accepts, checked before anything is
-  # created: a relative CP_RUN_DIR would give a directory that is never
+  # created: a relative CONTROL_PLANE_RUN_DIR would give a directory that is never
   # cleaned, kubeconfigs of KILLed runs included.
   case "${d}" in /[!/]*/dashboard/work) ;; *) return 1 ;; esac
   mkdir -p "${d}" 2>/dev/null && chmod 700 "${d}" 2>/dev/null && [ -w "${d}" ] || return 1
@@ -2489,7 +2521,7 @@ dashboard_kind() {
 # slot, and a recycled pid can then never be signalled in its place); a later
 # call, once the delay has passed, starts the process again and moves it from
 # the end of PIDS/NAMES, where start_bg put it, back into its slot. The delay
-# is CP_DASHBOARD_RESTART_DELAY for a first death and for one after ten
+# is CONTROL_PLANE_DASHBOARD_RESTART_DELAY for a first death and for one after ten
 # minutes or more of life, and doubles, up to an hour, for each death sooner
 # than that. The caller invokes this as `dashboard_revive ... || true`:
 # nothing in here may take the supervisor down.
@@ -2504,17 +2536,17 @@ dashboard_revive() {
     [ "${k}" != 1 ] || dashboard_work_sweep || true
     lived=$(( now - ${DASHBOARD_STARTED[$k]:-0} ))
     if [ "${lived}" -ge 600 ] || [ -z "${DASHBOARD_DELAY[$k]:-}" ]; then
-      DASHBOARD_DELAY[$k]="${CP_DASHBOARD_RESTART_DELAY}"
+      DASHBOARD_DELAY[$k]="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}"
     else
       DASHBOARD_DELAY[$k]=$(( DASHBOARD_DELAY[$k] * 2 ))
       [ "${DASHBOARD_DELAY[$k]}" -le 3600 ] || DASHBOARD_DELAY[$k]=3600
     fi
     DASHBOARD_DIED[$k]="${now}"
-    log "WARNING: ${NAMES[$i]} (pid ${PIDS[$i]}) exited with status ${rc} after ${lived}s. Only the admin dashboard is affected; the control plane keeps running. Restarting it in ${DASHBOARD_DELAY[$k]}s; the reason is in ${CP_LOG_DIR}/${NAMES[$i]}.log (CP_DASHBOARD=false turns the dashboard off)"
+    log "WARNING: ${NAMES[$i]} (pid ${PIDS[$i]}) exited with status ${rc} after ${lived}s. Only the admin dashboard is affected; the control plane keeps running. Restarting it in ${DASHBOARD_DELAY[$k]}s; the reason is in ${CONTROL_PLANE_LOG_DIR}/${NAMES[$i]}.log (CONTROL_PLANE_DASHBOARD=false turns the dashboard off)"
     PIDS[$i]=""
     return 0
   fi
-  [ $(( now - ${DASHBOARD_DIED[$k]:-0} )) -ge "${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}}" ] || return 0
+  [ $(( now - ${DASHBOARD_DIED[$k]:-0} )) -ge "${DASHBOARD_DELAY[$k]:-${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}}" ] || return 0
   # A generator that died mid-run can leave the script's temporary page behind
   # (and the loop's own stdout file); same sweep as at boot, the page stays.
   # The work directory is emptied once more: without pkill a run of the dead
@@ -2528,9 +2560,9 @@ dashboard_revive() {
     # waits the delay, doubled as after a death, instead of coming back on
     # every 5 s tick.
     DASHBOARD_DIED[$k]="$(date +%s)"
-    DASHBOARD_DELAY[$k]=$(( ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}} * 2 ))
+    DASHBOARD_DELAY[$k]=$(( ${DASHBOARD_DELAY[$k]:-${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}} * 2 ))
     [ "${DASHBOARD_DELAY[$k]}" -le 3600 ] || DASHBOARD_DELAY[$k]=3600
-    log "WARNING: the admin dashboard process of slot ${i} could not be started again; next attempt in ${DASHBOARD_DELAY[$k]:-${CP_DASHBOARD_RESTART_DELAY}}s. The control plane keeps running"
+    log "WARNING: the admin dashboard process of slot ${i} could not be started again; next attempt in ${DASHBOARD_DELAY[$k]:-${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}}s. The control plane keeps running"
     return 0
   fi
   PIDS[$i]="${PIDS[$last]}"
@@ -2559,49 +2591,49 @@ dashboard_public_host_valid() {
 start_dashboard() {
   # true is on and false is off. Anything else (1, yes, TRUE) is off as well,
   # but said so: an operator who wrote it most likely meant on, and a banner
-  # reading CP_DASHBOARD=false would send them looking in the wrong place.
-  case "${CP_DASHBOARD}" in
+  # reading CONTROL_PLANE_DASHBOARD=false would send them looking in the wrong place.
+  case "${CONTROL_PLANE_DASHBOARD}" in
     true) ;;
     false)
-      DASHBOARD_STATUS="off (CP_DASHBOARD=false)"
-      log "admin dashboard off (CP_DASHBOARD=false)"
+      DASHBOARD_STATUS="off (CONTROL_PLANE_DASHBOARD=false)"
+      log "admin dashboard off (CONTROL_PLANE_DASHBOARD=false)"
       return 0 ;;
     *)
-      DASHBOARD_STATUS="off (CP_DASHBOARD is neither true nor false)"
-      log "WARNING: CP_DASHBOARD must be true or false (got \"${CP_DASHBOARD}\"); the admin dashboard is off"
+      DASHBOARD_STATUS="off (CONTROL_PLANE_DASHBOARD is neither true nor false)"
+      log "WARNING: CONTROL_PLANE_DASHBOARD must be true or false (got \"${CONTROL_PLANE_DASHBOARD}\"); the admin dashboard is off"
       return 0 ;;
   esac
   # The public listener is opt-in on the exact value true. Anything else but
   # false (1, yes, TRUE) leaves it off, said once; the loopback listener below
   # is unaffected either way.
-  case "${CP_DASHBOARD_PUBLIC}" in
+  case "${CONTROL_PLANE_DASHBOARD_PUBLIC}" in
     true|false) ;;
     *)
-      log "WARNING: CP_DASHBOARD_PUBLIC must be true or false (got \"${CP_DASHBOARD_PUBLIC}\"); the public admin dashboard listener is off and the loopback listener keeps serving" ;;
+      log "WARNING: CONTROL_PLANE_DASHBOARD_PUBLIC must be true or false (got \"${CONTROL_PLANE_DASHBOARD_PUBLIC}\"); the public admin dashboard listener is off and the loopback listener keeps serving" ;;
   esac
   local missing="" detail="" problem public_problem public_listener=0
-  # main() already took CP_DASHBOARD_PASSWORD out of the environment before the
+  # main() already took CONTROL_PLANE_DASHBOARD_PASSWORD out of the environment before the
   # first component started (see the note there); this is the copy it kept.
   local dashboard_password="${DASHBOARD_PASSWORD:-}"
   # The server counts bytes (len), not characters: count the same way here, so
   # a multibyte password the server would refuse cannot pass this check and
   # then fail the server's startup (wc -c counts bytes, as the server does).
   local dashboard_password_bytes=0
-  if [ ! -x "${CP_DASHBOARD_BIN}" ]; then
-    missing="dashboard binary"; detail="${CP_DASHBOARD_BIN} is not an executable (CP_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
+  if [ ! -x "${CONTROL_PLANE_DASHBOARD_BIN}" ]; then
+    missing="dashboard binary"; detail="${CONTROL_PLANE_DASHBOARD_BIN} is not an executable (CONTROL_PLANE_DASHBOARD_BIN; the image builds it from cmd/dashboard)"
   fi
-  if [ ! -x "${CP_DASHBOARD_SCRIPT}" ]; then
-    missing="${missing}${missing:+, }admin-dashboard.sh"; detail="${detail}${detail:+; }${CP_DASHBOARD_SCRIPT} is not an executable (CP_DASHBOARD_SCRIPT; the image copies hack/admin-dashboard.sh there)"
+  if [ ! -x "${CONTROL_PLANE_DASHBOARD_SCRIPT}" ]; then
+    missing="${missing}${missing:+, }admin-dashboard.sh"; detail="${detail}${detail:+; }${CONTROL_PLANE_DASHBOARD_SCRIPT} is not an executable (CONTROL_PLANE_DASHBOARD_SCRIPT; the image copies hack/admin-dashboard.sh there)"
   fi
   if ! command -v jq >/dev/null 2>&1; then
     missing="${missing}${missing:+, }jq"; detail="${detail}${detail:+; }jq is not on PATH (the script needs it; apk add jq in the image, or install it on the host)"
   fi
   if ! command -v timeout >/dev/null 2>&1; then
-    missing="${missing}${missing:+, }timeout"; detail="${detail}${detail:+; }timeout is not on PATH (GNU coreutils; it enforces CP_DASHBOARD_RUN_TIMEOUT on one run of the script)"
+    missing="${missing}${missing:+, }timeout"; detail="${detail}${detail:+; }timeout is not on PATH (GNU coreutils; it enforces CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT on one run of the script)"
   fi
   if [ -n "${missing}" ]; then
     DASHBOARD_STATUS="unavailable (${missing} missing)"
-    log "WARNING: admin dashboard unavailable: ${detail}. The control plane runs without it; set CP_DASHBOARD=false to silence this"
+    log "WARNING: admin dashboard unavailable: ${detail}. The control plane runs without it; set CONTROL_PLANE_DASHBOARD=false to silence this"
     return 0
   fi
   problem="$(dashboard_config_problem)" || problem="its settings could not be checked"
@@ -2615,25 +2647,25 @@ start_dashboard() {
     && [ -w "${DASHBOARD_DIR}" ] \
     || {
       DASHBOARD_STATUS="unavailable (cannot prepare ${DASHBOARD_DIR})"
-      log "WARNING: admin dashboard unavailable: ${DASHBOARD_DIR} could not be created, set to mode 700 and emptied of the previous page by uid $(id -u); check CP_RUN_DIR. The control plane runs without it"
+      log "WARNING: admin dashboard unavailable: ${DASHBOARD_DIR} could not be created, set to mode 700 and emptied of the previous page by uid $(id -u); check CONTROL_PLANE_RUN_DIR. The control plane runs without it"
       return 0
     }
   dashboard_work_prepare || {
     DASHBOARD_STATUS="unavailable (cannot prepare the generator's work directory)"
-    log "WARNING: admin dashboard unavailable: no private work directory for the generator could be created by uid $(id -u), neither under /dev/shm nor as ${DASHBOARD_DIR}/work; check /dev/shm and CP_RUN_DIR (which must be an absolute path). The control plane runs without it"
+    log "WARNING: admin dashboard unavailable: no private work directory for the generator could be created by uid $(id -u), neither under /dev/shm nor as ${DASHBOARD_DIR}/work; check /dev/shm and CONTROL_PLANE_RUN_DIR (which must be an absolute path). The control plane runs without it"
     return 0
   }
 
   # The public listener, only when asked for. A missing Railway domain or a
   # missing or unusable password turns off this listener alone, with one
   # WARNING that names the fix; the loopback listener below starts regardless.
-  if [ "${CP_DASHBOARD_PUBLIC}" = "true" ]; then
+  if [ "${CONTROL_PLANE_DASHBOARD_PUBLIC}" = "true" ]; then
     DASHBOARD_PUBLIC_HOST="${RAILWAY_PUBLIC_DOMAIN:-}"
     public_problem="$(dashboard_public_problem)" || public_problem="its settings could not be checked"
     if [ -n "${public_problem}" ]; then
       log "WARNING: admin dashboard public URL unavailable: ${public_problem}; the loopback listener keeps serving"
     elif [ -z "${DASHBOARD_PUBLIC_HOST}" ]; then
-      log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not set. Create a domain for port ${CP_DASHBOARD_PUBLIC_PORT} (railway domain --port ${CP_DASHBOARD_PUBLIC_PORT} --service <service>) and redeploy; the loopback listener keeps serving"
+      log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not set. Create a domain for port ${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT} (railway domain --port ${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT} --service <service>) and redeploy; the loopback listener keeps serving"
     elif ! dashboard_public_host_valid "${DASHBOARD_PUBLIC_HOST}"; then
       log "WARNING: admin dashboard public URL unavailable: RAILWAY_PUBLIC_DOMAIN is not a valid DNS name; the loopback listener keeps serving"
     else
@@ -2649,20 +2681,20 @@ start_dashboard() {
       # wc -c counts bytes whatever the locale, which is what the server does.
       dashboard_password_bytes="$(printf '%s' "${dashboard_password}" | wc -c | tr -d ' ')"
       if [ -z "${dashboard_password}" ]; then
-        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is not set (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
+        log "WARNING: admin dashboard public URL unavailable: CONTROL_PLANE_DASHBOARD_PASSWORD is not set (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
       elif [ "${dashboard_password_bytes}" -lt 16 ]; then
-        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD is shorter than 16 bytes (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
+        log "WARNING: admin dashboard public URL unavailable: CONTROL_PLANE_DASHBOARD_PASSWORD is shorter than 16 bytes (set it as a service variable, 16 bytes at least); the loopback listener keeps serving"
       elif [[ "${dashboard_password}" == *[[:cntrl:]]* ]]; then
-        log "WARNING: admin dashboard public URL unavailable: CP_DASHBOARD_PASSWORD contains a control character (set it as a service variable, printable characters only); the loopback listener keeps serving"
+        log "WARNING: admin dashboard public URL unavailable: CONTROL_PLANE_DASHBOARD_PASSWORD contains a control character (set it as a service variable, printable characters only); the loopback listener keeps serving"
       elif printf '%s' "${dashboard_password}" > "${DASHBOARD_DIR}/dashboard.password" \
            && chmod 600 "${DASHBOARD_DIR}/dashboard.password"; then
-        DASHBOARD_PUBLIC_SERVER_ARGS=( --public-listen "${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}" --public-host "${DASHBOARD_PUBLIC_HOST}" --password-file "${DASHBOARD_DIR}/dashboard.password" )
+        DASHBOARD_PUBLIC_SERVER_ARGS=( --public-listen "${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}" --public-host "${DASHBOARD_PUBLIC_HOST}" --password-file "${DASHBOARD_DIR}/dashboard.password" )
         public_listener=1
       else
         # Never leave a file of unknown mode behind, and never start the public
         # listener without its password.
         rm -f -- "${DASHBOARD_DIR}/dashboard.password" 2>/dev/null || true
-        log "WARNING: admin dashboard public URL unavailable: ${DASHBOARD_DIR}/dashboard.password could not be written by uid $(id -u); check CP_RUN_DIR. The loopback listener keeps serving"
+        log "WARNING: admin dashboard public URL unavailable: ${DASHBOARD_DIR}/dashboard.password could not be written by uid $(id -u); check CONTROL_PLANE_RUN_DIR. The loopback listener keeps serving"
       fi
     fi
   fi
@@ -2684,22 +2716,22 @@ start_dashboard() {
   # never fatal. The public listener checks the Host header before /healthz, so
   # that probe sends the domain it was given.
   local t answered=0 public_answered=0 wait_on
-  wait_on="127.0.0.1:${CP_DASHBOARD_PORT}"
-  [ "${public_listener}" -eq 0 ] || wait_on="${wait_on} and 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT}"
+  wait_on="127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}"
+  [ "${public_listener}" -eq 0 ] || wait_on="${wait_on} and 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}"
   log "waiting for dashboard /healthz on ${wait_on} (timeout 15s)"
   for (( t=0; t<15; t++ )); do
     if [ "${answered}" -eq 0 ] \
-       && curl -fsS --max-time 2 "http://127.0.0.1:${CP_DASHBOARD_PORT}/healthz" >/dev/null 2>&1; then answered=1; fi
+       && curl -fsS --max-time 2 "http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}/healthz" >/dev/null 2>&1; then answered=1; fi
     if [ "${public_listener}" -eq 1 ] && [ "${public_answered}" -eq 0 ] \
-       && curl -fsS --max-time 2 -H "Host: ${DASHBOARD_PUBLIC_HOST}" "http://127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT}/healthz" >/dev/null 2>&1; then public_answered=1; fi
+       && curl -fsS --max-time 2 -H "Host: ${DASHBOARD_PUBLIC_HOST}" "http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}/healthz" >/dev/null 2>&1; then public_answered=1; fi
     if [ "${answered}" -eq 1 ] && { [ "${public_listener}" -eq 0 ] || [ "${public_answered}" -eq 1 ]; }; then break; fi
     sleep 1
   done
   slot="${#PIDS[@]}"
   dashboard_launch 1
   if [ "${#PIDS[@]}" -le "${slot}" ]; then
-    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} serves no page: the generator could not be started (see log)"
-    log "WARNING: the dashboard generator could not be started, so 127.0.0.1:${CP_DASHBOARD_PORT} keeps answering 503. The control plane runs without it"
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} serves no page: the generator could not be started (see log)"
+    log "WARNING: the dashboard generator could not be started, so 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} keeps answering 503. The control plane runs without it"
     return 0
   fi
   DASHBOARD_SLOTS[1]="${slot}"
@@ -2709,25 +2741,25 @@ start_dashboard() {
   # loop finds the dead slot on its first tick and restarts it.
   local server_pid="${PIDS[${DASHBOARD_SLOTS[0]}]:-}"
   if [ -z "${server_pid}" ] || ! kill -0 "${server_pid}" 2>/dev/null; then
-    DASHBOARD_STATUS="WARNING: starting: the server on 127.0.0.1:${CP_DASHBOARD_PORT} exited during startup and is restarted in ${CP_DASHBOARD_RESTART_DELAY}s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
-    log "WARNING: the dashboard server (pid ${server_pid:-unknown}) exited during startup; see ${CP_LOG_DIR}/dashboard.log (another process on 127.0.0.1:${CP_DASHBOARD_PORT}? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server in about ${CP_DASHBOARD_RESTART_DELAY}s"
+    DASHBOARD_STATUS="WARNING: starting: the server on 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} exited during startup and is restarted in ${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}s (page rewritten every ${CONTROL_PLANE_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard server (pid ${server_pid:-unknown}) exited during startup; see ${CONTROL_PLANE_LOG_DIR}/dashboard.log (another process on 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}? move CONTROL_PLANE_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server in about ${CONTROL_PLANE_DASHBOARD_RESTART_DELAY}s"
   elif [ "${answered}" -eq 1 ] && { [ "${public_listener}" -eq 0 ] || [ "${public_answered}" -eq 1 ]; }; then
     log "READY: dashboard /healthz"
     if [ "${public_listener}" -eq 1 ]; then
-      DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback; port forward) and https://${DASHBOARD_PUBLIC_HOST}/ (password); page rewritten every ${CP_DASHBOARD_INTERVAL}s"
+      DASHBOARD_STATUS="http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} (loopback; port forward) and https://${DASHBOARD_PUBLIC_HOST}/ (password); page rewritten every ${CONTROL_PLANE_DASHBOARD_INTERVAL}s"
     else
-      DASHBOARD_STATUS="http://127.0.0.1:${CP_DASHBOARD_PORT} (loopback only, reach it with a port forward; page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
+      DASHBOARD_STATUS="http://127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} (loopback only, reach it with a port forward; page rewritten every ${CONTROL_PLANE_DASHBOARD_INTERVAL}s)"
     fi
   elif [ "${answered}" -eq 1 ]; then
-    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} serves the page but the public listener on 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT} did not answer /healthz within 15s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
-    log "WARNING: the dashboard's public listener did not answer /healthz on 127.0.0.1:${CP_DASHBOARD_PUBLIC_PORT} within 15s; the loopback listener keeps serving. Check that RAILWAY_PUBLIC_DOMAIN names this service's domain and targets CP_DASHBOARD_PUBLIC_PORT; see ${CP_LOG_DIR}/dashboard.log"
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} serves the page but the public listener on 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT} did not answer /healthz within 15s (page rewritten every ${CONTROL_PLANE_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard's public listener did not answer /healthz on 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT} within 15s; the loopback listener keeps serving. Check that RAILWAY_PUBLIC_DOMAIN names this service's domain and targets CONTROL_PLANE_DASHBOARD_PUBLIC_PORT; see ${CONTROL_PLANE_LOG_DIR}/dashboard.log"
   else
-    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CP_DASHBOARD_PORT} did not answer /healthz within 15s (page rewritten every ${CP_DASHBOARD_INTERVAL}s)"
-    log "WARNING: the dashboard server did not answer /healthz on 127.0.0.1:${CP_DASHBOARD_PORT} within 15s; see ${CP_LOG_DIR}/dashboard.log (another process on that port? move CP_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server if it has exited"
+    DASHBOARD_STATUS="WARNING: 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} did not answer /healthz within 15s (page rewritten every ${CONTROL_PLANE_DASHBOARD_INTERVAL}s)"
+    log "WARNING: the dashboard server did not answer /healthz on 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT} within 15s; see ${CONTROL_PLANE_LOG_DIR}/dashboard.log (another process on that port? move CONTROL_PLANE_DASHBOARD_PORT). The control plane runs without it, and the supervisor restarts the server if it has exited"
   fi
   local public_note=""
   [ "${public_listener}" -eq 0 ] || public_note=", public https://${DASHBOARD_PUBLIC_HOST}/ (password)"
-  log "admin dashboard: page ${DASHBOARD_PAGE}, logs ${CP_LOG_DIR}/dashboard.log and ${CP_LOG_DIR}/dashboard-generator.log, generator work directory ${DASHBOARD_WORK}${public_note}"
+  log "admin dashboard: page ${DASHBOARD_PAGE}, logs ${CONTROL_PLANE_LOG_DIR}/dashboard.log and ${CONTROL_PLANE_LOG_DIR}/dashboard-generator.log, generator work directory ${DASHBOARD_WORK}${public_note}"
 }
 
 # ------------------------------------------------------------------------------
@@ -2754,7 +2786,7 @@ start_dashboard() {
 # /proc/<supervisor pid>/environ keeps it. Why that is acceptable, and the
 # conditions under which it stops being so, are in
 # docs/architecture/control-plane.md, "Secrets, audit and credential lifetimes".
-# CP_DASHBOARD_PASSWORD takes the same early path in main() (step 12), but with
+# CONTROL_PLANE_DASHBOARD_PASSWORD takes the same early path in main() (step 12), but with
 # no character-set rule: the server accepts any printable value of 16 bytes or
 # more, so it is only measured and written to its own mode 600 file.
 # ------------------------------------------------------------------------------
@@ -2800,7 +2832,7 @@ write_token_credentials() {
   # apply would store the data a second time in the last-applied-configuration
   # annotation. kubectl's own diagnostics can echo the object it failed on, so
   # they are captured and the token and its base64 form masked before logging.
-  local ns="${CP_CROSSPLANE_NAMESPACE}" err b64
+  local ns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" err b64
   if ! err="$( { printf '{"token":"%s"}' "${token}" \
         | kc -n "${ns}" create secret generic "${secret}" \
             --from-file=credentials=/dev/stdin --dry-run=client -o yaml \
@@ -2823,7 +2855,7 @@ spec:
   credentials:
     source: Secret
     secretRef:
-      namespace: ${CP_CROSSPLANE_NAMESPACE}
+      namespace: ${CONTROL_PLANE_CROSSPLANE_NAMESPACE}
       name: ${secret}
       key: credentials
 EOF
@@ -2841,7 +2873,7 @@ spec:
   credentials:
     source: Secret
     secretRef:
-      namespace: ${CP_CROSSPLANE_NAMESPACE}
+      namespace: ${CONTROL_PLANE_CROSSPLANE_NAMESPACE}
       name: ${secret}
       key: credentials
 EOF
@@ -2861,22 +2893,22 @@ write_digitalocean_credentials() {
 
 start_provider() {
   require_binary provider "provider-upjet-railway (this repository's own provider, cmd/provider)"
-  mkdir -p "${CP_HOME}/tf" "${CP_HOME}/cache/tf-plugins"
+  mkdir -p "${CONTROL_PLANE_HOME}/tf" "${CONTROL_PLANE_HOME}/cache/tf-plugins"
   start_bg provider-upjet-railway env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-    POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-    TMPDIR="${CP_HOME}/tf" \
+    POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+    TMPDIR="${CONTROL_PLANE_HOME}/tf" \
     TF_CLI_CONFIG_FILE="${TF_CLI_CONFIG_FILE:-/terraform/.terraformrc}" \
-    TF_PLUGIN_CACHE_DIR="${CP_HOME}/cache/tf-plugins" \
+    TF_PLUGIN_CACHE_DIR="${CONTROL_PLANE_HOME}/cache/tf-plugins" \
     TERRAFORM_VERSION="${TERRAFORM_VERSION}" \
     TERRAFORM_PROVIDER_SOURCE="${TERRAFORM_PROVIDER_SOURCE}" \
     TERRAFORM_PROVIDER_VERSION="${TERRAFORM_PROVIDER_VERSION}" \
-    "${CP_BIN_DIR}/provider" \
-      --metrics-bind-address ":${CP_PROVIDER_METRICS_PORT}" \
+    "${CONTROL_PLANE_BIN_DIR}/provider" \
+      --metrics-bind-address ":${CONTROL_PLANE_PROVIDER_METRICS_PORT}" \
       --no-leader-election \
       --certs-dir="" \
-      ${CP_DEBUG:+--debug} \
-      ${CP_PROVIDER_ARGS}
+      ${CONTROL_PLANE_DEBUG:+--debug} \
+      ${CONTROL_PLANE_PROVIDER_ARGS}
 
   # The provider exposes no health probe endpoint, so readiness has to come off
   # the metrics server (wait_controllers): it only starts serving once
@@ -2888,13 +2920,13 @@ start_provider() {
   # "unexpected false" -- the negative form is `--no-leader-election`. And
   # --certs-dir defaults to /tls/server, so it must be blanked explicitly or
   # the provider tries to serve webhooks from a directory that does not exist.)
-  wait_controllers provider-upjet-railway "${CP_PROVIDER_METRICS_PORT}" railway
+  wait_controllers provider-upjet-railway "${CONTROL_PLANE_PROVIDER_METRICS_PORT}" railway
 }
 
 # ------------------------------------------------------------------------------
 # Steps 8-10: the Phase 3 providers
 #
-# Three more supervised processes, each built into the image under CP_BIN_DIR
+# Three more supervised processes, each built into the image under CONTROL_PLANE_BIN_DIR
 # (the Dockerfile stages; the harness builds the same tags). All three are
 # controller-runtime managers, so readiness is read the way start_provider
 # reads it: the metrics server only answers once mgr.Start() has the caches
@@ -2904,11 +2936,11 @@ start_provider() {
 # /healthz and /readyz, probed first.
 #
 # None of the three sets ctrl.SetLogger without --debug, so their logs are
-# nearly empty by default; CP_DEBUG=1 turns them on, like the Railway provider.
+# nearly empty by default; CONTROL_PLANE_DEBUG=1 turns them on, like the Railway provider.
 # ------------------------------------------------------------------------------
-# require_binary NAME WHAT: NAME must be an executable under CP_BIN_DIR.
+# require_binary NAME WHAT: NAME must be an executable under CONTROL_PLANE_BIN_DIR.
 require_binary() {
-  [ -x "${CP_BIN_DIR}/$1" ] || fail "${CP_BIN_DIR}/$1 is not an executable; build $2 into the image (Dockerfile) or point CP_BIN_DIR at a directory that has it"
+  [ -x "${CONTROL_PLANE_BIN_DIR}/$1" ] || fail "${CONTROL_PLANE_BIN_DIR}/$1 is not an executable; build $2 into the image (Dockerfile) or point CONTROL_PLANE_BIN_DIR at a directory that has it"
 }
 
 # wait_controllers NAME PORT PATTERN: the metrics endpoint on loopback PORT,
@@ -2916,7 +2948,7 @@ require_binary() {
 # PATTERN; logs how many were found.
 wait_controllers() {
   local name="$1" port="$2" pattern="$3" n
-  wait_ready "${name} metrics endpoint" "${CP_READY_TIMEOUT}" \
+  wait_ready "${name} metrics endpoint" "${CONTROL_PLANE_READY_TIMEOUT}" \
     curl -fsS "http://127.0.0.1:${port}/metrics"
   wait_ready "${name} controllers running" 120 bash -c \
     "curl -fsS 'http://127.0.0.1:${port}/metrics' \
@@ -2939,22 +2971,22 @@ wait_controllers() {
 # and Crossplane's port) and is moved to loopback.
 start_provider_digitalocean() {
   require_binary provider-upjet-digitalocean "provider-upjet-digitalocean (its Terraform provider, digitalocean/digitalocean ${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}, goes into the mirror)"
-  mkdir -p "${CP_HOME}/tf-digitalocean" "${CP_HOME}/cache/tf-plugins-digitalocean"
+  mkdir -p "${CONTROL_PLANE_HOME}/tf-digitalocean" "${CONTROL_PLANE_HOME}/cache/tf-plugins-digitalocean"
   start_bg provider-upjet-digitalocean env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-    POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-    TMPDIR="${CP_HOME}/tf-digitalocean" \
+    POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+    TMPDIR="${CONTROL_PLANE_HOME}/tf-digitalocean" \
     TF_CLI_CONFIG_FILE="${TF_CLI_CONFIG_FILE:-/terraform/.terraformrc}" \
-    TF_PLUGIN_CACHE_DIR="${CP_HOME}/cache/tf-plugins-digitalocean" \
+    TF_PLUGIN_CACHE_DIR="${CONTROL_PLANE_HOME}/cache/tf-plugins-digitalocean" \
     TERRAFORM_VERSION="${TERRAFORM_VERSION}" \
     TERRAFORM_PROVIDER_SOURCE="${TERRAFORM_PROVIDER_DIGITALOCEAN_SOURCE}" \
     TERRAFORM_PROVIDER_VERSION="${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}" \
-    "${CP_BIN_DIR}/provider-upjet-digitalocean" \
-      --metrics-bind-address "127.0.0.1:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}" \
+    "${CONTROL_PLANE_BIN_DIR}/provider-upjet-digitalocean" \
+      --metrics-bind-address "127.0.0.1:${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT}" \
       --certs-dir="" \
-      ${CP_DEBUG:+--debug} \
-      ${CP_PROVIDER_DIGITALOCEAN_ARGS}
-  wait_controllers provider-upjet-digitalocean "${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}" digitalocean
+      ${CONTROL_PLANE_DEBUG:+--debug} \
+      ${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_ARGS}
+  wait_controllers provider-upjet-digitalocean "${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT}" digitalocean
 }
 
 # Step 9: provider-kubernetes (v1.4.1). Flags as in its cmd/provider/main.go:
@@ -2975,20 +3007,20 @@ start_provider_kubernetes() {
   require_binary provider-kubernetes "provider-kubernetes"
   start_bg provider-kubernetes env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-    POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-    "${CP_BIN_DIR}/provider-kubernetes" \
-      --metrics-bind-address "127.0.0.1:${CP_PROVIDER_KUBERNETES_METRICS_PORT}" \
-      --health-probe-bind-addr "127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}" \
+    POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+    "${CONTROL_PLANE_BIN_DIR}/provider-kubernetes" \
+      --metrics-bind-address "127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT}" \
+      --health-probe-bind-addr "127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}" \
       --certs-dir="" \
       --no-enable-watches \
       --sanitize-secrets \
-      ${CP_DEBUG:+--debug} \
-      ${CP_PROVIDER_KUBERNETES_ARGS}
-  wait_ready "provider-kubernetes /healthz" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}/healthz"
-  wait_ready "provider-kubernetes /readyz" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}/readyz"
-  wait_controllers provider-kubernetes "${CP_PROVIDER_KUBERNETES_METRICS_PORT}" object
+      ${CONTROL_PLANE_DEBUG:+--debug} \
+      ${CONTROL_PLANE_PROVIDER_KUBERNETES_ARGS}
+  wait_ready "provider-kubernetes /healthz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}/healthz"
+  wait_ready "provider-kubernetes /readyz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}/readyz"
+  wait_controllers provider-kubernetes "${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT}" object
 }
 
 # Step 10: provider-helm (v1.5.0). Flags as in its cmd/provider/main.go: the
@@ -3005,51 +3037,64 @@ start_provider_kubernetes() {
 #     it: the conversion stanza is stripped from the CRDs (apply_crd_dir), and
 #     no Service points at it. The server binds --webhook-port on all
 #     interfaces (controller-runtime's host option is not exposed), which is
-#     why CP_PROVIDER_HELM_WEBHOOK_PORT is in the port-overlap check and in
+#     why CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT is in the port-overlap check and in
 #     the UP banner.
 #   * A literal /tmp/content-cache (and /tmp/ca-bundles) it creates at startup
 #     (pkg/clients/helm, EnsureContentCache): TMPDIR does not move it, so /tmp
-#     must be writable, checked here with the fix named. HOME is CP_HOME so
+#     must be writable, checked here with the fix named. HOME is CONTROL_PLANE_HOME so
 #     helm's own cache and config dirs land under the state we own.
 start_provider_helm() {
   require_binary provider-helm "provider-helm"
   [ -w /tmp ] || fail "/tmp is not writable by uid $(id -u); provider-helm creates /tmp/content-cache at startup (a literal path, TMPDIR does not move it). Mount a writable tmpfs or fix the permissions of /tmp"
-  local dir="${CP_RUN_DIR}/tls/provider-helm"
+  local dir="${CONTROL_PLANE_RUN_DIR}/tls/provider-helm"
   mkdir -p "${dir}"
   chmod 700 "${dir}"
-  log "issuing webhook serving certificate for provider-helm (${CP_INTERNAL_CERT_DAYS} days, cluster CA, serverAuth only)"
+  log "issuing webhook serving certificate for provider-helm (${CONTROL_PLANE_INTERNAL_CERT_DAYS} days, cluster CA, serverAuth only)"
   sign_cert "${dir}/tls" ca "/CN=provider-helm" serverAuth \
-    "DNS:localhost,DNS:provider-helm,IP:127.0.0.1,IP:::1" "${CP_INTERNAL_CERT_DAYS}"
+    "DNS:localhost,DNS:provider-helm,IP:127.0.0.1,IP:::1" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}"
   chmod 600 "${dir}"/*
   start_bg provider-helm env \
     KUBECONFIG="${KUBECONFIG_INTERNAL}" \
-    POD_NAMESPACE="${CP_CROSSPLANE_NAMESPACE}" \
-    HOME="${CP_HOME}" \
+    POD_NAMESPACE="${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" \
+    HOME="${CONTROL_PLANE_HOME}" \
     TLS_SERVER_CERTS_DIR="${dir}" \
-    "${CP_BIN_DIR}/provider-helm" \
-      --metrics-bind-address "127.0.0.1:${CP_PROVIDER_HELM_METRICS_PORT}" \
-      --health-probe-bind-addr "127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT}" \
-      --webhook-port "${CP_PROVIDER_HELM_WEBHOOK_PORT}" \
-      ${CP_DEBUG:+--debug} \
-      ${CP_PROVIDER_HELM_ARGS}
-  wait_ready "provider-helm /healthz" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT}/healthz"
+    "${CONTROL_PLANE_BIN_DIR}/provider-helm" \
+      --metrics-bind-address "127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT}" \
+      --health-probe-bind-addr "127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT}" \
+      --webhook-port "${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT}" \
+      ${CONTROL_PLANE_DEBUG:+--debug} \
+      ${CONTROL_PLANE_PROVIDER_HELM_ARGS}
+  wait_ready "provider-helm /healthz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT}/healthz"
   # /readyz includes the webhook server's StartedChecker, so this also proves
   # the certificate above was accepted.
-  wait_ready "provider-helm /readyz" "${CP_READY_TIMEOUT}" \
-    curl -fsS "http://127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT}/readyz"
-  wait_controllers provider-helm "${CP_PROVIDER_HELM_METRICS_PORT}" release
+  wait_ready "provider-helm /readyz" "${CONTROL_PLANE_READY_TIMEOUT}" \
+    curl -fsS "http://127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT}/readyz"
+  wait_controllers provider-helm "${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT}" release
 }
 
 # ------------------------------------------------------------------------------
 # Boot
 # ------------------------------------------------------------------------------
 main() {
+  # Names only, never values (see "Old setting names" at the top). The lists
+  # come from the environment, so they are checked to hold setting names only.
+  local _list
+  for _list in "${CONTROL_PLANE_LEGACY_NAMES}" "${CONTROL_PLANE_LEGACY_IGNORED}"; do
+    [[ "${_list}" =~ ^(CP_[A-Z0-9_]+( CP_[A-Z0-9_]+)*)?$ ]] \
+      || fail "CONTROL_PLANE_LEGACY_NAMES and CONTROL_PLANE_LEGACY_IGNORED are internal; unset them"
+  done
+  if [ -n "${CONTROL_PLANE_LEGACY_IGNORED}" ]; then
+    fail "set under both names with different values: ${CONTROL_PLANE_LEGACY_IGNORED} (old CP_ spelling) and the same names with CONTROL_PLANE_ (which the image may preset); keep one name"
+  fi
   drop_privileges_if_root "$@"
+  if [ -n "${CONTROL_PLANE_LEGACY_NAMES}" ]; then
+    log "NOTE: old setting names read (rename each CP_ to CONTROL_PLANE_, same value): ${CONTROL_PLANE_LEGACY_NAMES}"
+  fi
   # Both provider tokens leave the environment before anything is started
   # (B4). They reached this process by inheritance across the su-exec re-exec
   # above, which passes the whole environment through and adds only HOME and
-  # CP_PRIVS_DROPPED.
+  # CONTROL_PLANE_PRIVS_DROPPED.
   local railway_token digitalocean_token
   take_railway_token railway_token
   take_digitalocean_token digitalocean_token
@@ -3061,9 +3106,9 @@ main() {
   # take_token, bash's unset cannot scrub this process's own exec-time
   # environment block, so /proc/<supervisor pid>/environ keeps it; no child
   # started from here on has it.
-  local DASHBOARD_PASSWORD="${CP_DASHBOARD_PASSWORD:-}"
-  unset CP_DASHBOARD_PASSWORD
-  mkdir -p "${CP_HOME}" "${CP_LOG_DIR}" "${CP_RUN_DIR}" "${CP_HOME}/cache"
+  local DASHBOARD_PASSWORD="${CONTROL_PLANE_DASHBOARD_PASSWORD:-}"
+  unset CONTROL_PLANE_DASHBOARD_PASSWORD
+  mkdir -p "${CONTROL_PLANE_HOME}" "${CONTROL_PLANE_LOG_DIR}" "${CONTROL_PLANE_RUN_DIR}" "${CONTROL_PLANE_HOME}/cache"
   # Separate handlers so a platform stop exits 143/130; the EXIT trap then runs
   # shutdown with that status instead of whatever command happened to be running.
   trap 'exit 143' TERM
@@ -3077,20 +3122,20 @@ main() {
   detect_memory_limit
   bootstrap_pki
 
-  local external="${CP_EXTERNAL_URL}"
+  local external="${CONTROL_PLANE_EXTERNAL_URL}"
   if [ -z "${external}" ]; then
-    local first_san="${CP_APISERVER_CERT_SANS%%,*}"
+    local first_san="${CONTROL_PLANE_APISERVER_CERT_SANS%%,*}"
     first_san="$(echo "${first_san}" | tr -d '[:space:]')"
     if [ -n "${first_san}" ]; then
-      external="https://${first_san}:${CP_APISERVER_PORT}"
+      external="https://${first_san}:${CONTROL_PLANE_APISERVER_PORT}"
     else
-      external="https://${CP_APISERVER_ADVERTISE_ADDRESS}:${CP_APISERVER_PORT}"
+      external="https://${CONTROL_PLANE_APISERVER_ADVERTISE_ADDRESS}:${CONTROL_PLANE_APISERVER_PORT}"
     fi
   fi
 
-  write_kubeconfig "${KUBECONFIG_INTERNAL}" "https://127.0.0.1:${CP_APISERVER_PORT}" admin-internal
+  write_kubeconfig "${KUBECONFIG_INTERNAL}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" admin-internal
   write_kubeconfig "${KUBECONFIG_EXTERNAL}" "${external}" admin
-  if [ "${CP_ADMIN_TOKEN_ENABLED}" = "true" ]; then
+  if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ]; then
     write_kubeconfig_token "${KUBECONFIG_EXTERNAL_TOKEN}" "${external}"
   else
     rm -f "${KUBECONFIG_EXTERNAL_TOKEN}"
@@ -3125,33 +3170,33 @@ main() {
   log "control plane UP"
   log "  api server (external): ${external}"
   log "  kubeconfig (external): ${KUBECONFIG_EXTERNAL}      (client cert)"
-  if [ "${CP_ADMIN_TOKEN_ENABLED}" = "true" ]; then
+  if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ]; then
     log "  kubeconfig (external): ${KUBECONFIG_EXTERNAL_TOKEN} (bearer token)"
   else
-    log "  bearer token:          disabled (CP_ADMIN_TOKEN_ENABLED=false)"
+    log "  bearer token:          disabled (CONTROL_PLANE_ADMIN_TOKEN_ENABLED=false)"
   fi
-  log "  client cert validity:  ${CP_CLIENT_CERT_DAYS} days (renewed on restart past the midpoint)"
+  log "  client cert validity:  ${CONTROL_PLANE_CLIENT_CERT_DAYS} days (renewed on restart past the midpoint)"
   if [ "${#FUNCTION_NAMES[@]}" -gt 0 ]; then
     local fl="" fidx
     for fidx in "${!FUNCTION_NAMES[@]}"; do fl="${fl}${fl:+, }${FUNCTION_NAMES[$fidx]}@127.0.0.1:$(function_port "${fidx}")"; done
     log "  functions:             ${fl}"
   else
-    log "  functions:             none (CP_FUNCTIONS empty)"
+    log "  functions:             none (CONTROL_PLANE_FUNCTIONS empty)"
   fi
-  log "  providers:             provider-upjet-railway metrics :${CP_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CP_PROVIDER_DIGITALOCEAN_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CP_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CP_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CP_PROVIDER_HELM_HEALTH_PORT} webhook :${CP_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
+  log "  providers:             provider-upjet-railway metrics :${CONTROL_PLANE_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT} webhook :${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
   log "  compositions:          ${COMPOSITIONS_STATUS}"
   log "  dashboard:             ${DASHBOARD_STATUS}"
   # The token is a cluster-admin credential and this log stream is usually the
   # platform's deploy log, so print it only when explicitly asked. It is always
-  # in the token kubeconfig above and in ${CP_PKI_DIR}/tokens.csv.
-  if [ "${CP_ADMIN_TOKEN_ENABLED}" = "true" ]; then
-    if [ "${CP_LOG_ADMIN_TOKEN:-false}" = "true" ]; then
-      log "  bearer token:          ${CP_ADMIN_TOKEN}"
+  # in the token kubeconfig above and in ${CONTROL_PLANE_PKI_DIR}/tokens.csv.
+  if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ]; then
+    if [ "${CONTROL_PLANE_LOG_ADMIN_TOKEN:-false}" = "true" ]; then
+      log "  bearer token:          ${CONTROL_PLANE_ADMIN_TOKEN}"
     else
-      log "  bearer token:          <hidden; set CP_LOG_ADMIN_TOKEN=true to print>"
+      log "  bearer token:          <hidden; set CONTROL_PLANE_LOG_ADMIN_TOKEN=true to print>"
     fi
   fi
-  log "  logs:                  ${CP_LOG_DIR}"
+  log "  logs:                  ${CONTROL_PLANE_LOG_DIR}"
   log "=============================================================="
 
   # Supervise: if any component dies, take the whole container down so the
@@ -3161,7 +3206,7 @@ main() {
   # (dashboard_revive) and nothing is torn down. An emptied dashboard slot
   # fails kill -0 like a dead pid, which is what brings the tick back here.
   # Quantised to the 5 s tick, rounded up; 0 disables the periodic run.
-  local i dk tick=0 maint_ticks=$(( (CP_ETCD_MAINTENANCE_INTERVAL + 4) / 5 ))
+  local i dk tick=0 maint_ticks=$(( (CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL + 4) / 5 ))
   while true; do
     for i in "${!PIDS[@]}"; do
       if ! kill -0 "${PIDS[$i]}" 2>/dev/null; then
@@ -3170,7 +3215,7 @@ main() {
           continue
         fi
         log "component ${NAMES[$i]} (pid ${PIDS[$i]}) exited -- tearing down"
-        tail -n 40 "${CP_LOG_DIR}/${NAMES[$i]}.log" >&2 2>/dev/null || true
+        tail -n 40 "${CONTROL_PLANE_LOG_DIR}/${NAMES[$i]}.log" >&2 2>/dev/null || true
         exit 1
       fi
     done
@@ -3197,12 +3242,12 @@ main() {
       local c
       for c in admin-internal controller-manager apiserver \
                etcd-server etcd-client-apiserver etcd-client-supervisor; do
-        cert_fresh "${CP_PKI_DIR}/${c}.crt" $(( 7 * 86400 )) \
+        cert_fresh "${CONTROL_PLANE_PKI_DIR}/${c}.crt" $(( 7 * 86400 )) \
           || { log "certificate ${c} expires within 7 days -- restarting to reissue"; exit 1; }
       done
       # The functions' serving certificates are reissued at boot like the rest.
       for c in ${FUNCTION_NAMES[@]+"${FUNCTION_NAMES[@]}"}; do
-        cert_fresh "${CP_RUN_DIR}/tls/functions/${c}/tls.crt" $(( 7 * 86400 )) \
+        cert_fresh "${CONTROL_PLANE_RUN_DIR}/tls/functions/${c}/tls.crt" $(( 7 * 86400 )) \
           || { log "serving certificate of ${c} expires within 7 days -- restarting to reissue"; exit 1; }
       done
     fi
