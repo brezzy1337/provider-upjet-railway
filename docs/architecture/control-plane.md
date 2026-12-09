@@ -36,9 +36,9 @@ processes:
 
 | Process                   | Role                                                                 |
 |---------------------------|----------------------------------------------------------------------|
-| `etcd`                    | State, on the Railway volume under `CP_STATE_DIR` (see below)        |
+| `etcd`                    | State, on the Railway volume under `CONTROL_PLANE_STATE_DIR` (see below)        |
 | `kube-apiserver`          | The API, serving its own TLS end-to-end                              |
-| `kube-controller-manager` | Only node-independent controllers (`CP_CONTROLLERS`): garbage collector, namespace, service accounts and their tokens, resource quota, TTL-after-finished and, since 2026-11-29, PVC protection, which removes the `kubernetes.io/pvc-protection` finalizer from a PVC no Pod uses, that is every PVC on a nodeless plane; without it a PVC applied onto the plane (the `hermes` preset under the harness's `local` ProviderConfig) could never be deleted and its namespace never finished terminating |
+| `kube-controller-manager` | Only node-independent controllers (`CONTROL_PLANE_CONTROLLERS`): garbage collector, namespace, service accounts and their tokens, resource quota, TTL-after-finished and, since 2026-11-29, PVC protection, which removes the `kubernetes.io/pvc-protection` finalizer from a PVC no Pod uses, that is every PVC on a nodeless plane; without it a PVC applied onto the plane (the `hermes` preset under the harness's `local` ProviderConfig) could never be deleted and its namespace never finished terminating |
 | `crossplane core`         | XRDs and Compositions, started with `--package-runtime=External`    |
 | Composition functions     | `function-go-templating` and `function-auto-ready`, gRPC servers on loopback behind mTLS from Crossplane's root CA, started after `crossplane core` so that Crossplane owns metrics port 8080 (see [Composition functions](#composition-functions)) |
 | `provider-upjet-railway`  | This repository's provider, the patched Terraform provider in the image's mirror underneath; its CRDs applied at boot |
@@ -70,7 +70,7 @@ exported kubeconfig (see [Deploy the control plane to
 Railway](../getting-started/deploy-to-railway.md)). Authentication is a static
 bearer token or client certificates. Anonymous access is off. The TCP proxy carries the Kubernetes
 API only. The admin dashboard has two listeners: `127.0.0.1:8096` for the SSH port forward, and,
-opt-in, a public Railway domain on `CP_DASHBOARD_PUBLIC_PORT` behind HTTP Basic auth with TLS
+opt-in, a public Railway domain on `CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` behind HTTP Basic auth with TLS
 terminated at the edge (see [The admin dashboard endpoint](#the-admin-dashboard-endpoint)).
 
 **Secrets.** Cloud credentials arrive as Railway environment variables and are written into
@@ -132,7 +132,7 @@ the endpoint to Railway, is proven on the harness only; EKS and GKE follow in Ph
 
 ## The state root
 
-Everything that must survive a redeploy lives under one directory, `CP_STATE_DIR` (default
+Everything that must survive a redeploy lives under one directory, `CONTROL_PLANE_STATE_DIR` (default
 `/var/lib/control-plane/state`), which is the single volume mount: `etcd/` (the data), `pki/` (cluster
 CA, service-account signing key, front-proxy CA, client certs and, when enabled, the bearer token) and
 `VERSION`.
@@ -141,23 +141,23 @@ and invalidated every kubeconfig ever issued (finding B1 of the [Phase 1 review]
 
 Ownership first: Railway mounts volumes root-owned, so the image starts as root (no `USER`), and
 the supervisor's very first step takes ownership of the state root and the ephemeral directories for
-`CP_RUN_UID:CP_RUN_GID` (default 65532), then re-execs itself through `su-exec` as that uid with the
+`CONTROL_PLANE_RUN_UID:CONTROL_PLANE_RUN_GID` (default 65532), then re-execs itself through `su-exec` as that uid with the
 same environment. A tree is chowned recursively only when some inode in it has a different owner or
-group (a healthy tree costs one short `find`; `CP_FORCE_CHOWN=true` forces it), which also repairs
+group (a healthy tree costs one short `find`; `CONTROL_PLANE_FORCE_CHOWN=true` forces it), which also repairs
 root-owned files left by an earlier root-run boot. Before touching anything as root the supervisor
 refuses a uid or gid of 0, a non-numeric value, a path that resolves to `/` or a system directory,
-and a layout where the state root is or contains `CP_HOME`; a sentinel in the environment makes a
+and a layout where the state root is or contains `CONTROL_PLANE_HOME`; a sentinel in the environment makes a
 second pass through the root phase fatal. Everything after the re-exec, etcd and the API server
-included, runs unprivileged. `CP_STAY_ROOT=true` opts out, with a warning.
+included, runs unprivileged. `CONTROL_PLANE_STAY_ROOT=true` opts out, with a warning.
 
-Guards at boot, in order: the root must not be `CP_HOME` or contain the ephemeral `log/`, `run/` or
+Guards at boot, in order: the root must not be `CONTROL_PLANE_HOME` or contain the ephemeral `log/`, `run/` or
 `cache/`; it must be writable by the running uid; it is forced to mode 0700 and everything the
-supervisor writes uses `umask 077`; with `CP_REQUIRE_PERSISTENT=true` (set in the image) a root on the same
-filesystem as `CP_HOME`, meaning no volume is mounted, fails the boot; etcd data without the PKI that
+supervisor writes uses `umask 077`; with `CONTROL_PLANE_REQUIRE_PERSISTENT=true` (set in the image) a root on the same
+filesystem as `CONTROL_PLANE_HOME`, meaning no volume is mounted, fails the boot; etcd data without the PKI that
 signed it is refused rather than overwritten with a new CA.
 
 `VERSION` is a high-water mark of the etcd and Kubernetes versions that have written the state. An
-image older than the mark refuses to start; `CP_ALLOW_DOWNGRADE=true` lets one boot through with a
+image older than the mark refuses to start; `CONTROL_PLANE_ALLOW_DOWNGRADE=true` lets one boot through with a
 warning and leaves the mark unchanged. Pre-release suffixes are ignored in the comparison. Crossplane
 keeps no local state (everything is in etcd), so it is not stamped; adding it is open.
 
@@ -165,9 +165,9 @@ Kubeconfigs, the Crossplane TLS material unpacked from its Secret, logs and cach
 Terraform plugins) are derived or re-fetched every boot and stay on the ephemeral filesystem, so a
 change of external URL or SAN needs no state migration and volume snapshots stay small.
 
-When `CP_ADMIN_TOKEN_ENABLED=true`, the admin bearer token is persisted with the PKI. Setting `CP_ADMIN_TOKEN` (at least 32 characters of
+When `CONTROL_PLANE_ADMIN_TOKEN_ENABLED=true`, the admin bearer token is persisted with the PKI. Setting `CONTROL_PLANE_ADMIN_TOKEN` (at least 32 characters of
 `[A-Za-z0-9._-]`) rotates it on the next boot; removing the variable keeps the stored token. The
-value is never logged unless `CP_LOG_ADMIN_TOKEN=true`.
+value is never logged unless `CONTROL_PLANE_LOG_ADMIN_TOKEN=true`.
 
 There is no migration from Phase 1 layouts: a volume at the old `/var/lib/etcd` is not adopted. No
 Railway deployment existed before this change.
@@ -175,40 +175,40 @@ Railway deployment existed before this change.
 ## Secrets, audit and credential lifetimes
 
 **Secrets at rest.** The API server encrypts `Secret` objects in etcd with secretbox
-(`--encryption-provider-config`). The key is 32 random bytes, base64, supplied as `CP_ENCRYPTION_KEY`
-from the platform's secret store; the image sets `CP_REQUIRE_EXTERNAL_KEY=true`, so a missing key
+(`--encryption-provider-config`). The key is 32 random bytes, base64, supplied as `CONTROL_PLANE_ENCRYPTION_KEY`
+from the platform's secret store; the image sets `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true`, so a missing key
 fails the boot there, while the native harness generates one under `pki/` with a warning. The key
 itself never touches the volume when supplied externally: the EncryptionConfiguration is written
 under `run/` each boot, and the key is removed from the supervisor's environment before any
 component starts, so no child process inherits it. A key that is not exactly the base64 of 32 bytes
 is refused. A fingerprint of the key in use is stamped at `state/ENCRYPTION`; a boot with
-a different key is refused unless the previous key is passed as `CP_ENCRYPTION_KEY_PREVIOUS`, in which
+a different key is refused unless the previous key is passed as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`, in which
 case the supervisor re-encrypts every Secret under the new key after the API server is up and moves
 the stamp. First enablement follows the same path, so Secrets written before encryption was on are
 rewritten too. A volume snapshot without the key yields ciphertext for Secrets; everything else in
 etcd is unencrypted at rest, as in any Kubernetes cluster.
 
-**Audit.** With `CP_AUDIT_ENABLED` (default on) the API server writes a JSON audit log to
-`CP_AUDIT_LOG_PATH` (default `log/audit.log`, rotated at 20 MB, three backups, seven days). The
+**Audit.** With `CONTROL_PLANE_AUDIT_ENABLED` (default on) the API server writes a JSON audit log to
+`CONTROL_PLANE_AUDIT_LOG_PATH` (default `log/audit.log`, rotated at 20 MB, three backups, seven days). The
 policy records every write and every human access to a Secret at `Metadata` level (who, what, when,
 never the body). Reads of Secrets by the in-container identities (`control-plane-internal`,
 `system:kube-controller-manager`) are excluded, since the controllers read them on every reconcile
 and would drown the log; reads of other resources and the health, discovery and metrics endpoints are
 not logged either. Failed authentication is never audited by the API server. The log lives on the
-ephemeral filesystem and is lost on redeploy; `CP_AUDIT_LOG_PATH=-` sends it to the API server's
+ephemeral filesystem and is lost on redeploy; `CONTROL_PLANE_AUDIT_LOG_PATH=-` sends it to the API server's
 stdout instead for a platform log drain to keep (D6).
 
 **Credential lifetimes.** Two kinds of client certificate exist. The `admin` certificate is the one
-in the exported kubeconfig: valid `CP_CLIENT_CERT_DAYS` (default 90), reissued at boot once less than
+in the exported kubeconfig: valid `CONTROL_PLANE_CLIENT_CERT_DAYS` (default 90), reissued at boot once less than
 half that remains or if it outlives the policy, so a kubeconfig handed to a person expires within 90
 days and a restart past the midpoint hands out a renewed one. The in-container clients (the
 supervisor, Crossplane, the four providers, the controller manager) use separate `admin-internal` and
 `controller-manager` certificates that are minted fresh on every boot with a long lifetime
-(`CP_INTERNAL_CERT_DAYS`) and never leave the container, so a long-running container cannot lose its
+(`CONTROL_PLANE_INTERNAL_CERT_DAYS`) and never leave the container, so a long-running container cannot lose its
 own credentials. An hourly watchdog restarts the container if any in-container certificate or the
 serving certificate has under seven days left. The serving certificate is valid
-`CP_SERVING_CERT_DAYS` (default 365) and is reissued when its SAN set changes or within 30 days of
-expiry. The two CAs stay long-lived. `CP_TLS_MIN_VERSION` defaults to TLS 1.2.
+`CONTROL_PLANE_SERVING_CERT_DAYS` (default 365) and is reissued when its SAN set changes or within 30 days of
+expiry. The two CAs stay long-lived. `CONTROL_PLANE_TLS_MIN_VERSION` defaults to TLS 1.2.
 
 Two limits to be plain about. Nothing revokes a certificate: a kubeconfig issued before this change,
 or one that leaks, stays valid until its own expiry against the same CA, and rotating the CA is the
@@ -216,9 +216,9 @@ only revocation. And `ca.key` lives on the volume next to the data, so whoever h
 mint any credential; the 90-day limit protects against a leaked kubeconfig, not a leaked volume.
 
 **Bearer token.** The static admin token is a cluster-admin credential with no expiry and no
-revocation path, so `CP_ADMIN_TOKEN_ENABLED` is `false` in the image: no token file is passed to the
+revocation path, so `CONTROL_PLANE_ADMIN_TOKEN_ENABLED` is `false` in the image: no token file is passed to the
 API server, no token kubeconfig is written, and a token file left by an earlier boot is removed. The
-native harness keeps it on. When on, `CP_ADMIN_TOKEN` rotates it as described above.
+native harness keeps it on. When on, `CONTROL_PLANE_ADMIN_TOKEN` rotates it as described above.
 
 **The provider tokens.** Two cloud tokens reach the plane, `RAILWAY_TOKEN` (a Railway workspace or
 account token) and, since Phase 3 item 2, `DIGITALOCEAN_TOKEN` (a DigitalOcean personal access token
@@ -229,7 +229,7 @@ privilege drop: leading and trailing whitespace is dropped, anything else outsid
 variable is removed from the environment, so etcd, the API server, the controller manager,
 Crossplane, the providers and the terraform processes they fork never inherit it (B4). Refusal is
 fail-fast: a malformed value stops the boot, and on Railway that means a restart loop until the
-variable is fixed, the same trade as `CP_ENCRYPTION_KEY`. The credentials Secret (`railway-creds`,
+variable is fixed, the same trade as `CONTROL_PLANE_ENCRYPTION_KEY`. The credentials Secret (`railway-creds`,
 `digitalocean-creds`; key `credentials`, JSON `{"token":"..."}`, which both Upjet providers read) is
 built from the value by a builtin `printf` piped into `kubectl create secret
 --from-file=credentials=/dev/stdin` and written with server-side apply, so the token is on no
@@ -256,14 +256,14 @@ checks for all of this run, for each token, when it is given the same `RAILWAY_T
 `DIGITALOCEAN_TOKEN` as `up` (`hack/native-cluster-from-files.sh` hands all three secrets over from
 files); the check that no component carries the variable runs regardless.
 
-**The admin dashboard's public password.** `CP_DASHBOARD_PASSWORD`, added with the public listener
+**The admin dashboard's public password.** `CONTROL_PLANE_DASHBOARD_PASSWORD`, added with the public listener
 on 2026-12-07, takes the same early path in `main()` as the provider tokens: it is read into a
 local, the variable is removed from the environment before any component starts, and bash's
 `unset` again cannot scrub this process's own exec-time environment block, so
 `/proc/<supervisor pid>/environ` keeps it for the life of the container (the same documented
 residual as the two tokens). Unlike a token, it is not written into a Secret: when the public
 listener is on, `start_dashboard` writes it just before the server starts to
-`${CP_RUN_DIR}/dashboard/dashboard.password`, mode 600, in the ephemeral run directory and never on
+`${CONTROL_PLANE_RUN_DIR}/dashboard/dashboard.password`, mode 600, in the ephemeral run directory and never on
 the volume, and passes the server `--password-file` with that path, so the value is never on a
 command line and never in a log line. The server reads the first line once at startup, so a
 changed variable needs a redeploy. The file is removed at shutdown, and the next boot removes any
@@ -278,7 +278,7 @@ with the same cluster-admin kubeconfig (`admin-internal`), so each can read ever
 plane and every file the others own. A compromise of any one of them, and the patched Railway
 Terraform provider is the weakest link (a community binary carrying a local patch, driven by
 Terraform with the token in its configuration), therefore exposes both cloud tokens, the other
-providers' Terraform state and workspaces under `${CP_HOME}/tf*`, and every DOKS kubeconfig the
+providers' Terraform state and workspaces under `${CONTROL_PLANE_HOME}/tf*`, and every DOKS kubeconfig the
 plane holds (see [Cloud and target-cluster providers](#cloud-and-target-cluster-providers)). The
 single-uid model is what Phase 2 accepted for one provider; with four it is a recorded risk, and
 narrower per-provider identities (a client certificate plus a Role per provider, or separate uids
@@ -321,14 +321,14 @@ image](control-plane-image.md#keeping-the-dockerfile-portable)). Both modules re
 which moved the image's Go pin at the time (it is 1.27.4 since item 2; see [Cloud and
 target-cluster providers](#cloud-and-target-cluster-providers)).
 
-**Processes and ports.** `CP_FUNCTIONS` (default `function-go-templating function-auto-ready`)
-names the functions, each a binary of that name under `CP_BIN_DIR`; the first listens on
-`127.0.0.1:CP_FUNCTION_PORT_BASE` (default 9450; the harness uses 19450), the next on the port
+**Processes and ports.** `CONTROL_PLANE_FUNCTIONS` (default `function-go-templating function-auto-ready`)
+names the functions, each a binary of that name under `CONTROL_PLANE_BIN_DIR`; the first listens on
+`127.0.0.1:CONTROL_PLANE_FUNCTION_PORT_BASE` (default 9450; the harness uses 19450), the next on the port
 after. Loopback only: the only caller is Crossplane core in the same container, and the SDK's own
 metrics listener never binds (see **Order and drain** below). A name must be a
-DNS label, since it becomes an object name and a certificate CN. `CP_FUNCTIONS=` (set empty)
+DNS label, since it becomes an object name and a certificate CN. `CONTROL_PLANE_FUNCTIONS=` (set empty)
 disables functions: nothing is started or registered, the boot log says so, and labelled
-registrations left by an earlier `CP_FUNCTIONS` are still pruned.
+registrations left by an earlier `CONTROL_PLANE_FUNCTIONS` are still pruned.
 
 **The certificate chain.** Crossplane dials a function with the client certificate `crossplane core
 init` wrote to Secret `crossplane-tls-client`, verifies the function's serving certificate against
@@ -337,7 +337,7 @@ verification, and the function verifies Crossplane's certificate against the sam
 supervisor unpacks the root CA to the ephemeral `run/tls/root-ca/` and, every boot, issues each
 function a serving certificate signed by it: CN the function's name, SANs `localhost`, the name,
 `127.0.0.1` and `::1` (the IP SAN is the one Crossplane checks), EKU `serverAuth`, valid
-`CP_INTERNAL_CERT_DAYS`, written under `run/tls/functions/<name>/` beside a `ca.crt` that is the
+`CONTROL_PLANE_INTERNAL_CERT_DAYS`, written under `run/tls/functions/<name>/` beside a `ca.crt` that is the
 root CA certificate. The cluster CA signs nothing here, and the harness checks that the serving
 certificate verifies against the root CA and not against the cluster CA. The root CA key is
 Crossplane's, borrowed only to sign, then deleted: every function certificate is signed first, then
@@ -382,23 +382,23 @@ resolves it. Both carry `crossplane.io/paused: "true"`, so the package manager's
 set a `ReconcilePaused` condition and never fetch the placeholder image or recompute the status.
 Both also carry the label `app.kubernetes.io/managed-by: control-plane-supervisor`, and after
 registering, the supervisor deletes every labelled `Function` or `FunctionRevision` whose name is
-not in `CP_FUNCTIONS` (the harness checks the label on both objects). The prune is not tidiness:
+not in `CONTROL_PLANE_FUNCTIONS` (the harness checks the label on both objects). The prune is not tidiness:
 ports are positional, so a name removed from or reordered in the list would leave the previous
 boot's `FunctionRevision/<old>-local` pointing at a port another function now owns, and Crossplane
 would route `<old>`'s pipeline steps to the wrong process without an error. Unlabelled objects
 were not written by the supervisor and are never touched; a failed list or delete fails the boot.
 Two limits to be plain about. `kubectl get functions` shows them without `INSTALLED` or `HEALTHY`,
 because the reconcilers that set those columns are paused. And a Composition refers to a function
-by this name (`functionRef.name`), so the names in `CP_FUNCTIONS` are part of the plane's API.
+by this name (`functionRef.name`), so the names in `CONTROL_PLANE_FUNCTIONS` are part of the plane's API.
 
-**Validation at boot.** Before anything starts, `CP_FUNCTIONS` is checked and a bad list is fatal
+**Validation at boot.** Before anything starts, `CONTROL_PLANE_FUNCTIONS` is checked and a bad list is fatal
 with a message naming the fix: a name that is not a DNS label; a name listed twice (the second
 registration would silently win); a name equal to one of the eight core components (`etcd`,
 `kube-apiserver`, `kube-controller-manager`, `crossplane`, `provider-upjet-railway`,
 `provider-upjet-digitalocean`, `provider-kubernetes`, `provider-helm`), since the name is also the
 log file, the supervised-process name and the `GOMEMLIMIT` component; and a function port range
-(`CP_FUNCTION_PORT_BASE` plus one port per entry) that overlaps any port the plane itself listens
-on: `CP_APISERVER_PORT`, etcd's client and peer ports, `CP_KCM_PORT`, Crossplane's metrics, health
+(`CONTROL_PLANE_FUNCTION_PORT_BASE` plus one port per entry) that overlaps any port the plane itself listens
+on: `CONTROL_PLANE_APISERVER_PORT`, etcd's client and peer ports, `CONTROL_PLANE_KCM_PORT`, Crossplane's metrics, health
 and webhook ports, the Railway provider's metrics port, and the three other providers' metrics,
 health and webhook ports (8091 to 8095 and 9444 in the image). Without the last check a function
 that lost the race for, say, 8080 would die before readiness and fail the boot with a less direct
@@ -421,7 +421,7 @@ hidden the collision (the incident and the blind spot are in the [2026-11-26
 report](../reports/2026-11-26.md)). With Crossplane first, it owns 8080, every function's metrics
 bind fails silently, and the functions listen on their loopback gRPC port only; a dial Crossplane
 attempts before a function is up is an ordinary reconcile error it retries. `EXPOSE 8080` in the
-Dockerfile remains Crossplane's metrics. The harness keeps `CP_CROSSPLANE_METRICS_PORT` at 8080
+Dockerfile remains Crossplane's metrics. The harness keeps `CONTROL_PLANE_CROSSPLANE_METRICS_PORT` at 8080
 (so 8080 must be free on the host) and checks both halves: `crossplane core owns its metrics port
 8080 (controller-runtime metrics served there)` and, per function, `<fn> listens on loopback only
 (its SDK metrics bind on :8080 lost to Crossplane core)`.
@@ -438,21 +438,21 @@ carried like `hack/upstream/`.
 order, so the three providers of item 2 stop first, then the functions before Crossplane, which costs
 Crossplane a few failed dials while it is itself stopping. With eight core processes and two
 functions the plane has ten components (`COMPONENT_COUNT` = 8 + the functions) and the worst-case
-shutdown is 10 x `CP_SHUTDOWN_TIMEOUT` = 100 s; the supervisor's Railway warning says `100 is
-recommended ... worst case 10 components x CP_SHUTDOWN_TIMEOUT 10 s`. The live service's
+shutdown is 10 x `CONTROL_PLANE_SHUTDOWN_TIMEOUT` = 100 s; the supervisor's Railway warning says `100 is
+recommended ... worst case 10 components x CONTROL_PLANE_SHUTDOWN_TIMEOUT 10 s`. The live service's
 `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` was set to 100 for the deploy of 2026-12-05 (it was 70 since
 2026-11-26, 60 before), and that boot logged no drain warning
 ([runbook](../getting-started/deploy-to-railway.md)). A clean stop of
 the original five core processes took 7 s and a function stops at once; the stop time of the three
 new providers is not measured yet.
 
-**Memory.** Every name in `CP_FUNCTIONS` gets a 3% `GOMEMLIMIT` share (membership in the list,
-not a `function-` prefix, decides what a function is; `CP_GOMEMLIMIT_PCT_<NAME>` overrides one
+**Memory.** Every name in `CONTROL_PLANE_FUNCTIONS` gets a 3% `GOMEMLIMIT` share (membership in the list,
+not a `function-` prefix, decides what a function is; `CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME>` overrides one
 share), which brings the total to 94% with the default two on top of the eight core processes' 88%
 (the shares were re-cut for item 2; the table is under [Capacity](#capacity-etcd-quota-snapshots-and-memory)); four functions reach exactly 100% and a
 fifth fails the boot, since the shares would promise more than the container has. When the
 container's limit is known, a function whose share comes to under 64 MiB gets a boot warning that
-names `CP_GOMEMLIMIT_PCT_<NAME>` as the knob: a function idles at about 30 MiB RSS (34 MiB each on
+names `CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME>` as the knob: a function idles at about 30 MiB RSS (34 MiB each on
 the harness run of 2026-11-28; the per-process numbers are in the [2026-11-26
 report](../reports/2026-11-26.md) and the [2026-11-28 report](../reports/2026-11-28.md)), and a
 limit below twice that leaves its GC collecting continuously. A warning, not a failure: the
@@ -464,13 +464,13 @@ whose `providerConfigRef` defaults to `kind: ClusterProviderConfig, name: defaul
 therefore writes `ClusterProviderConfig/default` (`railway.m.crossplane.io/v1beta1`) beside the
 legacy `ProviderConfig/default`, from the same `railway-creds` Secret.
 
-**Adding a function.** Build its binary into the image under `CP_BIN_DIR` (the `functions-build`
+**Adding a function.** Build its binary into the image under `CONTROL_PLANE_BIN_DIR` (the `functions-build`
 stage clones a tag, checks that it resolves to the pinned commit and runs `go build`; pin the tag
 and the commit in the Dockerfile `ARG`s and the Makefile,
 check that its `go.mod` does not require a newer Go than the image's pin, because
 `GOTOOLCHAIN=local` refuses to download one, and check that its SDK still treats a failed metrics
 bind on :8080 as a no-op, because an SDK that made it fatal would break the start order above), add
-the name to `CP_FUNCTIONS`, and refer to it from
+the name to `CONTROL_PLANE_FUNCTIONS`, and refer to it from
 a Composition by that name. A listed name without an executable fails the boot with the two ways
 out named. Keep the count low: each function is a process with a port, a certificate, a GOMEMLIMIT
 share and 10 s of worst-case drain, and with the eight core processes at 88% of the memory, four
@@ -518,24 +518,24 @@ mode like this one: the same `terraform` 1.5.7 binary, the same CLI config (the 
 = ["*/*"]` covers both provider namespaces), with `terraform-provider-digitalocean` 2.79.0 placed
 in the same filesystem mirror under `digitalocean/digitalocean`, so `terraform init` resolves it
 offline. Each Upjet provider gets its own plugin cache and `TMPDIR` (`tf-digitalocean/`,
-`cache/tf-plugins-digitalocean/` under `CP_HOME`), so their terraform processes never share a
+`cache/tf-plugins-digitalocean/` under `CONTROL_PLANE_HOME`), so their terraform processes never share a
 workspace tree. The provider takes its `--terraform-version`, `--terraform-provider-source` and
 `--terraform-provider-version` from the `TERRAFORM_*` variables the supervisor sets for it, its
 metrics are moved from the default `:8080` (all interfaces, and Crossplane's port) to
-`127.0.0.1:CP_PROVIDER_DIGITALOCEAN_METRICS_PORT` (8091; the harness uses 18091; extra flags go in
-`CP_PROVIDER_DIGITALOCEAN_ARGS`), and `--certs-dir=""` keeps its webhook server from being
+`127.0.0.1:CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT` (8091; the harness uses 18091; extra flags go in
+`CONTROL_PLANE_PROVIDER_DIGITALOCEAN_ARGS`), and `--certs-dir=""` keeps its webhook server from being
 constructed (`start_provider_digitalocean`, step 8). The harness proves the mirror twice: `terraform
 mirror holds terraform-provider-digitalocean v2.79.0 (digitalocean/digitalocean)` and `terraform
 resolves the digitalocean/digitalocean mirror (offline install)`.
 
-**CRDs at boot.** Step 4 applies `CP_CRD_DIRS`, now four colon-separated directories (image
-defaults `crds/railway`, `crds/digitalocean`, `crds/kubernetes`, `crds/helm` under `CP_HOME`; each
+**CRDs at boot.** Step 4 applies `CONTROL_PLANE_CRD_DIRS`, now four colon-separated directories (image
+defaults `crds/railway`, `crds/digitalocean`, `crds/kubernetes`, `crds/helm` under `CONTROL_PLANE_HOME`; each
 is required, a missing one fails the boot naming the variable), with server-side apply because
 several of the CRDs are too large for the last-applied-configuration annotation. On this tree the
 boot applies 201 CRDs, 180 of them provider CRDs (23 Railway, 141 DigitalOcean, 9
 provider-kubernetes, 7 provider-helm), and the step is why the harness boot went from about 22 s to
 70 s on the first run of 2026-11-28 (59 s on the fix-round run the same day). With webhooks off
-(`CP_ENABLE_WEBHOOKS=false`, the default) the `spec.conversion` stanza is removed from each CRD on
+(`CONTROL_PLANE_ENABLE_WEBHOOKS=false`, the default) the `spec.conversion` stanza is removed from each CRD on
 the way to `kubectl` (the files on disk are untouched; `awk` drops the lines from the two-space
 `conversion:` key to the next key): provider-kubernetes ships `objects.kubernetes.crossplane.io`
 with `conversion: {strategy: Webhook, webhook: {clientConfig: {service: {path: /convert}}}}`, and a
@@ -549,7 +549,7 @@ in the provider groups (`railway`, `digitalocean`, `.kubernetes` and `.helm`, ea
 its `.m.` form; Crossplane's own groups are not matched) and fails the boot, naming the CRD, if any
 still reads `spec.conversion.strategy: Webhook` (`assert_no_conversion_webhooks`; the earlier
 file-count log line was only a count of what went in). The boot log then says `conversion strategy
-checked on 180 provider CRD(s): none routes conversions to a webhook`; with `CP_ENABLE_WEBHOOKS=true`
+checked on 180 provider CRD(s): none routes conversions to a webhook`; with `CONTROL_PLANE_ENABLE_WEBHOOKS=true`
 the files go in as shipped and nothing is asserted. The harness checks the count per group against
 `package/crds/` of each pinned clone (`all <n> digitalocean.crossplane.io CRDs present
 (provider-upjet-digitalocean package/crds)` and the `.m.` twin, for each of the three providers) and
@@ -559,7 +559,7 @@ core init` and are not touched.
 
 **Step 11, the plane's own API.** Last of the components, once every provider is up, the supervisor applies,
 with server-side apply so a reboot re-asserts the same objects, every file under
-`CP_COMPOSITIONS_DIR` (default `${CP_HOME}/compositions`, filled in the image from the repository's
+`CONTROL_PLANE_COMPOSITIONS_DIR` (default `${CONTROL_PLANE_HOME}/compositions`, filled in the image from the repository's
 `cluster/compositions/`; the harness points it at the checkout; set empty, the step is skipped and
 the boot log says so), then waits up to 120 s for each applied `CompositeResourceDefinition` to be
 `Established`. The step was 6b, before the providers and fatal, until the Phase 3 item 2 review: a
@@ -621,7 +621,7 @@ boot without the token warns and the provider starts anyway; every reconcile the
 ProviderConfig with valid credentials exists.
 
 **provider-kubernetes** (step 9) runs with its metrics and health probe on loopback
-(`CP_PROVIDER_KUBERNETES_METRICS_PORT` 8092, `CP_PROVIDER_KUBERNETES_HEALTH_PORT` 8093; harness 18092
+(`CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT` 8092, `CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT` 8093; harness 18092
 and 18093), `--certs-dir=""`, which its `main.go` documents as the way to run without the conversion
 webhook out of cluster, `--no-enable-watches` and `--sanitize-secrets`: since v1.4.0 the provider
 keeps an informer per `Object` in the target cluster by default, which this plane does not need and
@@ -638,7 +638,7 @@ controller-runtime starts the webhook server and fails without `tls.crt` and `tl
 `TLS_SERVER_CERTS_DIR`. The supervisor therefore mints it a serving certificate every boot from the
 cluster CA with EKU `serverAuth` only (the API server demands `clientAuth` of a client certificate, so
 it authenticates nothing), under the ephemeral `run/tls/provider-helm/`, and the webhook server binds
-`CP_PROVIDER_HELM_WEBHOOK_PORT` (9444 in the image, 19444 on the harness; kept off Crossplane's 9443)
+`CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT` (9444 in the image, 19444 on the harness; kept off Crossplane's 9443)
 on all interfaces, because the provider exposes no host option. Nothing routes to it: the conversion
 stanza is stripped from the CRDs and no Service points at it. That is a recorded limit, listed as
 `webhook :9444 (unused)` in the `control plane UP` banner, and the fix is an upstream `--certs-dir`
@@ -648,7 +648,7 @@ limit of provider-helm v1.5.0: no flag turns the webhook off; nothing routes to 
 `provider-upjet-digitalocean` and `provider-kubernetes` each must pass `<name> listens on loopback
 only`. And it creates a literal `/tmp/content-cache` (and `/tmp/ca-bundles`) at startup, which
 `TMPDIR` does not move, so the supervisor fails the boot with the fix named when `/tmp` is not
-writable; `HOME` is `CP_HOME` so helm's own cache and config land under the state the plane owns. Its
+writable; `HOME` is `CONTROL_PLANE_HOME` so helm's own cache and config land under the state the plane owns. Its
 `/readyz` includes the webhook server's `StartedChecker`, so passing it also proves the certificate
 was accepted.
 
@@ -970,14 +970,14 @@ only places it in the supervisor.
 
 **Step 12, last and optional.** After the Compositions (step 11), `start_dashboard` starts two
 processes through the same `start_bg` as every component, each with its own process group and its
-log under `CP_LOG_DIR`:
+log under `CONTROL_PLANE_LOG_DIR`:
 
 | Process | Command | Listens on |
 |---------|---------|------------|
-| `dashboard` | `CP_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CP_DASHBOARD_PORT}` and `--file`, plus, when `CP_DASHBOARD_PUBLIC` is `true`, `--public-listen ${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CP_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` (harness `127.0.0.1:18097`) behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
-| `dashboard-generator` | a bash loop that runs `CP_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CP_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CP_DASHBOARD_RUN_TIMEOUT` | nothing |
+| `dashboard` | `CONTROL_PLANE_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}` and `--file`, plus, when `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true`, `--public-listen ${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CONTROL_PLANE_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` (harness `127.0.0.1:18097`) behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
+| `dashboard-generator` | a bash loop that runs `CONTROL_PLANE_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CONTROL_PLANE_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT` | nothing |
 
-The page is `${CP_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
+The page is `${CONTROL_PLANE_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
 ephemeral run directory and never on the volume. The image gains `jq`, which the script needs; the
 supervisor itself still does not depend on it. GNU `timeout`, which bounds one run, comes with the
 coreutils the image already had.
@@ -991,7 +991,7 @@ coreutils the image already had.
   settings; a public listener setting that cannot be used costs the public listener alone.
 - **A death is not a teardown.** The supervise loop treats the two slots differently: where any
   other component's exit takes the container down, an exit of one of these two is a `WARNING` and
-  a restart in the same slot, after `CP_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
+  a restart in the same slot, after `CONTROL_PLANE_DASHBOARD_RESTART_DELAY`, a delay that doubles up to
   3600 s while the process keeps dying within ten minutes of its start. `dashboard_revive` runs
   on the 5 s supervise tick. On the tick that finds the death it kills the process group and the
   session of the dead process (`dashboard_sweep`; the session with `pkill`, when present; in the
@@ -1012,26 +1012,26 @@ the internal admin kubeconfig, because the script has to read Secrets.
 
 **A work directory the supervisor owns.** `XDG_RUNTIME_DIR` points the script's private directory
 at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:
-`/dev/shm/control-plane-dashboard.XXXXXXXX` on tmpfs, or `${CP_RUN_DIR}/dashboard/work` when
+`/dev/shm/control-plane-dashboard.XXXXXXXX` on tmpfs, or `${CONTROL_PLANE_RUN_DIR}/dashboard/work` when
 `/dev/shm` is not writable, with one log line that says so. A run that is killed cannot remove
 its own directory, so the loop and `dashboard_work_sweep` do it: the loop after every run, the
 supervisor when the generator is found dead, before its restart, and the whole directory at
-shutdown. A relative `CP_RUN_DIR` that would give a work directory the supervisor cannot clean
+shutdown. A relative `CONTROL_PLANE_RUN_DIR` that would give a work directory the supervisor cannot clean
 makes the dashboard unavailable, with a `WARNING`, not the plane.
 
 **One run under GNU `timeout`.** The loop runs the script as `timeout -k 10` with
-`CP_DASHBOARD_RUN_TIMEOUT`. `timeout` puts the run in a process group of its own, so the TERM the
+`CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT`. `timeout` puts the run in a process group of its own, so the TERM the
 supervisor sends to the generator's group at shutdown does not reach it: the loop traps TERM,
 passes it on to the run in flight and exits. At shutdown the supervisor also kills what is left of
 each dashboard process's group and session, so a run under `timeout` does not outlive it, and it
 logs one line when such a sweep stopped leftover processes.
 
-**The public listener, opt-in.** With `CP_DASHBOARD_PUBLIC` exactly `true` (any other value leaves
+**The public listener, opt-in.** With `CONTROL_PLANE_DASHBOARD_PUBLIC` exactly `true` (any other value leaves
 it off, said once with a `WARNING`), `start_dashboard` adds a second listener to the same server:
-`--public-listen ${CP_DASHBOARD_PUBLIC_BIND}:${CP_DASHBOARD_PUBLIC_PORT}`, `--public-host
-${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CP_RUN_DIR}/dashboard/dashboard.password`.
-`CP_DASHBOARD_PUBLIC_PORT` defaults to 8097 and is held to the same rules as `CP_DASHBOARD_PORT`,
-plus a clash with it; `CP_DASHBOARD_PUBLIC_BIND` defaults to `0.0.0.0` and accepts only `0.0.0.0`
+`--public-listen ${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}`, `--public-host
+${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CONTROL_PLANE_RUN_DIR}/dashboard/dashboard.password`.
+`CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` defaults to 8097 and is held to the same rules as `CONTROL_PLANE_DASHBOARD_PORT`,
+plus a clash with it; `CONTROL_PLANE_DASHBOARD_PUBLIC_BIND` defaults to `0.0.0.0` and accepts only `0.0.0.0`
 or `127.0.0.1` (`dashboard_public_problem` checks both). A bad public value, or a
 `RAILWAY_PUBLIC_DOMAIN` that is not a valid DNS name, turns off the public listener alone, with a
 `WARNING`; the loopback listener keeps serving. The server isolates the two the same way: a
@@ -1055,7 +1055,7 @@ the owner on 2026-12-07 and is not proven live; the operator page is
 [`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md): 21 checks plus 4
 that read the supervisor's log. In the order they run: checks 1 to 7 are the loopback endpoint as
 it stands; checks 8 to 14 the public listener, which the harness turns on with
-`CP_DASHBOARD_PUBLIC=true`, bound on `127.0.0.1:18097` (`CP_DASHBOARD_PUBLIC_BIND`) and behind a
+`CONTROL_PLANE_DASHBOARD_PUBLIC=true`, bound on `127.0.0.1:18097` (`CONTROL_PLANE_DASHBOARD_PUBLIC_BIND`) and behind a
 random 32-character password generated by each `up` (a mode 600 file under `.work/native/home`,
 removed by `down`); checks 15 to 21 the kill and restart path, the first of which kills the server
 and requires the supervisor, `provider-helm` and the API server to be unaffected, the other six,
@@ -1069,7 +1069,7 @@ What is and is not proven is listed once, under
 
 ## Capacity: etcd quota, snapshots and memory
 
-**etcd quota.** `--quota-backend-bytes` is `CP_ETCD_QUOTA_BYTES`. The default, `auto`, is half the
+**etcd quota.** `--quota-backend-bytes` is `CONTROL_PLANE_ETCD_QUOTA_BYTES`. The default, `auto`, is half the
 filesystem under the state root, at most 2 GiB (Phase 1 shipped etcd's 8 GiB maximum, larger than a
 small Railway volume; finding B5 of the [Phase 1 review](../reports/phase-1-review.md)); the other half is for
 the write-ahead log, a defrag copy and the snapshots. The quota is what makes etcd refuse writes,
@@ -1081,16 +1081,16 @@ plane's objects need. The quota, filesystem size and free space are logged at bo
 
 **Maintenance.** A pass defragments the database when it is fragmented (a quarter or more of the
 file, or over 100 MiB, is free inside it) and there is a copy's worth of free space, prunes the
-snapshot directory to `CP_ETCD_SNAPSHOT_KEEP - 1` files, then writes `etcdctl snapshot save` to
+snapshot directory to `CONTROL_PLANE_ETCD_SNAPSHOT_KEEP - 1` files, then writes `etcdctl snapshot save` to
 `state/snapshots/etcd-<UTC time>.db` (file 0600, directory 0700) unless free space is under twice
 the database size plus 64 MiB. It runs once after etcd answers and before the API server starts
 (nothing is writing, and the snapshot is the state as the previous run left it), then every
-`CP_ETCD_MAINTENANCE_INTERVAL` seconds (default 6 h, quantised to the 5 s supervise tick; 0
+`CONTROL_PLANE_ETCD_MAINTENANCE_INTERVAL` seconds (default 6 h, quantised to the 5 s supervise tick; 0
 disables it), and whenever the supervisor receives `SIGUSR1` (at most once a minute). After boot the
 pass is a background job, one at a time, so a slow or hung etcd never delays signal handling or the
 component-death check; a pass still running at shutdown is stopped first. The boot pass takes no new
 snapshot while one under an hour old exists, so a crash loop cannot rotate every good snapshot away.
-`CP_ETCD_SNAPSHOT_KEEP=0` takes none. The pass never fails the boot or the supervisor: every error is
+`CONTROL_PLANE_ETCD_SNAPSHOT_KEEP=0` takes none. The pass never fails the boot or the supervisor: every error is
 a logged warning and the next pass retries. In the harness the boot pass on a 91 MiB database took
 under a second; nothing larger has been measured.
 
@@ -1105,7 +1105,7 @@ stays raised for a human. On a running plane that is the whole recovery: delete 
 for the next poll. At boot, an etcd still alarmed after the pass stops the boot with the ways out,
 because live data then fills over 90% of the quota and nothing later in the boot can proceed without
 writes (booting on through the alarm was tried: `crossplane core init` fails five attempts later).
-The ways out are to raise `CP_ETCD_QUOTA_BYTES` (the volume permitting) and redeploy, after which
+The ways out are to raise `CONTROL_PLANE_ETCD_QUOTA_BYTES` (the volume permitting) and redeploy, after which
 the boot pass clears the alarm and objects can be deleted, or to restore an older snapshot. etcd's
 own `--auto-compaction-retention 1` would compact within the hour; the pass does not wait for it.
 
@@ -1113,7 +1113,7 @@ own `--auto-compaction-retention 1` would compact within the hour; the pass does
 are a rollback aid, not a backup: anything that takes the volume takes them, and any volume backup
 or export includes them (Secrets inside are secretbox ciphertext, everything else is plaintext).
 Copy them off the volume for a real backup. To restore: stop the service, move `state/etcd` aside,
-run, as the service user or followed by `chown -R` to `CP_RUN_UID` and `chmod 700`,
+run, as the service user or followed by `chown -R` to `CONTROL_PLANE_RUN_UID` and `chmod 700`,
 
 ```
 etcdutl snapshot restore state/snapshots/<file> --data-dir state/etcd --name control-plane \
@@ -1126,7 +1126,7 @@ volume still signs the running member's certificates). A restore rewinds the
 cluster: managed resources created after the snapshot vanish from the API while the Railway objects
 they created still exist, and Crossplane will not adopt them, so reconcile against Railway by hand. A
 snapshot taken before an encryption-key rotation holds Secrets under the old key: boot with that key
-as `CP_ENCRYPTION_KEY_PREVIOUS` and remove `state/ENCRYPTION` so they are re-encrypted. The restore
+as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` and remove `state/ENCRYPTION` so they are re-encrypted. The restore
 path is not exercised end to end yet; `etcdutl snapshot status` on every harness snapshot is.
 
 **Memory.** Every component is a Go process, and a container at its memory limit gets an OOM kill
@@ -1142,10 +1142,10 @@ each. For scale, the RSS of the running plane on the harness that day, idle with
 token, in MiB: etcd 123, kube-apiserver 910, kube-controller-manager 103, crossplane 127,
 provider-upjet-railway 59, provider-upjet-digitalocean 136, provider-kubernetes 62, provider-helm
 73, function-go-templating 34, function-auto-ready 34.
-`CP_GOMEMLIMIT_PCT_<NAME>` overrides one share, and the total must stay at or under 100. The limit comes from `CP_MEMORY_LIMIT_BYTES` or, when
+`CONTROL_PLANE_GOMEMLIMIT_PCT_<NAME>` overrides one share, and the total must stay at or under 100. The limit comes from `CONTROL_PLANE_MEMORY_LIMIT_BYTES` or, when
 that is unset, from the cgroup (`memory.max`, then the v1 file), which works where the container
-sees its own cgroup (Railway exposes it, cgroup v2, seen on the first deploy); where it does not, the boot warns and sets nothing, and `CP_MEMORY_LIMIT_BYTES`
-is the supported override. `CP_GOMEMLIMIT_ENABLED=false` turns it off. Three limits to be plain
+sees its own cgroup (Railway exposes it, cgroup v2, seen on the first deploy); where it does not, the boot warns and sets nothing, and `CONTROL_PLANE_MEMORY_LIMIT_BYTES`
+is the supported override. `CONTROL_PLANE_GOMEMLIMIT_ENABLED=false` turns it off. Three limits to be plain
 about. GOMEMLIMIT is a GC hint, not a cap: a component whose live heap exceeds its share collects
 harder (the runtime caps that work at half its CPU) and can still grow, so real OOM protection is the
 container limit. The terraform processes the two Upjet providers fork inherit their provider's

@@ -5,7 +5,7 @@
 #   hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE \
 #     up|verify|...
 #
-# KEYFILE holds CP_ENCRYPTION_KEY (openssl rand -base64 32), RAILWAY_TOKENFILE
+# KEYFILE holds CONTROL_PLANE_ENCRYPTION_KEY (openssl rand -base64 32), RAILWAY_TOKENFILE
 # holds RAILWAY_TOKEN and DIGITALOCEAN_TOKENFILE holds DIGITALOCEAN_TOKEN (the
 # documented fake tokens, fake_token-for-b4-test and fake_do_token-for-item2-test,
 # unless the run must reach Railway or DigitalOcean). All three files are
@@ -14,7 +14,7 @@
 # `verify` fails the run when a token appears on any process command line, so
 # an `RAILWAY_TOKEN=... hack/native-cluster.sh up` invocation defeats its own
 # check. Reading the files here keeps the values off every command line and
-# out of the shell history. Everything else (CP_*, RAILWAY_* simulation
+# out of the shell history. Everything else (CONTROL_PLANE_*, RAILWAY_* simulation
 # variables) passes through from the caller's environment unchanged.
 # ==============================================================================
 set -euo pipefail
@@ -23,7 +23,7 @@ keyfile="$1" railway_tokenfile="$2" digitalocean_tokenfile="$3"; shift 3
 [ -r "${keyfile}" ]                || { echo "cannot read key file ${keyfile}" >&2; exit 2; }
 [ -r "${railway_tokenfile}" ]      || { echo "cannot read Railway token file ${railway_tokenfile}" >&2; exit 2; }
 [ -r "${digitalocean_tokenfile}" ] || { echo "cannot read DigitalOcean token file ${digitalocean_tokenfile}" >&2; exit 2; }
-CP_ENCRYPTION_KEY="$(cat "${keyfile}")";                 export CP_ENCRYPTION_KEY
+CONTROL_PLANE_ENCRYPTION_KEY="$(cat "${keyfile}")";                 export CONTROL_PLANE_ENCRYPTION_KEY
 RAILWAY_TOKEN="$(cat "${railway_tokenfile}")";           export RAILWAY_TOKEN
 DIGITALOCEAN_TOKEN="$(cat "${digitalocean_tokenfile}")"; export DIGITALOCEAN_TOKEN
 exec "$(dirname "$0")/native-cluster.sh" "$@"

@@ -52,7 +52,7 @@ refuses to boot when nothing is mounted there.
 
 Neither change alters what the image does on Railway. One local difference: a plain `docker run`
 without `-v` used to get an anonymous Docker volume at the state root and now gets the container
-layer, which the persistence guard rejects, so pass `-v` or set `CP_REQUIRE_PERSISTENT=false` for a
+layer, which the persistence guard rejects, so pass `-v` or set `CONTROL_PLANE_REQUIRE_PERSISTENT=false` for a
 throwaway run.
 
 ## What the first build showed
@@ -80,7 +80,7 @@ snapshot has to contain the Dockerfile the `RAILWAY_DOCKERFILE_PATH` variable na
 - The composition functions (`function-go-templating`, `function-auto-ready`; see
   [Composition functions](control-plane.md#composition-functions)) are built from their GitHub tags
   in the `functions-build` stage, a plain `go build` at the root of each cloned module, and copied
-  beside the other binaries so the supervisor finds each `CP_FUNCTIONS` entry by name. Each tag pin
+  beside the other binaries so the supervisor finds each `CONTROL_PLANE_FUNCTIONS` entry by name. Each tag pin
   has a commit pin beside it (`FUNCTION_GO_TEMPLATING_COMMIT`, `FUNCTION_AUTO_READY_COMMIT`, the
   same values in the Makefile): a tag can be moved after the fact, the commit it resolved to when
   pinned cannot, so the stage and `hack/native-cluster.sh build` compare the clone's `HEAD` with
@@ -103,11 +103,11 @@ snapshot has to contain the Dockerfile the `RAILWAY_DOCKERFILE_PATH` variable na
   functions](control-plane.md#composition-functions)). The functions and the three providers add no
   `EXPOSE`; they listen on loopback only (ports 8091 to 8095 for the providers' metrics and health),
   and `EXPOSE 8080` remains Crossplane's metrics. The one exception, provider-helm's conversion
-  webhook on `CP_PROVIDER_HELM_WEBHOOK_PORT` (9444), binds all interfaces because its v1.5.0 binary
+  webhook on `CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT` (9444), binds all interfaces because its v1.5.0 binary
   offers no way to turn it off; nothing routes to it and the Dockerfile deliberately does not expose
   it (the comment above the `EXPOSE` line says so). The admin dashboard server listens on
   `127.0.0.1:8096` and gets no `EXPOSE` either, nor does its opt-in public listener on
-  `CP_DASHBOARD_PUBLIC_PORT` (8097 by default). A Railway domain targets a port inside the
+  `CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` (8097 by default). A Railway domain targets a port inside the
   container without an `EXPOSE`, and TLS ends at Railway's edge, so the container speaks HTTP
   behind it (see [The admin dashboard
   endpoint](control-plane.md#the-admin-dashboard-endpoint) and [Public

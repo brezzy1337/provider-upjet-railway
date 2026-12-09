@@ -32,7 +32,7 @@ Context (verify before relying on it):
 - Environment: codespace on Alpine, no Docker, no Node.js, `sudo` available. The native harness
   (`hack/native-cluster.sh build|up|verify|down|clean`, 48 PASS + 1 SKIP with the Railway proxy
   variables and a fake token such as `fake_token-for-b4-test`) is the only local test; pass
-  `CP_ENCRYPTION_KEY` and `RAILWAY_TOKEN` to it from files inside a script, never in the Bash
+  `CONTROL_PLANE_ENCRYPTION_KEY` and `RAILWAY_TOKEN` to it from files inside a script, never in the Bash
   command line, because its `verify` scans every process command line for the token. A cold start
   took 40 s on 2026-11-25 (recorded) and up to 55 s earlier the same day, a restart 25 s (both
   session observations, not in a report). The Railway build takes under 3 min cold, about 70 s warm;

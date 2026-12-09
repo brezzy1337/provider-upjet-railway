@@ -123,8 +123,8 @@ command line, pins move together), **instructions** (the change, narrowly), **fi
 
 Weak: "add the function to the supervisor". Strong (illustrative; the names are from the Phase 3
 functions spike): "In `cluster/images/control-plane/control-plane.sh` add `start_functions` after
-`start_crossplane`, starting `${CP_BIN_DIR}/function-go-templating` with `--address
-127.0.0.1:${CP_FUNCTION_PORT_BASE}` and `--tls-certs-dir`; done when `bash -n` passes and
+`start_crossplane`, starting `${CONTROL_PLANE_BIN_DIR}/function-go-templating` with `--address
+127.0.0.1:${CONTROL_PLANE_FUNCTION_PORT_BASE}` and `--tls-certs-dir`; done when `bash -n` passes and
 `hack/native-cluster.sh verify` reports the new `function-go-templating ... mTLS` check PASS".
 
 ### Guardrails

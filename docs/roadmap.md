@@ -57,13 +57,13 @@ the volume, volume ownership, secrets encryption and audit, token handling, etcd
 
 ### Phase 2: deploy to Railway. Done
 
-Service from the image, one volume mounted at `CP_STATE_DIR` (etcd data, PKI and `VERSION` stamp;
+Service from the image, one volume mounted at `CONTROL_PLANE_STATE_DIR` (etcd data, PKI and `VERSION` stamp;
 B1, done 2026-11-21 in PR #5; ownership of that volume handled by the image itself, B2, done
 2026-11-22 in PR #6; Secrets at rest, audit and credential lifetimes, B3, done 2026-11-22 in PR #7;
 the Railway token out of every component's environment, B4, done 2026-11-22 in PR #8, its character
 set widened 2026-11-25 after the first deploy refused a post-incident token; etcd quota,
 snapshots and GOMEMLIMIT, B5, done 2026-11-22 in PR #9; etcd client authentication, the B3 leftover,
-done 2026-11-22 in PR #10), TCP proxy on 6443, env vars for the Railway token, `CP_ENCRYPTION_KEY`
+done 2026-11-22 in PR #10), TCP proxy on 6443, env vars for the Railway token, `CONTROL_PLANE_ENCRYPTION_KEY`
 and API-server credential material. Nothing from the Phase 1 review blocks the first deploy any
 more; the procedure is [Deploy the control plane to Railway](getting-started/deploy-to-railway.md),
 and since PR #12 the service configures its own endpoint from Railway's variables. **Deployed
@@ -320,7 +320,7 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     second listener. That public listener came with
     [PR #38](https://github.com/brezzy1337/provider-upjet-railway/pull/38), merged as `cf50ed6` and
     deployed as `0f0ce77b` on 2026-12-08; the public URL is not enabled yet (no
-    `CP_DASHBOARD_PASSWORD` in the container) and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
+    `CONTROL_PLANE_DASHBOARD_PASSWORD` in the container) and not proven live; the loopback listener and the SSH port forward are unchanged. What is and is not
     proven is listed once, under
     [What is proven for the endpoint](platform/admin-dashboard.md#what-is-proven-for-the-endpoint).
     The full statement is on the

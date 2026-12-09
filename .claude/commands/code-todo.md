@@ -58,7 +58,7 @@ origin/main...HEAD`) instead of re-implementing.
    `cluster/` or `hack/` changed, read the diff of those files yourself first (the harness runs
    them), then run the native harness through `hack/native-cluster-from-files.sh <keyfile>
    <railway-tokenfile> <digitalocean-tokenfile> up` in the background (it exports
-   `CP_ENCRYPTION_KEY`, `RAILWAY_TOKEN` and `DIGITALOCEAN_TOKEN` from the three files, so no value
+   `CONTROL_PLANE_ENCRYPTION_KEY`, `RAILWAY_TOKEN` and `DIGITALOCEAN_TOKEN` from the three files, so no value
    is on a command line; use the documented fake tokens, `fake_token-for-b4-test` and
    `fake_do_token-for-item2-test`, unless the change needs a real cloud, since the opt-in round
    trips talk to the real APIs), then

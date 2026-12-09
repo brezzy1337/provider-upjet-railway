@@ -5,8 +5,8 @@
 # provider-kubernetes + provider-helm, supervised in one container, plus the
 # admin dashboard (hack/admin-dashboard.sh regenerated on a timer and served by
 # cmd/dashboard on the container's loopback, or with Basic auth on the opt-in
-# public listener when CP_DASHBOARD_PUBLIC is on and a Railway domain targets
-# CP_DASHBOARD_PUBLIC_PORT).
+# public listener when CONTROL_PLANE_DASHBOARD_PUBLIC is on and a Railway domain targets
+# CONTROL_PLANE_DASHBOARD_PUBLIC_PORT).
 #
 # FULLY SELF-CONTAINED. The build context is nothing but this git tree, and
 # every binary is compiled or fetched inside the image, so Railway (or any
@@ -273,8 +273,8 @@ ARG TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION
 # openssl: PKI bootstrap. curl: readiness probes. iproute2: address discovery.
 # coreutils: GNU base64/hostname semantics the supervisor relies on, and GNU
 # timeout (-k, own process group) for the deadline on one admin dashboard run
-# (CP_DASHBOARD_RUN_TIMEOUT).
-# su-exec: start as root to own the volume, then drop to CP_RUN_UID (see
+# (CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT).
+# su-exec: start as root to own the volume, then drop to CONTROL_PLANE_RUN_UID (see
 # control-plane.sh, Step -2).
 # jq: the admin dashboard script (admin-dashboard.sh) needs it; the supervisor
 # itself does not, and runs without the dashboard when jq is absent. The
@@ -303,8 +303,8 @@ COPY --from=tfprovider-digitalocean-build /out/ ${PLUGIN_DIR_DIGITALOCEAN}/
 
 # ---- binaries ---------------------------------------------------------------
 # Composition functions land beside the rest as function-go-templating and
-# function-auto-ready: the supervisor finds each CP_FUNCTIONS entry by name
-# under CP_BIN_DIR. The other providers land the same way, as
+# function-auto-ready: the supervisor finds each CONTROL_PLANE_FUNCTIONS entry by name
+# under CONTROL_PLANE_BIN_DIR. The other providers land the same way, as
 # provider-upjet-digitalocean, provider-kubernetes and provider-helm.
 COPY --from=fetch             /out/           /usr/local/bin/
 COPY --from=crossplane-build  /out/crossplane /usr/local/bin/crossplane
@@ -314,59 +314,59 @@ COPY --from=providers-build   /out/bin/       /usr/local/bin/
 COPY cluster/images/control-plane/control-plane.sh /usr/local/bin/control-plane.sh
 # The admin dashboard (control-plane.sh, start_dashboard): the web server and
 # the script that writes the page it serves. The supervisor finds them as
-# CP_BIN_DIR/dashboard and CP_BIN_DIR/admin-dashboard.sh.
+# CONTROL_PLANE_BIN_DIR/dashboard and CONTROL_PLANE_BIN_DIR/admin-dashboard.sh.
 COPY --from=provider-build    /out/dashboard  /usr/local/bin/dashboard
 COPY hack/admin-dashboard.sh                  /usr/local/bin/admin-dashboard.sh
 
 # ---- CRDs to install at boot ------------------------------------------------
-ENV CP_HOME=/var/lib/control-plane
-COPY package/crds/                             ${CP_HOME}/crds/railway/
-COPY --from=crossplane-build /out/crds/                 ${CP_HOME}/crds/crossplane/
-COPY --from=crossplane-build /out/webhookconfigurations/ ${CP_HOME}/crds/webhookconfigurations/
-COPY --from=providers-build  /out/crds/digitalocean/    ${CP_HOME}/crds/digitalocean/
-COPY --from=providers-build  /out/crds/kubernetes/      ${CP_HOME}/crds/kubernetes/
-COPY --from=providers-build  /out/crds/helm/            ${CP_HOME}/crds/helm/
+ENV CONTROL_PLANE_HOME=/var/lib/control-plane
+COPY package/crds/                             ${CONTROL_PLANE_HOME}/crds/railway/
+COPY --from=crossplane-build /out/crds/                 ${CONTROL_PLANE_HOME}/crds/crossplane/
+COPY --from=crossplane-build /out/webhookconfigurations/ ${CONTROL_PLANE_HOME}/crds/webhookconfigurations/
+COPY --from=providers-build  /out/crds/digitalocean/    ${CONTROL_PLANE_HOME}/crds/digitalocean/
+COPY --from=providers-build  /out/crds/kubernetes/      ${CONTROL_PLANE_HOME}/crds/kubernetes/
+COPY --from=providers-build  /out/crds/helm/            ${CONTROL_PLANE_HOME}/crds/helm/
 
 # ---- the plane's own XRDs and Compositions ----------------------------------
-# Applied by the supervisor at boot, after the CRDs (CP_COMPOSITIONS_DIR).
-COPY cluster/compositions/ ${CP_HOME}/compositions/
+# Applied by the supervisor at boot, after the CRDs (CONTROL_PLANE_COMPOSITIONS_DIR).
+COPY cluster/compositions/ ${CONTROL_PLANE_HOME}/compositions/
 
 # ---- writable state ---------------------------------------------------------
-# CP_STATE_DIR is the one persistent mount (etcd, PKI, VERSION); the why and
-# the guards are documented at CP_STATE_DIR in control-plane.sh. Mount the
-# platform volume exactly here. CP_REQUIRE_PERSISTENT makes a forgotten mount
+# CONTROL_PLANE_STATE_DIR is the one persistent mount (etcd, PKI, VERSION); the why and
+# the guards are documented at CONTROL_PLANE_STATE_DIR in control-plane.sh. Mount the
+# platform volume exactly here. CONTROL_PLANE_REQUIRE_PERSISTENT makes a forgotten mount
 # fail the boot. Starts as root by design; see Step -2 in control-plane.sh.
-ENV CP_STATE_DIR=${CP_HOME}/state
-ENV CP_REQUIRE_PERSISTENT=true
-ENV CP_RUN_UID=${USER_ID}
+ENV CONTROL_PLANE_STATE_DIR=${CONTROL_PLANE_HOME}/state
+ENV CONTROL_PLANE_REQUIRE_PERSISTENT=true
+ENV CONTROL_PLANE_RUN_UID=${USER_ID}
 # B3: the secrets encryption key must come from the platform's secret store,
 # and the static admin bearer token is off; client certificates only.
-ENV CP_REQUIRE_EXTERNAL_KEY=true
-ENV CP_ADMIN_TOKEN_ENABLED=false
-RUN mkdir -p ${CP_HOME}/log ${CP_HOME}/run ${CP_HOME}/cache ${CP_HOME}/tf ${CP_STATE_DIR} \
+ENV CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true
+ENV CONTROL_PLANE_ADMIN_TOKEN_ENABLED=false
+RUN mkdir -p ${CONTROL_PLANE_HOME}/log ${CONTROL_PLANE_HOME}/run ${CONTROL_PLANE_HOME}/cache ${CONTROL_PLANE_HOME}/tf ${CONTROL_PLANE_STATE_DIR} \
     && chmod +x /usr/local/bin/control-plane.sh /usr/local/bin/admin-dashboard.sh \
-    && chmod 700 ${CP_STATE_DIR} \
-    && chown -R ${USER_ID}:${USER_ID} ${CP_HOME} /terraform
+    && chmod 700 ${CONTROL_PLANE_STATE_DIR} \
+    && chown -R ${USER_ID}:${USER_ID} ${CONTROL_PLANE_HOME} /terraform
 
-# Deliberately no USER: control-plane.sh (Step -2) drops to CP_RUN_UID itself
+# Deliberately no USER: control-plane.sh (Step -2) drops to CONTROL_PLANE_RUN_UID itself
 # after taking ownership of the volume.
 
 # 6443 kube-apiserver (put a Railway *TCP* proxy in front: HTTP domains
 #      terminate TLS at the edge and this API server serves its own TLS).
 # 8080 crossplane core metrics, 8081 crossplane core health, 8090 provider metrics.
-# The composition functions (CP_FUNCTION_PORT_BASE, 9450 and up) listen on
+# The composition functions (CONTROL_PLANE_FUNCTION_PORT_BASE, 9450 and up) listen on
 # loopback only, for Crossplane core in this same container; not exposed.
 # Neither are the other providers' metrics and health ports (8091-8095 by
 # default: provider-upjet-digitalocean metrics, provider-kubernetes metrics and
 # health, provider-helm metrics and health), all bound to loopback. The one
-# exception is provider-helm's conversion webhook (CP_PROVIDER_HELM_WEBHOOK_PORT,
+# exception is provider-helm's conversion webhook (CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT,
 # 9444), which its v1.5.0 binary binds on all interfaces with no way to turn it
 # off; nothing routes to it and it is deliberately not exposed (control-plane.sh,
 # start_provider_helm).
-# The admin dashboard's loopback listener (CP_DASHBOARD_PORT, 8096) is
+# The admin dashboard's loopback listener (CONTROL_PLANE_DASHBOARD_PORT, 8096) is
 # deliberately not exposed either: it listens on 127.0.0.1 only and is reached
 # through a port forward into the container. Its optional public listener
-# (CP_DASHBOARD_PUBLIC=true, CP_DASHBOARD_PUBLIC_PORT 8097) needs no EXPOSE
+# (CONTROL_PLANE_DASHBOARD_PUBLIC=true, CONTROL_PLANE_DASHBOARD_PUBLIC_PORT 8097) needs no EXPOSE
 # line: a Railway domain targets a port inside the container and terminates
 # TLS at its edge, which is why that listener serves plain HTTP behind it.
 EXPOSE 6443 8080 8081 8090
