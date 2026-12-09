@@ -70,10 +70,14 @@ and since PR #12 the service configures its own endpoint from Railway's variable
 2026-11-25 and the `Project` smoke test passed over the internet**, which was the exit criterion; the
 day needed two fixes, the Dockerfile for Railway's validator (PR #13) and the B4 token character set
 for Railway's post-incident tokens (PR #14). Details in the [2026-11-25 report](reports/2026-11-25.md).
-Still open from this phase: connecting the service to the GitHub repository instead of uploading
-the tree (the procedure, with Wait for CI and watch paths, is in
-[Later deploys](getting-started/deploy-to-railway.md#later-deploys) since 2026-12-09; the
-connection itself is not made yet), and revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
+The service was connected to the GitHub repository on 2026-12-09 (deployment `098e8aa2` of `main`;
+procedure in [Later deploys](getting-started/deploy-to-railway.md#later-deploys), where Wait for
+CI and the watch paths are still the owner's to set). **Old setting names:** every `CP_` setting
+became `CONTROL_PLANE_` on 2026-12-09 and the supervisor still reads the old spelling
+([Setting names](getting-started/deploy-to-railway.md#setting-names-control_plane_-formerly-cp_));
+remove that fallback, and the harness's deliberate use of `CP_DASHBOARD_SCRIPT` with its check, once
+the live service's four `CP_` variables are renamed and one deploy has booted without a `NOTE`
+line. Still open from this phase: revisiting Railway's Infrastructure as Code once its reference covers the TCP proxy
 and the Dockerfile path. Publishing the deploy as a Railway template is **deferred until Phase 3 is
 built and tested** (decided 2026-11-25): a template named for Kubernetes clusters must deliver them,
 and the series will be one template per platform, the first being the Railway-provider-only plane. Consider

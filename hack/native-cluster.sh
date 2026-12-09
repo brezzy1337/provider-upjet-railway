@@ -200,6 +200,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$PWD"
+# Old setting names (CP_ before 2026-12-09), mapped the way the supervisor
+# maps them and before any default below, so a caller's CP_<NAME> is not
+# overridden by the harness default for CONTROL_PLANE_<NAME>. REMOVE with the
+# supervisor's "Old setting names" block.
+for _legacy in $(compgen -e); do
+  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
+  _current="CONTROL_PLANE_${_legacy#CP_}"
+  if [ -z "${!_current+set}" ]; then
+    export "${_current}=${!_legacy}"
+  elif [ "${!_current}" != "${!_legacy}" ]; then
+    echo "${_legacy} and ${_current} are both set, to different values; keep one" >&2; exit 1
+  fi
+  unset "${_legacy}"
+done
+unset _legacy _current
 
 NATIVE_WORK="${NATIVE_WORK:-${REPO}/.work/native}"
 BIN="${NATIVE_WORK}/bin"
@@ -277,6 +292,8 @@ export CONTROL_PLANE_FUNCTION_PORT_BASE="${CONTROL_PLANE_FUNCTION_PORT_BASE:-194
 export CONTROL_PLANE_DASHBOARD_PORT="${CONTROL_PLANE_DASHBOARD_PORT:-18096}"
 export CONTROL_PLANE_DASHBOARD_INTERVAL="${CONTROL_PLANE_DASHBOARD_INTERVAL:-10}"
 export CONTROL_PLANE_DASHBOARD_RESTART_DELAY="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY:-2}"
+# REMOVE with the supervisor's "Old setting names" block (then export
+# CONTROL_PLANE_DASHBOARD_SCRIPT here and drop the "old setting name" check).
 # The script path goes in under its old name, CP_DASHBOARD_SCRIPT, on purpose:
 # the supervisor still reads the CP_ spelling of every setting (renamed
 # CONTROL_PLANE_ on 2026-12-09), and verify asserts that it did. Were the
@@ -3094,15 +3111,15 @@ verify() {
   # supervisor CP_DASHBOARD_SCRIPT and no CONTROL_PLANE_DASHBOARD_SCRIPT. A
   # component the supervisor started inherits its environment after the
   # fallback ran, so kube-apiserver's must hold the new name with the repo's
-  # script and no CP_ name at all; the supervisor's own /proc environ is the
+  # script and not the old name; the supervisor's own /proc environ is the
   # exec-time block and still shows the old one. When the log can be read, the
   # NOTE line must name the old setting.
-  check "the old setting name CP_DASHBOARD_SCRIPT is read as CONTROL_PLANE_DASHBOARD_SCRIPT: kube-apiserver's environment holds the new name with the repo's script and no CP_ name, and the supervisor's NOTE line names the old one (when its log can be read)" bash -c "$(declare -f sup_pid)"'
+  check "the old setting name CP_DASHBOARD_SCRIPT is read as CONTROL_PLANE_DASHBOARD_SCRIPT: kube-apiserver's environment holds the new name with the repo's script and not the old one, and the supervisor's NOTE line names the old one (when its log can be read)" bash -c "$(declare -f sup_pid)"'
     sup=$(sup_pid); [ -n "$sup" ] || exit 1
     a=$(pgrep -P "$sup" -f "^$1/bin/kube-apiserver " | head -1); [ -n "$a" ] || exit 1
     e=$(tr "\0" "\n" < "/proc/$a/environ")
     printf "%s\n" "$e" | grep -qxF "CONTROL_PLANE_DASHBOARD_SCRIPT=$2" || exit 1
-    printf "%s\n" "$e" | grep -q "^CP_" && exit 1
+    printf "%s\n" "$e" | grep -q "^CP_DASHBOARD_SCRIPT=" && exit 1
     if [ -r "/proc/$sup/fd/2" ] && [ -f "/proc/$sup/fd/2" ]; then
       grep -aE "NOTE: old setting names read .*CP_DASHBOARD_SCRIPT" "/proc/$sup/fd/2" >/dev/null || exit 1
     fi

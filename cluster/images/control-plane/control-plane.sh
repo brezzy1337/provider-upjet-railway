@@ -54,27 +54,31 @@ umask 077
 # they were CP_<NAME>, and that spelling is still read: a CP_<NAME> in the
 # environment fills CONTROL_PLANE_<NAME> when that is not set (set and empty
 # counts as set), and is then removed from the environment, secrets included.
-# When both are set and differ, CONTROL_PLANE_<NAME> wins: the image presets
-# some of them (ENV in the Dockerfile), so an old-name override of one of those
-# is ignored. main() logs the names involved, never a value. The lists travel
-# in the environment because the root start re-executes this script, and the
-# second run no longer sees the old names.
+# When both are set and differ, the boot fails naming both: the image presets
+# some settings (ENV in the Dockerfile), so a silent rule would drop an
+# old-name override of one of those. main() logs the names involved, never a
+# value. The lists travel in the environment because the root start
+# re-executes this script, and the second run no longer sees the old names.
+# They are internal: the supervisor validates them before use.
+# REMOVE this block, and the harness's deliberate CP_DASHBOARD_SCRIPT with its
+# check (hack/native-cluster.sh, "old setting name"), once the live service's
+# variables are renamed (docs/roadmap.md, "Old setting names").
 # ------------------------------------------------------------------------------
 CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:-}"
 CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:-}"
-for legacy_name in $(compgen -e); do
-  case "${legacy_name}" in CP_?*) ;; *) continue ;; esac
-  [[ "${legacy_name}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
-  current_name="CONTROL_PLANE_${legacy_name#CP_}"
-  if [ -z "${!current_name+set}" ]; then
-    export "${current_name}=${!legacy_name}"
-    CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:+${CONTROL_PLANE_LEGACY_NAMES} }${legacy_name}"
-  elif [ "${!current_name}" != "${!legacy_name}" ]; then
-    CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:+${CONTROL_PLANE_LEGACY_IGNORED} }${legacy_name}"
+for _legacy in $(compgen -e); do
+  case "${_legacy}" in CP_?*) ;; *) continue ;; esac
+  [[ "${_legacy}" =~ ^CP_[A-Z0-9_]+$ ]] || continue
+  _current="CONTROL_PLANE_${_legacy#CP_}"
+  if [ -z "${!_current+set}" ]; then
+    export "${_current}=${!_legacy}"
+    CONTROL_PLANE_LEGACY_NAMES="${CONTROL_PLANE_LEGACY_NAMES:+${CONTROL_PLANE_LEGACY_NAMES} }${_legacy}"
+  elif [ "${!_current}" != "${!_legacy}" ]; then
+    CONTROL_PLANE_LEGACY_IGNORED="${CONTROL_PLANE_LEGACY_IGNORED:+${CONTROL_PLANE_LEGACY_IGNORED} }${_legacy}"
   fi
-  unset "${legacy_name}"
+  unset "${_legacy}"
 done
-unset legacy_name current_name
+unset _legacy _current
 export CONTROL_PLANE_LEGACY_NAMES CONTROL_PLANE_LEGACY_IGNORED
 
 # ------------------------------------------------------------------------------
@@ -3073,13 +3077,19 @@ start_provider_helm() {
 # Boot
 # ------------------------------------------------------------------------------
 main() {
+  # Names only, never values (see "Old setting names" at the top). The lists
+  # come from the environment, so they are checked to hold setting names only.
+  local _list
+  for _list in "${CONTROL_PLANE_LEGACY_NAMES}" "${CONTROL_PLANE_LEGACY_IGNORED}"; do
+    [[ "${_list}" =~ ^(CP_[A-Z0-9_]+( CP_[A-Z0-9_]+)*)?$ ]] \
+      || fail "CONTROL_PLANE_LEGACY_NAMES and CONTROL_PLANE_LEGACY_IGNORED are internal; unset them"
+  done
+  if [ -n "${CONTROL_PLANE_LEGACY_IGNORED}" ]; then
+    fail "set under both names with different values: ${CONTROL_PLANE_LEGACY_IGNORED} (old CP_ spelling) and the same names with CONTROL_PLANE_ (which the image may preset); keep one name"
+  fi
   drop_privileges_if_root "$@"
-  # Names only, never values (see "Old setting names" at the top).
   if [ -n "${CONTROL_PLANE_LEGACY_NAMES}" ]; then
     log "NOTE: old setting names read (rename each CP_ to CONTROL_PLANE_, same value): ${CONTROL_PLANE_LEGACY_NAMES}"
-  fi
-  if [ -n "${CONTROL_PLANE_LEGACY_IGNORED}" ]; then
-    log "WARNING: ignored, because the CONTROL_PLANE_ name is also set to another value (the image presets some): ${CONTROL_PLANE_LEGACY_IGNORED}"
   fi
   # Both provider tokens leave the environment before anything is started
   # (B4). They reached this process by inheritance across the su-exec re-exec

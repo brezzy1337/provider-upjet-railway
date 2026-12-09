@@ -28,15 +28,15 @@ Every setting of the image is named `CONTROL_PLANE_<NAME>` since 2026-12-09; bef
 `CP_<NAME>`. The old spelling is still read: at boot, a `CP_<NAME>` fills `CONTROL_PLANE_<NAME>`
 when that is not set, is removed from the environment (secrets included), and the supervisor logs
 one `NOTE` listing the old names it read, never a value. When both names are set to different
-values, the `CONTROL_PLANE_` one wins and a `WARNING` names the ignored old one: the image presets
-some settings (`CONTROL_PLANE_STATE_DIR`, `CONTROL_PLANE_RUN_UID`,
+values, the boot fails and names them: the image presets some settings (`CONTROL_PLANE_STATE_DIR`, `CONTROL_PLANE_RUN_UID`,
 `CONTROL_PLANE_REQUIRE_PERSISTENT`, `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY`,
-`CONTROL_PLANE_ADMIN_TOKEN_ENABLED`, `CONTROL_PLANE_HOME`), so an old-name override of one of
-those no longer takes effect.
+`CONTROL_PLANE_ADMIN_TOKEN_ENABLED`, `CONTROL_PLANE_HOME`), and a quiet rule would drop an
+old-name override of one of those. Set to the same value, the two names are fine. The fallback
+goes once the live service is renamed (see the [roadmap](../roadmap.md)).
 
 To rename a variable on a running service without a boot that lacks it: add the new name with the
 same value, redeploy, check that the boot log no longer names it in the `NOTE` line, then delete
-the old name (deleting it does not redeploy). A sealed variable cannot be read back, so
+the old name (deleting it does not redeploy, **to confirm**). A sealed variable cannot be read back, so
 `CONTROL_PLANE_ENCRYPTION_KEY` is entered again from the backup made at the first deploy; a
 different value is not a rename but a new key, and leaves every Secret in etcd unreadable.
 
