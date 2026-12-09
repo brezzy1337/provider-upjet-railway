@@ -1,6 +1,7 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-08 (the public URL runbook: seal `CP_DASHBOARD_PASSWORD`, the fourth and
+_Last updated 2026-12-09 (Later deploys rewritten around the GitHub connection, Wait for CI and
+watch paths); before that 2026-12-08 (the public URL runbook: seal `CP_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
 that 2026-12-07 (`main` `99fd1a2` deployed, with the admin dashboard endpoint, the SSH
 path to its page run, and the public URL added to the runbook); before that 2026-12-06 (the section on reaching the admin dashboard
@@ -159,12 +160,56 @@ That is the Phase 2 exit criterion. Record the result in the day's report.
 
 ## Later deploys
 
-Connect the service to the repository so pushes to `main` deploy, instead of uploading the tree:
+Later deploys come from GitHub: once the service is connected to this repository, every merge to
+`main` that changes a watched path (step 3) is built and deployed, and nobody runs `railway up`. Until it is
+connected, a merge deploys nothing, and the dashboard's Redeploy rebuilds the code of the last
+upload, not `main` (seen on 2026-12-08, when PR #38 was merged but the running image was still the
+previous day's until a `railway up` deployed it as `0f0ce77b`;
+[2026-12-08 report](../reports/2026-12-08.md#session-2-2026-12-08-merge-and-deploy-of-pr-38)).
 
-```bash
-railway service source connect --service control-plane --repo brezzy1337/provider-upjet-railway
---branch main
-```
+1. **Connect the repository** (once). In the dashboard, the service's Settings, Source, Connect
+   Repo, branch `main`; or with the CLI:
+
+   ```bash
+   railway service source connect --service control-plane \
+     --repo brezzy1337/provider-upjet-railway --branch main
+   ```
+
+   At least one project member needs a GitHub account connected to Railway with contributor
+   access to the repository. Expect the connection to start a deploy of `main` at once: a short
+   outage of the plane, as with any redeploy.
+2. **Turn on Wait for CI** (Settings, next to the branch). Railway then holds each deployment in
+   `WAITING` until every GitHub Actions workflow on the commit has finished, and skips it if one
+   fails; the repository's `ci.yml` runs on push to `main`, which the setting requires. After a
+   skipped deploy (a flaky job, say), re-run the workflow until it is green, then deploy the
+   commit from the dashboard.
+3. **Set the watch paths** (Settings, Build, Watch Paths), so a merge that changes only docs or
+   pipeline configuration does not restart the plane. The image is built from the whole
+   repository (`COPY . .`), so the list watches everything and excludes what never reaches it:
+
+   ```gitignore
+   **
+   !/docs/**
+   !/*.md
+   !/.github/**
+   !/.claude/**
+   ```
+
+   If the Dockerfile ever starts reading an excluded path (a `COPY` or a `go:embed` of a top-level
+   Markdown file, say), change the watch paths with it, or a merge that changes that file will not
+   deploy.
+
+The build settings stay where the first deploy put them: the root directory `/` and the service
+variable `RAILWAY_DOCKERFILE_PATH`. No `railway.toml` is used. Railway's Config as Code
+(`railway.toml`, `railway.json`) is deprecated and stops being read on 2027-01-01, and new services
+cannot opt into it; its replacement, Infrastructure as Code (`.railway/railway.ts`, with Go in
+beta), describes the whole project, including the volume and the TCP proxy, and an apply deletes
+what the file omits, so adopting it is a separate decision
+([Railway: Config as Code](https://docs.railway.com/reference/config-as-code),
+[Infrastructure as Code](https://docs.railway.com/infrastructure-as-code)).
+
+`railway up` still works on a connected service, for a branch that is not merged yet: it deploys
+the local tree once, and the next merge to `main` replaces it.
 
 A redeploy keeps the volume, so the cluster identity and data survive (B1); the supervisor's
 `VERSION` stamp refuses an older image on newer state. Railway stops the old container before it
