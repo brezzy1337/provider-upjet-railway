@@ -28,7 +28,9 @@ domain is a routing decision for the central thread. Make edits with the Edit an
 What your shell is. A hook (`.claude/hooks/agent-bash-guard.sh`) checks every Bash call against
 the commands listed in this file's `tools` and refuses the rest: the Go build, test, vet and lint,
 `make generate`, `bash -n` on the three shell scripts, read-only `git`, and
-`hack/native-cluster.sh verify` against a plane the central thread has started. One plain command
+`hack/native-cluster.sh verify` against a plane the central thread has started (the harness
+`build`, `up` and `down` stay with the central thread, which holds the secret files: owner
+decision, 2026-12-10). One plain command
 per call: no `;`, `&&`, `|`, redirection, `$(...)`, background job or `VAR=x` prefix. Options are
 accepted from a short list per command (for example `-run`, `-count`, `-v`, `-race`, `-tags`,
 `-timeout` on `go test`; `--stat`, `--name-only` on `git diff`); options that write a file or run

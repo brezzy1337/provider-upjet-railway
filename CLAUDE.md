@@ -144,6 +144,9 @@ functions spike): "In `cluster/images/control-plane/control-plane.sh` add `start
   agent file; CI runs it (the `agent-guard` job) and the central thread runs it by hand whenever
   `.claude/` changed. A command or option an agent turns out to need is added by the central
   thread after a human says so, never worked around.
+- `.claude/settings.json` denies `git push --force`, `git push -f` and `gh repo delete` for every
+  session, the central thread included, as a backstop: nothing in this workflow uses them. The
+  rules match the start of a command, so they back up the ask rule on `git push`, not replace it.
 - `CLAUDE_CODE_SUBAGENT_MODEL` may route focused slices to a lighter model; a per-agent `model`
   field overrides it.
 
