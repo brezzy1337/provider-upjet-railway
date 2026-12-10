@@ -2,6 +2,12 @@
 name: consistency-reviewer
 description: Read-only review lens for standards compliance against this repository's own conventions: golangci-lint config, Upjet layout, generated-vs-hand-written boundaries, script and docs style. Use in the /ship review stage.
 tools: Read, Grep, Glob, Bash(git diff:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" consistency-reviewer"
 model: haiku
 ---
 

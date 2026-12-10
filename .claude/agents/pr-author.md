@@ -2,6 +2,12 @@
 name: pr-author
 description: Drafts a pull request title and body from the current branch's diff against main (what changed, why, how to verify, linked issues). Does not push, create, or merge. Use in the /ship pipeline before opening a PR.
 tools: Read, Grep, Glob, Bash(git diff:*), Bash(git log:*), Bash(git status:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" pr-author"
 model: sonnet
 ---
 

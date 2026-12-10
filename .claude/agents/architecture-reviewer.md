@@ -2,6 +2,12 @@
 name: architecture-reviewer
 description: Read-only review lens for architecture and design in a diff: Upjet configuration choices, controller and client boundaries, error handling, testability, and fit with the control-plane design. The senior-engineer perspective in the /ship review stage.
 tools: Read, Grep, Glob, Bash(git diff:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" architecture-reviewer"
 model: sonnet
 ---
 
