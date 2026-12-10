@@ -265,6 +265,13 @@ CONTROL_PLANE_DASHBOARD_RESTART_DELAY="${CONTROL_PLANE_DASHBOARD_RESTART_DELAY:-
 # unavailable.
 CONTROL_PLANE_DASHBOARD_BIN="${CONTROL_PLANE_DASHBOARD_BIN:-${CONTROL_PLANE_BIN_DIR}/dashboard}"
 CONTROL_PLANE_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${CONTROL_PLANE_BIN_DIR}/admin-dashboard.sh}"
+# The Group (certificate O) of the generator's read-only identity: the O of the
+# dashboard-reader client certificate and the subject of the ClusterRoleBinding
+# (dashboard_rbac_apply). Not a setting, on purpose: the KubernetesCluster
+# Composition (cluster/compositions/kubernetescluster/composition-digitalocean.yaml)
+# repeats the name literally in its RoleBinding, so a change here must change
+# it there too.
+DASHBOARD_READER_GROUP="control-plane:dashboard-readers"
 
 # Every port the plane itself listens on, by variable name: what the function
 # port range below and the dashboard port (dashboard_config_problem) must stay
@@ -861,7 +868,7 @@ bootstrap_pki() {
   issue_client_cert admin              "control-plane-admin"            "system:masters" "${CONTROL_PLANE_CLIENT_CERT_DAYS}"
   issue_client_cert admin-internal     "control-plane-internal"         "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
   issue_client_cert controller-manager "system:kube-controller-manager" "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
-  issue_client_cert dashboard-reader   "control-plane-dashboard-reader" "control-plane:dashboard-readers" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
+  issue_client_cert dashboard-reader   "control-plane-dashboard-reader" "${DASHBOARD_READER_GROUP}" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
 
   # ---- static bearer token --------------------------------------------------
   # Convenient for clients that cannot carry a client certificate. NEVER
@@ -2592,9 +2599,15 @@ dashboard_public_host_valid() {
 # boot with --force-conflicts, so a rule added by hand is overwritten (rules
 # is an atomic list) and the role is exactly this one. Nothing here grants
 # Secrets: the per-cluster Roles of the KubernetesCluster Composition do that,
-# by name. The request timeout keeps a stuck API server from holding up the
-# UP banner. kubectl's diagnostics go to the log; the manifest holds no secret.
+# by name. The apply is tried 3 times, 5 s apart, so an API server that is
+# briefly unready right after the boot (an aggregated API still coming up, a
+# transient refusal) does not cost the dashboard for the container's lifetime;
+# each attempt keeps the 30 s request timeout, so a stuck API server holds up
+# the UP banner by at most about 100 s. kubectl's diagnostics go to the log;
+# the manifest holds no secret. The heredoc is unquoted for
+# DASHBOARD_READER_GROUP alone: nothing else in it contains $, ` or \.
 dashboard_rbac_apply() {
+  local manifest attempt attempts=3 delay=5
   rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
   if ! { write_kubeconfig "${KUBECONFIG_DASHBOARD}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" dashboard-reader \
          && [ -s "${KUBECONFIG_DASHBOARD}" ]; } 2>/dev/null; then
@@ -2602,7 +2615,7 @@ dashboard_rbac_apply() {
     log "WARNING: admin dashboard: the read-only kubeconfig ${KUBECONFIG_DASHBOARD} could not be written from ${CONTROL_PLANE_PKI_DIR}/dashboard-reader.{crt,key} by uid $(id -u); check CONTROL_PLANE_HOME and the PKI dir"
     return 1
   fi
-  if ! kc apply --server-side --force-conflicts --request-timeout=30s -f - >/dev/null <<'EOF'
+  manifest="$(cat <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -2630,13 +2643,20 @@ roleRef:
 subjects:
 - apiGroup: rbac.authorization.k8s.io
   kind: Group
-  name: control-plane:dashboard-readers
+  name: ${DASHBOARD_READER_GROUP}
 EOF
-  then
-    log "WARNING: admin dashboard: ClusterRole/ClusterRoleBinding control-plane-dashboard-reader could not be applied (kubectl's diagnostics above); the generator never falls back to the admin kubeconfig"
-    return 1
-  fi
-  return 0
+)"
+  for attempt in $(seq 1 "${attempts}"); do
+    if kc apply --server-side --force-conflicts --request-timeout=30s -f - >/dev/null <<<"${manifest}"; then
+      return 0
+    fi
+    log "admin dashboard: applying ClusterRole/ClusterRoleBinding control-plane-dashboard-reader failed (attempt ${attempt} of ${attempts}; kubectl's diagnostics above)"
+    [ "${attempt}" -lt "${attempts}" ] && sleep "${delay}"
+  done
+  # No fallback: without its own RBAC the generator does not run at all, never
+  # as admin-internal.
+  log "WARNING: admin dashboard: ClusterRole/ClusterRoleBinding control-plane-dashboard-reader could not be applied after ${attempts} attempts (kubectl's diagnostics above); the generator never falls back to the admin kubeconfig"
+  return 1
 }
 
 start_dashboard() {

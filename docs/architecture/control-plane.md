@@ -975,7 +975,7 @@ log under `CONTROL_PLANE_LOG_DIR`:
 | Process | Command | Listens on |
 |---------|---------|------------|
 | `dashboard` | `CONTROL_PLANE_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}` and `--file`, plus, when `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true`, `--public-listen ${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CONTROL_PLANE_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` (harness `127.0.0.1:18097`) behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
-| `dashboard-generator` | a bash loop that runs `CONTROL_PLANE_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CONTROL_PLANE_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT` | nothing |
+| `dashboard-generator` | a bash loop that runs `CONTROL_PLANE_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CONTROL_PLANE_DASHBOARD_INTERVAL` seconds with the read-only `kubeconfig-dashboard` (group `control-plane:dashboard-readers`, since 2026-12-09), each run bounded by `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT` | nothing |
 
 The page is `${CONTROL_PLANE_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
 ephemeral run directory and never on the volume. The image gains `jq`, which the script needs; the

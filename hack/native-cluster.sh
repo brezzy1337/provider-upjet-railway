@@ -357,13 +357,24 @@ sup_pid() { pgrep -f '^bash [^ ]*cluster/images/control-plane/control-plane\.sh$
 # job before it execs) carry the same command line and are listed too: `down`
 # wants them, and verify takes the one whose parent is the supervisor
 # (dashboard_generator_pid).
+# With the argument `any` (what `down` passes) the sixth argument may also be
+# the internal admin kubeconfig (${HOME_DIR}/kubeconfig): an older supervisor
+# started the generator with that one, and `down` must stop such a leftover
+# too, or it goes on running against a plane that is gone and `clean` removes
+# state under it. Without the argument only the read-only kubeconfig matches,
+# so verify never takes an admin-kubeconfig generator for the supervisor's
+# (dashboard_generator_identity_ok fails on one by its own scan).
 dashboard_generator_pids() {
-  local f p
+  local f p kc
   local -a a
   for f in /proc/[0-9]*/cmdline; do
     a=()
     mapfile -d '' -t a 2>/dev/null <"$f" || continue
-    [ "${a[3]:-}" = dashboard-generator ] && [ "${a[5]:-}" = "${HOME_DIR}/kubeconfig-dashboard" ] || continue
+    [ "${a[3]:-}" = dashboard-generator ] || continue
+    kc="${a[5]:-}"
+    if [ "$kc" != "${HOME_DIR}/kubeconfig-dashboard" ]; then
+      [ "${1:-}" = any ] && [ "$kc" = "${HOME_DIR}/kubeconfig" ] || continue
+    fi
     p="${f#/proc/}"; printf '%s\n' "${p%/cmdline}"
   done
 }
@@ -395,9 +406,12 @@ dashboard_generator_workdir() {
 # generator's group nor the $BIN pattern reaches these two (the script's
 # kubectl children are under $BIN, its jq is not); `down` needs them when the
 # generator died without passing its TERM on. Exact arguments again; the run
-# verify makes by hand writes another --output and is not matched.
+# verify makes by hand writes another --output and is not matched. With the
+# argument `any` (from `down`) a run with `--kubeconfig ${HOME_DIR}/kubeconfig`
+# matches too: that is how the generator of an older supervisor ran it
+# (dashboard_generator_pids says why `down` wants those).
 dashboard_run_pids() {
-  local f p i kc out
+  local f p i kc out v
   local -a a
   local page="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/dashboard/index.html"
   for f in /proc/[0-9]*/cmdline; do
@@ -405,7 +419,11 @@ dashboard_run_pids() {
     mapfile -d '' -t a 2>/dev/null <"$f" || continue
     kc=0; out=0
     for i in "${!a[@]}"; do
-      if [ "${a[$i]}" = --kubeconfig ] && [ "${a[$((i+1))]:-}" = "${HOME_DIR}/kubeconfig-dashboard" ]; then kc=1; fi
+      if [ "${a[$i]}" = --kubeconfig ]; then
+        v="${a[$((i+1))]:-}"
+        if [ "$v" = "${HOME_DIR}/kubeconfig-dashboard" ]; then kc=1; fi
+        if [ "${1:-}" = any ] && [ "$v" = "${HOME_DIR}/kubeconfig" ]; then kc=1; fi
+      fi
       if [ "${a[$i]}" = --output ] && [ "${a[$((i+1))]:-}" = "$page" ]; then out=1; fi
     done
     [ "$kc" = 1 ] && [ "$out" = 1 ] || continue
@@ -1430,6 +1448,58 @@ kubernetescluster_probe() {
   check "deleting XR ${xr} removes the composed Cluster, both composed ProviderConfigs, the composed Role and RoleBinding ${rb} and the XR, and no Secret ${secret} remains (never written with the fake token, so absent is the expected state)" \
     kubernetescluster_teardown "$ns" "$xr" "$secret"
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
+  kubernetescluster_ns_guard_probe
+}
+
+# The Composition's guard on the dashboard grant: a KubernetesCluster in the
+# plane's own namespace gets no <XR>-dashboard-reader Role or RoleBinding.
+# That namespace holds the provider token Secrets and Crossplane's own, and the
+# tenant chooses spec.connectionSecretName, so a grant there could name one of
+# them for the dashboard's read-only group. A second, minimal XR is applied in
+# ${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system} (the Composition
+# compares the literal crossplane-system, the supervisor's default) with a
+# harmless connection Secret name. Absence alone proves nothing until the
+# Composition has run, so the probe first waits until the XR has composed the
+# rest: both ProviderConfigs exist and the XR's spec.crossplane.resourceRefs
+# (where Crossplane v2 records the composed resources of a modern XR, after it
+# has applied them; crossplane-runtime composite.go) lists the Cluster and both
+# ProviderConfigs. Then neither object may exist by name and resourceRefs may
+# list no Role or RoleBinding. The fake token means the Cluster is refused and
+# never created; the teardown strips its finalizer like the main probe's.
+# Runs inside verify (it uses `check` and `fails`).
+kubernetescluster_ns_guard_probe() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC")
+  local ns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}" xr=probe-ns-guard secret=probe-ns-guard-kubeconfig
+  local xrk=kubernetesclusters.platform.railway.crossplane.io
+  local pcs=providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io
+  local rb="${xr}-dashboard-reader"
+  kubernetescluster_teardown "$ns" "$xr" "$secret" \
+    || { printf 'FAIL  a previous kubernetescluster XR %s in %s could not be removed before the namespace guard check\n' "$xr" "$ns"; fails=$((fails+1)); return 0; }
+  # The same shape as hack/fixtures/kubernetescluster/xr.yaml, in the plane's
+  # namespace; built here because the fixture's namespace is fixed.
+  checked "kubernetescluster XR ${xr} in ${ns} (connectionSecretName ${secret}) applies" \
+    bash -c 'printf "apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: KubernetesCluster\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  provider: digitalocean\n  region: sfo3\n  nodeSize: s-1vcpu-2gb\n  nodeCount: 1\n  connectionSecretName: %s\n" "$3" "$4" "$5" \
+      | "$1" --kubeconfig "$2" apply -f -' _ "$BIN/kubectl" "$KC" "$xr" "$ns" "$secret" || return 0
+  check "XR ${xr} in ${ns} has composed its other resources: both ProviderConfigs ${xr} exist and spec.crossplane.resourceRefs lists the Cluster and both ProviderConfigs (awaited up to 90 s)" \
+    wait_until 90 bash -c '
+      [ "$("$1" --kubeconfig "$2" -n "$3" get "$6" -l "crossplane.io/composite=$4" -o name 2>/dev/null | wc -l)" -eq 2 ] || exit 1
+      refs=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{range .spec.crossplane.resourceRefs[*]}{.kind}{\"\n\"}{end}" 2>/dev/null) || exit 1
+      [ "$(printf "%s\n" "$refs" | grep -cx ProviderConfig)" -eq 2 ] && printf "%s\n" "$refs" | grep -qx Cluster' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk" "$pcs"
+  # Asserted only once the XR has composed: before that, absence is trivially
+  # true. When the wait failed it is already counted as a FAIL above, so the
+  # assertion is left out rather than counted twice.
+  if [ "${_check_ok}" = 1 ]; then
+    check "a KubernetesCluster in the plane's own namespace (${ns}) gets no dashboard-reader Role or RoleBinding, so a tenant-chosen connection Secret name cannot grant the reader a Secret there: no Role or RoleBinding ${rb} in ${ns}, and XR ${xr}'s resourceRefs list neither kind" \
+      bash -c '
+        ! "$1" --kubeconfig "$2" -n "$3" get role.rbac.authorization.k8s.io "$6" >/dev/null 2>&1 || exit 1
+        ! "$1" --kubeconfig "$2" -n "$3" get rolebinding.rbac.authorization.k8s.io "$6" >/dev/null 2>&1 || exit 1
+        refs=$("$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{range .spec.crossplane.resourceRefs[*]}{.kind}{\"\n\"}{end}") || exit 1
+        ! printf "%s\n" "$refs" | grep -qxE "Role|RoleBinding"' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$xr" "$xrk" "$rb"
+  fi
+  check "deleting XR ${xr} in ${ns} removes its composed Cluster, both composed ProviderConfigs and the XR, no Role or RoleBinding ${rb} is left, and no Secret ${secret} remains (never written with the fake token)" \
+    kubernetescluster_teardown "$ns" "$xr" "$secret"
 }
 
 # composed_resources KUBECTL KC NS XR RESOURCES: one line
@@ -2687,7 +2757,10 @@ dashboard_reader_probe() {
       = "rbac.authorization.k8s.io/ClusterRole/control-plane-dashboard-reader|Group/control-plane:dashboard-readers;" ]' \
     _ "$BIN/kubectl" "$KC"
   # auth whoami is a SelfSubjectReview: the API server says who the
-  # certificate authenticates as. The kubeconfig's server is read with
+  # certificate authenticates as. It needs kubectl 1.28 or later (the
+  # SelfSubjectReview API went GA in 1.28); the harness runs its own pinned
+  # kubectl ($BIN/kubectl, KUBERNETES_VERSION above), never one from PATH, so
+  # the check does not depend on the host's. The kubeconfig's server is read with
   # `config view`, which redacts the credentials.
   check "the read-only kubeconfig kubeconfig-dashboard has mode 600, points at https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}, and authenticates (kubectl auth whoami) as user control-plane-dashboard-reader in Group control-plane:dashboard-readers and not in system:masters" bash -c '
     [ "$(stat -c %a "$2")" = 600 ] || exit 1
@@ -3516,7 +3589,9 @@ down() {
   # TERM trap passes the signal on, but a generator that was KILLed (or is,
   # below) passes nothing, so the runs are found by their arguments as well
   # (dashboard_run_pids) and signalled as a group where the pid leads one
-  # (timeout) and alone where it does not (the script).
+  # (timeout) and alone where it does not (the script). Both are asked with
+  # `any`, so a generator or run an older supervisor started with the internal
+  # admin kubeconfig instead of kubeconfig-dashboard is stopped as well.
   #
   # Everything is found by what it runs, at the moment of asking, never by a
   # pid recorded earlier: a server or generator the supervisor restarted (a
@@ -3527,8 +3602,8 @@ down() {
   local pids gens runs g w i left works=""
   rm -f -- "${HARNESS_DASHBOARD_PASSWORD_FILE}"
   pids="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)"
-  gens="$(dashboard_generator_pids | tr '\n' ' ' || true)"
-  runs="$(dashboard_run_pids | tr '\n' ' ' || true)"
+  gens="$(dashboard_generator_pids any | tr '\n' ' ' || true)"
+  runs="$(dashboard_run_pids any | tr '\n' ' ' || true)"
   [ -n "${pids// /}${gens// /}${runs// /}" ] || { say "nothing running"; return 0; }
   say "stopping: ${pids}${gens}${runs}"
   # The generator's work directory, while its command line can still be read:
@@ -3544,18 +3619,18 @@ down() {
   kill -TERM $pids 2>/dev/null || true
   for g in $gens $runs; do kill -TERM -- "-$g" 2>/dev/null || kill -TERM "$g" 2>/dev/null || true; done
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -f "${NATIVE_WORK}/bin/" >/dev/null 2>&1 || [ -n "$(dashboard_generator_pids)" ] || [ -n "$(dashboard_run_pids)" ] || break
+    pgrep -f "${NATIVE_WORK}/bin/" >/dev/null 2>&1 || [ -n "$(dashboard_generator_pids any)" ] || [ -n "$(dashboard_run_pids any)" ] || break
     sleep 1
   done
   pids="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)"
-  gens="$(dashboard_generator_pids | tr '\n' ' ' || true)"
-  runs="$(dashboard_run_pids | tr '\n' ' ' || true)"
+  gens="$(dashboard_generator_pids any | tr '\n' ' ' || true)"
+  runs="$(dashboard_run_pids any | tr '\n' ' ' || true)"
   # shellcheck disable=SC2086
   [ -z "${pids// /}" ] || kill -KILL $pids 2>/dev/null || true
   for g in $gens $runs; do kill -KILL -- "-$g" 2>/dev/null || kill -KILL "$g" 2>/dev/null || true; done
   # A KILL is not instant either; 5 s is far more than it takes.
   for i in 1 2 3 4 5; do
-    left="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)$(dashboard_generator_pids | tr '\n' ' ' || true)$(dashboard_run_pids | tr '\n' ' ' || true)"
+    left="$(pgrep -f "${NATIVE_WORK}/bin/" 2>/dev/null | tr '\n' ' ' || true)$(dashboard_generator_pids any | tr '\n' ' ' || true)$(dashboard_run_pids any | tr '\n' ' ' || true)"
     [ -n "${left// /}" ] || break
     sleep 1
   done

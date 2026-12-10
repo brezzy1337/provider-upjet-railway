@@ -307,8 +307,14 @@ exported). The supervisor applies a ClusterRole and binding of the same name at 
 (`kubernetes.m.crossplane.io`), and nothing on Secrets. Each `KubernetesCluster` composes a Role
 and RoleBinding `<name>-dashboard-reader` in its namespace that grant `get` on its own kubeconfig
 Secret, by name. The identity can change nothing on the plane and cannot read the provider token
-Secrets; it can still read every cluster's kubeconfig, which is what the page needs, so it
-protects the plane, not the target clusters. A `ProviderConfig` whose Secret is not a
+Secrets. **Its blast radius is still every target cluster:** whoever holds it can read each
+cluster's kubeconfig, which is admin on that cluster, because the page needs those kubeconfigs to
+list pods. It protects the plane, not the target clusters. The remedy is a requirement of the Go
+collector that replaces the script: per-target read-only credentials (a ServiceAccount token the
+cluster's Composition installs), not the target's admin kubeconfig. The per-cluster grant follows
+the cluster's connection Secret name, which the tenant may choose (`spec.connectionSecretName`);
+it never covers a Secret in the plane's own namespace, `crossplane-system`, where the Composition
+renders no grant. The collector will poll, so `get` and `list` suffice; there is no `watch`. A `ProviderConfig` whose Secret is not a
 `KubernetesCluster`'s connection Secret now shows as "could not be read". When the role cannot be
 applied, the dashboard is reported unavailable; the generator never falls back to the admin
 kubeconfig. Its

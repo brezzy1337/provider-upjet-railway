@@ -292,7 +292,7 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     once with one real DOKS cluster (two `Running` pod rows); no failure reason seen against a
     real failing cluster.** Its form
     was decided by the user on 2026-12-06: a generated static page, written by the script
-    `hack/admin-dashboard.sh` from the plane's admin kubeconfig, with no second Railway service
+    `hack/admin-dashboard.sh` from the plane's admin kubeconfig (a read-only identity since 2026-12-09), with no second Railway service
     and no deploy of its own. It was unauthenticated, with no new credential, until 2026-12-07, when the
     owner added a public URL behind one shared password
     ([Public URL](platform/admin-dashboard.md#public-url)). A live service for other people is

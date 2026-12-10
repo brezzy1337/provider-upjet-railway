@@ -100,6 +100,15 @@ for a nil map, so no guard is needed) and emits six documents:
    `gotemplating.fn.crossplane.io/ready: "True"` annotation for the reason given under
    [readiness](#providerconfig-readiness): they are ready when they exist. Outside the
    `digitalocean` branch, because the Secret name is the XRD's contract, not the provider's.
+   **Not rendered when the XR's namespace is `crossplane-system`**, the plane's own namespace,
+   which holds the provider token Secrets and Crossplane's own: `spec.connectionSecretName` is the
+   tenant's choice, so a grant there could name one of those Secrets. The template compares against
+   the literal `crossplane-system`, the supervisor's default `CONTROL_PLANE_CROSSPLANE_NAMESPACE` (a
+   Composition cannot read the supervisor's variables); a plane that changes that default must
+   change the template line too. Everything else is rendered as usual in that namespace and the
+   cluster works; only the admin dashboard cannot read its kubeconfig, and its page reports the
+   cluster as one that could not be read. The Group name `control-plane:dashboard-readers` is a
+   contract with the supervisor (step 12, `dashboard_rbac_apply`, `DASHBOARD_READER_GROUP`).
 4. **Status** of the composite: a document with the XR's own `apiVersion`/`kind`, no
    composition-resource-name annotation and only a `status`, which function-go-templating treats as
    a status update rather than a composed resource (it merges the document's `status` into the
@@ -194,7 +203,8 @@ which the details are absent and, applied server-side, drops keys the provider h
 
 The Secret holds cluster-admin credentials: anyone who can read Secrets in the XR's namespace holds
 cluster-admin on the DOKS cluster. Put `KubernetesCluster` resources in a namespace platform admins
-own, never `crossplane-system`. Two XRs in one namespace with the same `connectionSecretName`
+own, never `crossplane-system` (where, besides, the dashboard gets no grant on the Secret; see
+item 3 above). Two XRs in one namespace with the same `connectionSecretName`
 would fight over the Secret; the default name avoids that.
 
 **Credential expiry.** DOKS credentials expire seven days after they are issued

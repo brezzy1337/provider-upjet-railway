@@ -402,8 +402,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    to the self-test (17 cases, all `ok` by hand on 2026-12-06 with the same jq and kubectl
    versions); a harness run with them followed that day: 238 PASS, 0 FAIL, 2 SKIP. Those
    checks are numbered 2 to 6 now: check 1 (the `Role` for `local-kubeconfig`) and the run as
-   the read-only identity instead of the admin kubeconfig were added on 2026-12-09 and have not
-   been run on the harness yet. The harness's target cluster is the plane itself, which
+   the read-only identity instead of the admin kubeconfig were added on 2026-12-09 and run on
+   the harness on 2026-12-09: 285 PASS, 0 FAIL, 2 SKIP, before the review fix round. The harness's target cluster is the plane itself, which
    has no scheduler and no kubelet, so a run proves the ProviderConfig, Secret and kubeconfig
    path, an answered pod list and the row of one `Pending` Pod, not a running pod from a real
    cluster.
@@ -606,9 +606,10 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       script for the served page, with `--kubeconfig .work/native/home/kubeconfig`. Awaited up to
       60 s.
 
-   Added on 2026-12-09; not yet run on the harness. The `KubernetesCluster` probe checks the
-   per-cluster half of the same identity (the composed `Role` and `RoleBinding`;
-   `hack/fixtures/kubernetescluster/README.md`, step 3).
+   Run on the harness on 2026-12-09: 285 PASS, 0 FAIL, 2 SKIP, before the review fix round. The
+   `KubernetesCluster` probe checks the per-cluster half of the same identity (the composed `Role`
+   and `RoleBinding`; `hack/fixtures/kubernetescluster/README.md`, step 3, and the namespace
+   guard, step 7).
 11. **Teardown.** Deletes the five remaining XRs (`probe-manifests`, `probe-hermes`,
    `probe-openclaw`, `probe-openclaw-min`, `probe-helm`; the delete of `probe-helm` is repeated
    here, it was first asked for in step 5) and waits up to 300 s, for those five and for

@@ -53,7 +53,7 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    The supervisor writes that kubeconfig only when it starts the dashboard, so the two can-i
    checks are one SKIP line when `CONTROL_PLANE_DASHBOARD` is not `true` for `verify` or `jq`
    or GNU `timeout` is missing on the host; the Role and RoleBinding check runs regardless.
-   Added on 2026-12-09, not yet run on the harness. And for the XR's `status.kubeconfigSecretName` to read `probe-kubeconfig` and
+   Run on the harness on 2026-12-09: 285 PASS, 0 FAIL, 2 SKIP, before the review fix round. And for the XR's `status.kubeconfigSecretName` to read `probe-kubeconfig` and
    `status.providerConfig` to read `probe`, both of which the Composition sets from the spec on
    its first pass. The Composition composes no Secret: the DigitalOcean provider writes the
    kubeconfig Secret itself, under the `writeConnectionSecretToRef` name, once a cluster exists,
@@ -86,6 +86,21 @@ boot. Nothing in `cluster/images/control-plane/` reads this directory.
    it, so absent is the expected state, not proof of a deletion), then deletes the namespace. The
    ProviderConfigs are composed, so the XR's deletion removes them; no managed resource references
    them here, so they carry no in-use finalizer and need no cleanup of their own.
+7. The namespace guard on the dashboard grant (`kubernetescluster_ns_guard_probe`). Removes a
+   leftover XR from an interrupted run, then applies a second, minimal `KubernetesCluster`
+   `probe-ns-guard` (built inline, the same shape as `xr.yaml`) in the plane's own namespace,
+   `${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}`, with `connectionSecretName:
+   probe-ns-guard-kubeconfig`. Waits up to 90 s until the XR has composed the rest: both
+   `ProviderConfig`s `probe-ns-guard` exist with the label `crossplane.io/composite=probe-ns-guard`
+   and the XR's `spec.crossplane.resourceRefs` lists the `Cluster` and both `ProviderConfig`s
+   (absence would be trivially true before that; when the wait fails the assertion is not run, the
+   wait's FAIL already counts). Then checks that a KubernetesCluster in the plane's own namespace
+   (crossplane-system) gets no dashboard-reader Role or RoleBinding, so a tenant-chosen connection
+   Secret name cannot grant the reader a Secret there: no `Role` or `RoleBinding`
+   `probe-ns-guard-dashboard-reader` exists in that namespace and `resourceRefs` lists neither
+   kind. The Composition compares the literal `crossplane-system`, the supervisor's default.
+   Last, deletes the XR with the same teardown and finalizer cleanup as step 6, within its 90 s.
+   Added on 2026-12-09 in the review fix round; run on the harness the same day: 289 PASS, 0 FAIL, 2 SKIP.
 
 ## The fake-token expectation
 
