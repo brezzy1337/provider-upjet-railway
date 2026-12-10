@@ -26,8 +26,9 @@ Stages and ownership:
 - **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when
   the linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or
   the Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must
-  return GO. If `.claude/` changed, `bash .claude/hooks/test-agent-bash-guard.sh` must pass. A red
-  preflight stops the pipeline.
+  return GO. If `.claude/` changed, the central thread also runs
+  `bash .claude/hooks/test-agent-bash-guard.sh` by hand (it is not a step of the `/ship` command
+  yet; CI runs it on every push and PR). A red preflight stops the pipeline.
 - **Open PR**: `pr-author` drafts the title and body; **opening requires human approval** (`git
   push` and `gh pr create` are not pre-authorized, so they prompt; `.claude/settings.json` also
   lists them under `permissions.ask` so the gate holds in auto mode).
@@ -140,9 +141,9 @@ functions spike): "In `cluster/images/control-plane/control-plane.sh` add `start
   interpreters, and every option that is not on its short per-command list. It is a scope, not a
   sandbox: `go test`, `make generate` and the harness still run repository code.
   `bash .claude/hooks/test-agent-bash-guard.sh` proves the behaviour and the wiring of every
-  agent file; CI runs it (the `agent-guard` job) and so does the preflight whenever `.claude/`
-  changed. A command or option an agent turns out to need is added by the central thread after
-  a human says so, never worked around.
+  agent file; CI runs it (the `agent-guard` job) and the central thread runs it by hand whenever
+  `.claude/` changed. A command or option an agent turns out to need is added by the central
+  thread after a human says so, never worked around.
 - `CLAUDE_CODE_SUBAGENT_MODEL` may route focused slices to a lighter model; a per-agent `model`
   field overrides it.
 

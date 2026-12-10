@@ -118,6 +118,16 @@ check dependency-auditor 0 'go mod download -json github.com/x/y@v1.0.0'
 check dependency-auditor 0 'go mod verify'
 check dependency-auditor 0 'curl -sSfL --max-time 20 https://proxy.golang.org/github.com/x/y/@latest'
 check security-reviewer 2 'osv-scanner fix'
+check security-reviewer 2 'osv-scanner scan image alpine'
+check security-reviewer 2 'osv-scanner image alpine'
+check security-reviewer 0 'osv-scanner scan source --format json -r ./'
+check security-reviewer 0 'govulncheck --json ./...'
+check implementer 2 'golangci-lint run --new-from-rev=--output=CLAUDE.md ./...'
+check implementer 2 'golangci-lint run --new-from-rev --output=CLAUDE.md ./...'
+check implementer 0 'golangci-lint run --new-from-rev=origin/main ./...'
+# The path guard refuses, never crashes open, on a path it cannot resolve.
+printf '%s' '{"tool_name":"Write","tool_input":{"file_path":"a\u0000b"}}' | CLAUDE_PROJECT_DIR="${root}" bash "${here}/implementer-path-guard.sh" >/dev/null 2>&1
+if [ $? -eq 2 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL path guard: a NUL path is not refused"; fi
 check security-reviewer 0 'osv-scanner scan -r .'
 
 # Fail closed: no agent, an unknown agent, a bad name, an agent without Bash patterns, bad input.

@@ -22,8 +22,9 @@
 #     file or start another program (`--output` on git, `-o`, `-exec`, `-coverprofile` on go,
 #     `--fix` on golangci-lint, `-o` and `-d` on curl) and an abbreviation or a new option would
 #     slip past a deny list. A listed command without an entry in FLAGS takes no options at all.
-#   - `go mod` and `osv-scanner` subcommands that change files (`tidy`, `edit`, `vendor`,
-#     `init`; `fix`, `update`), and any curl argument that is not one `https://` URL.
+#   - `go mod` other than graph, why, verify and download; `osv-scanner` other than a source
+#     scan of paths (no `fix`, `update`, `image`); any curl argument that is not one
+#     `https://` URL; an option value that starts with `-`.
 #   - a word that could expand, through a glob, into an option (it starts with `-`, `*`, `?` or
 #     `[` and holds a glob character).
 # This extends the intent of the implementer path guard (implementer-path-guard.sh, Edit and
@@ -173,9 +174,9 @@ for n in (2, 1):
         spec, rest = FLAGS[tuple(argv[:n])], argv[n:]
         break
 if spec is None:
-    spec, rest = (set(), []), argv[1:]
+    refuse("%r is on the command list but this hook has no option list for it, refusing; the central thread adds one to FLAGS" % " ".join(argv[:2]))
 names, patterns = spec
-is_go = argv[0] == "go"
+is_go = argv[0] in ("go", "govulncheck")
 for a in rest:
     if a[:1] in "-*?[" and re.search(r"[*?\[\]]", a):
         refuse("%r could expand into an option, refusing. %s" % (a, allowed))
@@ -184,6 +185,10 @@ for a in rest:
     name = a.split("=", 1)[0]
     if is_go and name.startswith("--"):
         name = name[1:]
+    # A value that itself starts with "-" could be handed on as an option by the command
+    # (golangci-lint passes --new-from-rev to git), so it is refused.
+    if "=" in a and a.split("=", 1)[1].startswith("-"):
+        refuse("the value of %s starts with -, refusing" % a)
     if name in names or any(re.fullmatch(p, a) for p in patterns):
         continue
     refuse("option %s is not on the short list this hook accepts for %r (options that write a file, send one or run another program are left out on purpose); report the need to the central thread. Accepted: %s" % (a, " ".join(argv[:2] if len(argv) > 1 and tuple(argv[:2]) in FLAGS else argv[:1]), " ".join(sorted(names)) or "none"))
@@ -194,9 +199,23 @@ if argv[:2] == ["go", "mod"]:
     if sub not in ("graph", "why", "verify", "download"):
         refuse("go mod %s is refused: only graph, why, verify and download are accepted (the others rewrite go.mod, go.sum or vendor/)" % (sub or "without a subcommand"))
 if argv[0] == "osv-scanner":
+    # Only scanning source: `osv-scanner [scan [source]] [options] <paths>`. Anything else
+    # that is not a path (fix, update, image, a future subcommand) is refused.
+    pos, skip = [], False
     for a in rest:
-        if a in ("fix", "update"):
-            refuse("osv-scanner %s is refused: it rewrites manifests or lockfiles" % a)
+        if skip:
+            skip = False
+        elif a in ("--lockfile", "-L", "--format", "--verbosity"):
+            skip = True
+        elif not a.startswith("-"):
+            pos.append(a)
+    if pos[:1] == ["scan"]:
+        pos = pos[1:]
+        if pos[:1] == ["source"]:
+            pos = pos[1:]
+    for a in pos:
+        if not (a.startswith((".", "/")) or "/" in a or "." in a):
+            refuse("osv-scanner %s is refused: only scan and scan source of paths are accepted" % a)
 if argv[0] == "curl":
     urls, i = 0, 0
     takes_value = {"--header", "-H", "--max-time", "-m", "--connect-timeout", "--retry"}
