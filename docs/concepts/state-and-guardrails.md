@@ -139,7 +139,7 @@ As of 2026-12-10, of the order the owner set (identity, one door, plan/apply, th
   lists what was run). The full set of cases is proven on the native harness only.
 - **Proven on the native harness only:** the publish allowlist check at admission. On the live
   plane the policy is applied at boot, but it has refused nothing there: no
-  `RailwayPublishTarget` exists on that plane and nothing has been published.
+  `RailwayPublishTarget` existed on that plane on 2026-12-10 and nothing has been published.
 - **Backup:** Railway's volume backup schedule is on since 2026-12-10 (owner-reported). A copy
   outside Railway and a proven restore are not built.
 - **Planned, not built:** a `plan`/`apply` command over manifest files, the off-volume snapshot

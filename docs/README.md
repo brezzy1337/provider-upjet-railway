@@ -31,8 +31,8 @@ All kinds live in `railway.crossplane.io/v1alpha1` (cluster-scoped) and `railway
 The [Railway-hosted control plane](architecture/control-plane.md) built around this provider serves
 three more kinds, in the group `platform.railway.crossplane.io`. They are not part of the provider
 package: the control plane applies them at boot from `cluster/compositions/`. `KubernetesCluster`
-and `Workload` were proven live on a DigitalOcean cluster on 2026-12-05; `RailwayPublishTarget`
-(publishing to Railway) is proven on the native harness only.
+and `Workload` were proven live on a DigitalOcean cluster on 2026-12-05 and 2026-12-10;
+`RailwayPublishTarget` (publishing to Railway) is proven on the native harness only.
 
 | Kind                   | What it does                                                             |
 |------------------------|--------------------------------------------------------------------------|

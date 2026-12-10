@@ -14,14 +14,18 @@ applies it at boot with server-side apply, once every provider is up. A cluster 
 provider installed (kind plus Crossplane, as in [Development](../getting-started/development.md))
 does not serve them.
 
-**Proof status.** `KubernetesCluster` and `Workload` were proven live on 2026-12-05, once: the
-Railway-hosted plane created a DOKS cluster, a `helm` Workload installed an ingress controller on
+**Proof status.** `KubernetesCluster` and `Workload` were proven live on 2026-12-05 and again on
+2026-12-10 (a `nyc3` cluster and a `hermes` Workload with no `host`, both Ready; no HTTPS
+endpoint, no model call;
+[Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+On 2026-12-05 the Railway-hosted plane created a DOKS cluster, a `helm` Workload installed an ingress controller on
 it, a `hermes` Workload answered over HTTPS through the Ingress, and the objects were deleted from
 the plane again ([2026-12-05 report](../reports/2026-12-05.md)). What DigitalOcean still holds
 after the delete was not checked by the session. The run found two bugs in the Compositions. The
 fixes were applied to the live plane by hand for the proof. They were then merged as `9153a8d`
 (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`), so a plane booted from the
-image has them. No hermes Workload has been created since that deploy. The openclaw run that day
+image has them. The next hermes Workload, created on 2026-12-10 without `host`, reached
+`Ready=True` with its pod `1/1 Running`. The openclaw run of 2026-12-05
 created two clusters through that plane; its `helm` and `openclaw` Workloads used the PR #30
 branch's `Workload` XRD and Composition, loaded by hand.
 Publishing to Railway through a `RailwayPublishTarget` is still proven on the native
@@ -41,8 +45,8 @@ model call by an agent. Each page says what was and was not proven for its kind.
 
 | Kind | API version | Scope | What it does | Shipped | Proven |
 |------|-------------|-------|--------------|---------|--------|
-| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven |
-| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset came with PR #30, merged on 2026-12-06 as `6260da7` and deployed to Railway the same day (deployment `a654c8c5`) | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` proven live on DOKS on 2026-12-05 (no model call); see [what is proven](workload.md#what-is-proven-for-openclaw) |
+| [`KubernetesCluster`](kubernetescluster.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Provisions a DigitalOcean Kubernetes (DOKS) cluster and writes its kubeconfig to a Secret | PR #24 (the two `ProviderConfig`s came with PR #25) | Live, 2026-12-05: created, Ready in about 7 minutes, used by two Workloads, then deleted: the composed objects were gone from the plane and the cluster's API endpoint stopped answering. DigitalOcean's side was not checked. The credential refresh is not proven. And 2026-12-10: `sfo3` refused for capacity twice, `nyc3` Ready in 6m39s, deleted |
+| [`Workload`](workload.md) | `platform.railway.crossplane.io/v1alpha1` | Namespaced composite resource, used directly (no claim) | Runs something inside a provisioned cluster, through one of four presets: `hermes`, `openclaw`, `helm`, `manifests` | PR #25; the `openclaw` preset came with PR #30, merged on 2026-12-06 as `6260da7` and deployed to Railway the same day (deployment `a654c8c5`) | Live, 2026-12-05: `helm` (ingress-nginx) and `hermes` (answering over HTTPS) to `Ready=True`, then deleted: the composed objects were gone from the plane, the PersistentVolume was gone from the cluster and the load balancer's IP stopped answering. `manifests` on the harness only, applied onto the plane itself. `openclaw` proven live on DOKS on 2026-12-05 (no model call); see [what is proven](workload.md#what-is-proven-for-openclaw). `hermes` again on 2026-12-10, `Ready=True` after `resources` were lowered to 250m/512Mi |
 | [`RailwayPublishTarget`](publish-to-railway.md) | `platform.railway.crossplane.io/v1alpha1` | Cluster-scoped plain CRD, no controller | The operator's allowlist that lets a `Workload` write its HTTPS endpoint to an existing Railway service as a variable | PR #26 | Harness, fake tokens: the composed Secret and `Variable`; nothing written to Railway |
 
 `KubernetesCluster` and `Workload` are Crossplane 2.x namespaced composite resources: you apply the
@@ -105,9 +109,9 @@ kubectl api-resources --api-group=platform.railway.crossplane.io
 
 For the admin there are two aids, neither of them a kind. `kubectl get` prints extra columns for
 `KubernetesCluster` and `Workload` ([KubernetesCluster](kubernetescluster.md#kubectl-columns),
-[Workload](workload.md#kubectl-columns)). The [Admin dashboard](admin-dashboard.md) is a script the
-admin runs locally with the plane's admin kubeconfig: it writes one static HTML page with the
-clusters, the Workloads and their pods, grouped by plane namespace.
+[Workload](workload.md#kubectl-columns)). The [Admin dashboard](admin-dashboard.md) is one static
+page; the admin can generate it locally, read it from the control plane over SSH, or open it at
+the plane's public URL behind a password.
 
 ## Where the contract lives
 

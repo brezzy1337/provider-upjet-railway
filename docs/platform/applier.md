@@ -19,8 +19,8 @@ in `default` and `crossplane-system`, RBAC forbade the applier's list of Secrets
 The other refusals on this page come from the native harness. The publish allowlist policy below
 (PR #45) is merged as `a88c2d5` and deployed to Railway (deployment `d3c005b0`): the policy was
 applied at boot (the banner read `one door: enforced`, with no publish allowlist note), but it
-has refused nothing on the live plane, where no `RailwayPublishTarget` exists, so it is proven on
-the native harness only. The
+has refused nothing on the live plane, where no `RailwayPublishTarget` existed on 2026-12-10, so
+it is proven on the native harness only. The
 [roadmap](../roadmap.md) has the current state. The design, and why each rule is there, is
 [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page; this page
 is what the owner needs to use the credential.

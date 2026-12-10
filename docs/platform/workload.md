@@ -40,7 +40,7 @@ used the admin kubeconfig.
   The fix was applied to the live plane by hand for the proof. It was then merged as `9153a8d`
   (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`); the next hermes
   Workload was created on 2026-12-10, without `host`, and reached `Ready=True` with its pod
-  `1/1 Running`
+  `1/1 Running`; no HTTPS endpoint and no model call in that run
   ([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
   The `helm` and `openclaw` Workloads of the openclaw run of 2026-12-05 used the PR #30 branch's
   Composition, loaded by hand.
