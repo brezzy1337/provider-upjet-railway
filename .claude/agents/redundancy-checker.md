@@ -2,6 +2,12 @@
 name: redundancy-checker
 description: Read-only review lens for duplicate logic: copy-paste within a diff, hand-written code that Upjet or crossplane-runtime already provides, and docs that restate each other. Use in the /ship review stage.
 tools: Read, Grep, Glob, Bash(git diff:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" redundancy-checker || exit 2"
 model: sonnet
 ---
 

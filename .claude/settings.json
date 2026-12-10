@@ -9,7 +9,10 @@
     ],
     "deny": [
       "Edit(.git/**)",
-      "Write(.git/**)"
+      "Write(.git/**)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(gh repo delete:*)"
     ]
   }
 }

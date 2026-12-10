@@ -27,6 +27,21 @@ jobs:
           paths_ignore: '["**.md", "**.png", "**.jpg"]'
           do_not_skip: '["workflow_dispatch", "schedule", "push"]'
 
+  # The agents' Bash scope is enforced by a hook; this keeps the hook and its wiring in every
+  # agent file from regressing. It does not depend on detect-noop: agent files are Markdown.
+  agent-guard:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Test the agent Bash guard
+        run: bash .claude/hooks/test-agent-bash-guard.sh
+
   report-breaking-changes:
     runs-on: ubuntu-24.04
     needs: detect-noop

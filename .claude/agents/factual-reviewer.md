@@ -2,6 +2,12 @@
 name: factual-reviewer
 description: Read-only review lens for technical accuracy. Checks that a diff does what the PR, commits and docs claim, that config changes and regenerated output agree, and that documentation was not left stale. Use in the /ship review stage.
 tools: Read, Grep, Glob, Bash(git diff:*), Bash(git log:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" factual-reviewer || exit 2"
 model: sonnet
 ---
 

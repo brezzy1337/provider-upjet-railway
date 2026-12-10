@@ -46,3 +46,10 @@ if parts[0] in protected or ".git" in parts or rel.lower() == "claude.md" or par
 sys.exit(0)
 '
 printf '%s' "${input}" | python3 -I -c "${script}" "${root}"
+rc=$?
+# Anything but a clean allow or a clean refusal (a crash on an odd path, a signal) is a refusal.
+if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then
+  echo "implementer path guard: the check itself failed (exit ${rc}), refusing the edit" >&2
+  exit 2
+fi
+exit "${rc}"

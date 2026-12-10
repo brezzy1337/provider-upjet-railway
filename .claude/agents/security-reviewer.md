@@ -2,6 +2,12 @@
 name: security-reviewer
 description: Read-only security review lens for a diff in this Crossplane provider: credential handling, secrets in manifests or examples, Terraform execution surface, shell scripts, Dockerfiles, CI workflows, and new Go dependencies. Use in the /ship review stage.
 tools: Read, Grep, Glob, Bash(git diff:*), Bash(govulncheck:*), Bash(osv-scanner:*), Bash(go list:*)
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" security-reviewer || exit 2"
 model: sonnet
 ---
 

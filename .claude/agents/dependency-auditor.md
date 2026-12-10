@@ -2,6 +2,12 @@
 name: dependency-auditor
 description: Vets a Go module before it is added or bumped in go.mod (existence, canonical source, release age, known vulnerabilities, replace directives). Read-only; returns GO or NO-GO. Use proactively in /ship preflight whenever go.mod or go.sum changed, and before any manual dependency bump.
 tools: Read, Grep, Glob, Bash(go list:*), Bash(go mod:*), Bash(go version:*), Bash(govulncheck:*), Bash(osv-scanner:*), Bash(git diff:*), Bash(curl:*), WebFetch, WebSearch
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" dependency-auditor || exit 2"
 model: sonnet
 ---
 

@@ -23,10 +23,13 @@ fix delta) -> merge -> notify and settle. The central thread owns the chain (sub
 spawn sub-agents); it runs each stage and passes output to the next.
 
 Stages and ownership:
-- **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when
-  the linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or
-  the Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must
-  return GO. A red preflight stops the pipeline.
+- **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when the
+  linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or the
+  Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must return
+  GO. If `.claude/` changed, the central thread also runs
+  `bash .claude/hooks/test-agent-bash-guard.sh` by hand (it is not a step of the `/ship` command
+  yet; CI runs it on every pull request and on pushes to `main` and `release-*`). A red preflight
+  stops the pipeline.
 - **Open PR**: `pr-author` drafts the title and body; **opening requires human approval** (`git
   push` and `gh pr create` are not pre-authorized, so they prompt; `.claude/settings.json` also
   lists them under `permissions.ask` so the gate holds in auto mode).
@@ -132,6 +135,19 @@ functions spike): "In `cluster/images/control-plane/control-plane.sh` add `start
 - A single-domain change is one implementer, not three; group small related edits.
 - Four independent read-only analyses run in parallel, not one by one.
 - Reviewers never comment on generated `zz_*` files except to flag a hand edit.
+- An agent's Bash scope is enforced by a hook, not by its `tools:` line alone: every agent that
+  lists `Bash(...)` patterns wires `.claude/hooks/agent-bash-guard.sh <agent-name> || exit 2` as
+  a `PreToolUse` hook on `Bash` in its frontmatter. The hook reads the patterns from that same
+  `tools:` line (kept on one line) and refuses any other command, chaining, pipes, redirections,
+  interpreters, and every option that is not on its short per-command list. It is a scope, not a
+  sandbox: `go test`, `make generate` and the harness still run repository code.
+  `bash .claude/hooks/test-agent-bash-guard.sh` proves the behaviour and the wiring of every
+  agent file; CI runs it (the `agent-guard` job) and the central thread runs it by hand whenever
+  `.claude/` changed. A command or option an agent turns out to need is added by the central
+  thread after a human says so, never worked around.
+- `.claude/settings.json` denies `git push --force`, `git push -f` and `gh repo delete` for every
+  session, the central thread included, as a backstop: nothing in this workflow uses them. The
+  rules match the start of a command, so they back up the ask rule on `git push`, not replace it.
 - `CLAUDE_CODE_SUBAGENT_MODEL` may route focused slices to a lighter model; a per-agent `model`
   field overrides it.
 
@@ -164,10 +180,10 @@ with `--slack-thread <ts>`, so `/ship` opens the PR (its own gate), runs the rev
 merge and notifies, all in that same thread.
 
 Boundaries that keep the halves clean: `/code-todo` has no `git push`, `gh pr create` or `gh pr
-merge` in its tools; only the central thread commits, staging explicit paths and checking the
-staged diff for secrets first; implementers edit and verify inside their globs, cannot push,
-commit, stash or call `gh`, and report a cross-domain need instead of reaching across; pipeline
-configuration is never an implementer's slice; a new or bumped dependency goes through
-`dependency-auditor` first. State lives on the branch and in the Slack thread (its `ts` travels
-to `/ship` on the command line and then into the PR body), so an interrupted run resumes from the
-branch.
+merge` in its tools; only the central thread commits, staging explicit paths and checking the staged
+diff for secrets first; implementers edit and verify inside their globs, cannot push, commit, stash
+or call `gh` (their Bash calls are checked by the hook described under Guardrails), and report a
+cross-domain need instead of reaching across; pipeline configuration is never an implementer's
+slice; a new or bumped dependency goes through `dependency-auditor` first. State lives on the branch
+and in the Slack thread (its `ts` travels to `/ship` on the command line and then into the PR body),
+so an interrupted run resumes from the branch.
