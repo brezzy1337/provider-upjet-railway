@@ -17,20 +17,31 @@
 #     match a pattern either).
 #   - interpreters and in-place editors (python, perl, node, ruby, `sh -c`, `sed -i`, ...): they
 #     match no pattern. The only `bash` accepted is an exact `bash -n <file>` entry.
-#   - a few flags of the listed commands that write a file or run another program: `--output`
-#     on git, `-o`/`-exec`/`-toolexec`/`-vettool` on go, and the output, upload, request-body
-#     and config flags of curl.
-# This also extends the implementer path guard (implementer-path-guard.sh, Edit and Write) to
-# the shell: with redirections and in-place editors refused, an agent has no Bash route to
-# write a file directly.
+#   - any option that is not on the short per-command list in FLAGS below. Options are allowed
+#     by name, not refused by name, because the listed commands have many options that write a
+#     file or start another program (`--output` on git, `-o`, `-exec`, `-coverprofile` on go,
+#     `--fix` on golangci-lint, `-o` and `-d` on curl) and an abbreviation or a new option would
+#     slip past a deny list. A listed command without an entry in FLAGS takes no options at all.
+#   - `go mod` and `osv-scanner` subcommands that change files (`tidy`, `edit`, `vendor`,
+#     `init`; `fix`, `update`), and any curl argument that is not one `https://` URL.
+#   - a word that could expand, through a glob, into an option (it starts with `-`, `*`, `?` or
+#     `[` and holds a glob character).
+# This extends the intent of the implementer path guard (implementer-path-guard.sh, Edit and
+# Write) to the shell: redirections, in-place editors and the file-writing options of the
+# listed commands are refused. It does not make a write impossible; see the next paragraph.
 #
 # This is a scope, not a sandbox. `go test`, `make generate` and the harness run repository
-# code, including code an implementer has just edited. The boundary behind this hook is the
-# central thread's read of the diff and the human gates on push, PR and merge.
+# code, including code an implementer has just edited, and `go build` of one main package
+# leaves a binary in the working directory. The boundary behind this hook is the central
+# thread's read of the diff and the human gates on push, PR and merge.
 #
-# Exit 2 blocks the call and returns the message to the agent; exit 0 lets it through. Fail
-# closed: a missing or malformed agent name, a missing agent file, a `tools:` line without Bash
-# patterns, unparsable input, a missing command or a missing python3 all block.
+# Exit 2 blocks the call and returns the message to the agent; exit 0 lets it through. Inside
+# this script every failure is a refusal: a missing or malformed agent name, a missing agent
+# file, no `tools:` line or more than one, a `tools:` line without Bash patterns (keep `tools:`
+# on one line), unparsable input, a tool other than Bash, a missing command, a missing python3.
+# A hook that cannot start at all (this file missing or unreadable) exits 127, which the hook
+# runner does not treat as a refusal; the frontmatter wiring therefore ends in `|| exit 2`, and
+# test-agent-bash-guard.sh asserts that wiring for every agent.
 set -uo pipefail
 root="${CLAUDE_PROJECT_DIR:-${PWD}}"
 agent="${1:-}"
@@ -66,7 +77,7 @@ except Exception as e:
     refuse("could not parse the tool input (%s), refusing the command" % e)
 
 if tool != "Bash":
-    sys.exit(0)
+    refuse("this hook only judges Bash calls and got %r, refusing" % tool)
 
 # The allowlist is the Bash(...) patterns of the tools: line in the agent file frontmatter.
 exact, prefixes = set(), []
@@ -80,6 +91,8 @@ try:
         if line.strip() == "---":
             break
         if line.startswith("tools:"):
+            if tools_line is not None:
+                raise ValueError("the agent file has more than one tools: line")
             tools_line = line
     if tools_line is None:
         raise ValueError("the agent file has no tools: line")
@@ -117,40 +130,92 @@ except ValueError as e:
 if not argv:
     refuse("Bash call without a command, refusing")
 # Match on the words, so spacing does not matter and a quoted word cannot pose as two.
-def words(s):
-    return s.split()
-matched = any(argv == words(x) for x in exact) or any(argv[:len(words(p))] == words(p) and len(argv) >= len(words(p)) for p in prefixes)
-if not matched:
+exact_words = [x.split() for x in exact]
+prefix_words = [p.split() for p in prefixes]
+if any(argv == x for x in exact_words):
+    sys.exit(0)
+if not any(argv[:len(p)] == p for p in prefix_words):
     refuse("%r is not on the command list of this agent; report the need to the central thread instead of working around it. %s" % (cmd, allowed))
 
-# Flags of the listed commands that write a file or run another program.
-rest = argv[1:]
-def flag(names):
+# Options are allowed by name. Key: the leading words of the command. Value: the option names
+# (an option may be written name=value) and patterns for the forms that carry a number.
+FLAGS = {
+    ("git", "diff"): ({"--", "--stat", "--name-only", "--name-status", "--numstat", "--shortstat", "--summary",
+                       "--cached", "--staged", "--patch", "-p", "--unified", "--no-color", "--no-ext-diff",
+                       "--no-renames", "-M", "-w", "-b", "--check", "--diff-filter", "--word-diff"}, [r"-U\d+"]),
+    ("git", "log"): ({"--", "--oneline", "-n", "--max-count", "--stat", "--patch", "-p", "--name-only",
+                      "--name-status", "--format", "--pretty", "--since", "--until", "--author", "--grep", "-i",
+                      "--graph", "--decorate", "--no-merges", "--merges", "--first-parent", "--follow", "--all",
+                      "--reverse", "--date", "--abbrev-commit", "-S", "-G", "--no-color", "--no-ext-diff"},
+                     [r"-\d+", r"-U\d+"]),
+    ("git", "status"): ({"--", "--short", "-s", "--porcelain", "--branch", "-b", "--untracked-files", "-uno",
+                         "-uall", "-unormal", "--ignored"}, []),
+    ("go", "build"): ({"-v", "-race", "-tags", "-trimpath"}, []),
+    ("go", "test"): ({"-run", "-skip", "-count", "-v", "-race", "-short", "-tags", "-timeout", "-json",
+                      "-failfast", "-cover", "-parallel", "-p", "-shuffle", "-list", "-vet"}, []),
+    ("go", "vet"): ({"-v", "-tags", "-json"}, []),
+    ("go", "list"): ({"-m", "-json", "-versions", "-u", "-deps", "-test", "-tags", "-retracted", "-find", "-e"}, []),
+    ("go", "mod"): ({"-m", "-vendor", "-json"}, []),
+    ("go", "version"): ({"-m", "-v"}, []),
+    ("golangci-lint", "run"): ({"--timeout", "-v", "--verbose", "--new-from-rev", "--build-tags", "--tests",
+                                "--allow-parallel-runners", "--concurrency", "-j", "--enable", "-E", "--disable",
+                                "-D", "--enable-only", "--default", "--show-stats", "--max-issues-per-linter",
+                                "--max-same-issues", "--color"}, []),
+    ("govulncheck",): ({"-json", "-show", "-mode", "-test", "-tags", "-scan", "-format", "-version"}, []),
+    ("osv-scanner",): ({"--lockfile", "-L", "--recursive", "-r", "--format", "--json", "--no-ignore", "--offline",
+                        "--verbosity", "--call-analysis", "--no-call-analysis", "--version"}, []),
+    ("curl",): ({"--silent", "--show-error", "--fail", "--location", "--head", "--include", "--compressed",
+                 "--header", "-H", "--max-time", "-m", "--connect-timeout", "--retry"}, [r"-[sSfLIi]+"]),
+}
+spec = None
+for n in (2, 1):
+    if tuple(argv[:n]) in FLAGS:
+        spec, rest = FLAGS[tuple(argv[:n])], argv[n:]
+        break
+if spec is None:
+    spec, rest = (set(), []), argv[1:]
+names, patterns = spec
+is_go = argv[0] == "go"
+for a in rest:
+    if a[:1] in "-*?[" and re.search(r"[*?\[\]]", a):
+        refuse("%r could expand into an option, refusing. %s" % (a, allowed))
+    if not a.startswith("-") or a == "-":
+        continue
+    name = a.split("=", 1)[0]
+    if is_go and name.startswith("--"):
+        name = name[1:]
+    if name in names or any(re.fullmatch(p, a) for p in patterns):
+        continue
+    refuse("option %s is not on the short list this hook accepts for %r (options that write a file, send one or run another program are left out on purpose); report the need to the central thread. Accepted: %s" % (a, " ".join(argv[:2] if len(argv) > 1 and tuple(argv[:2]) in FLAGS else argv[:1]), " ".join(sorted(names)) or "none"))
+
+# Subcommands and arguments that change files or leave the network scope.
+if argv[:2] == ["go", "mod"]:
+    sub = argv[2] if len(argv) > 2 else ""
+    if sub not in ("graph", "why", "verify", "download"):
+        refuse("go mod %s is refused: only graph, why, verify and download are accepted (the others rewrite go.mod, go.sum or vendor/)" % (sub or "without a subcommand"))
+if argv[0] == "osv-scanner":
     for a in rest:
-        for n in names:
-            if a == n or a.startswith(n + "="):
-                return a
-    return None
-hit = None
-if argv[0] == "git":
-    hit = flag(["--output"])
-elif argv[0] == "go":
-    hit = flag(["-o", "--o", "-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool"])
-elif argv[0] == "curl":
-    hit = flag(["--output", "--remote-name", "--remote-name-all", "--output-dir", "--config", "--upload-file",
-                "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "--form",
-                "--form-string", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr",
-                "--netrc-file", "--libcurl", "--etag-save", "--hsts", "--alt-svc"])
-    if hit is None:
-        for a in rest:
-            if re.fullmatch(r"-[A-Za-z0-9#:]+", a) and re.search(r"[oOKTdFDcJ]", a):
-                hit = a
-                break
-            if re.match(r"(?i)(file|ftp|scp|sftp|smb|telnet|dict|gopher|ldap|tftp)s?:", a):
-                hit = a
-                break
-if hit is not None:
-    refuse("%s is refused on %s: it writes a file, sends one or runs another program. %s" % (hit, argv[0], allowed))
+        if a in ("fix", "update"):
+            refuse("osv-scanner %s is refused: it rewrites manifests or lockfiles" % a)
+if argv[0] == "curl":
+    urls, i = 0, 0
+    takes_value = {"--header", "-H", "--max-time", "-m", "--connect-timeout", "--retry"}
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("-"):
+            if a in takes_value:
+                i += 1
+                if i >= len(rest) or (a in ("--header", "-H") and rest[i].startswith("@")):
+                    refuse("curl %s needs a literal value, refusing" % a)
+            elif a.split("=", 1)[0] in ("--header",) and a.split("=", 1)[-1].startswith("@"):
+                refuse("curl --header from a file is refused")
+        elif re.match(r"https://[A-Za-z0-9]", a):
+            urls += 1
+        else:
+            refuse("curl argument %r is refused: only options from the list and one https:// URL are accepted" % a)
+        i += 1
+    if urls != 1:
+        refuse("curl takes exactly one https:// URL here, got %d" % urls)
 sys.exit(0)
 '
 printf '%s' "${input}" | python3 -I -c "${script}" "${root}" "${agent}"

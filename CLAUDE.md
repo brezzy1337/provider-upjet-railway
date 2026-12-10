@@ -26,7 +26,8 @@ Stages and ownership:
 - **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when
   the linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or
   the Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must
-  return GO. A red preflight stops the pipeline.
+  return GO. If `.claude/` changed, `bash .claude/hooks/test-agent-bash-guard.sh` must pass. A red
+  preflight stops the pipeline.
 - **Open PR**: `pr-author` drafts the title and body; **opening requires human approval** (`git
   push` and `gh pr create` are not pre-authorized, so they prompt; `.claude/settings.json` also
   lists them under `permissions.ask` so the gate holds in auto mode).
@@ -133,12 +134,15 @@ functions spike): "In `cluster/images/control-plane/control-plane.sh` add `start
 - Four independent read-only analyses run in parallel, not one by one.
 - Reviewers never comment on generated `zz_*` files except to flag a hand edit.
 - An agent's Bash scope is enforced by a hook, not by its `tools:` line alone: every agent that
-  lists `Bash(...)` patterns wires `.claude/hooks/agent-bash-guard.sh <agent-name>` as a
-  `PreToolUse` hook on `Bash` in its frontmatter. The hook reads the patterns from that same
-  `tools:` line and refuses any other command, chaining, pipes, redirections and interpreters.
-  A new agent with Bash gets the same wiring (`bash .claude/hooks/test-agent-bash-guard.sh` fails
-  without it); a command an agent turns out to need is added to its `tools:` line by the central
-  thread after a human says so, never worked around.
+  lists `Bash(...)` patterns wires `.claude/hooks/agent-bash-guard.sh <agent-name> || exit 2` as
+  a `PreToolUse` hook on `Bash` in its frontmatter. The hook reads the patterns from that same
+  `tools:` line (kept on one line) and refuses any other command, chaining, pipes, redirections,
+  interpreters, and every option that is not on its short per-command list. It is a scope, not a
+  sandbox: `go test`, `make generate` and the harness still run repository code.
+  `bash .claude/hooks/test-agent-bash-guard.sh` proves the behaviour and the wiring of every
+  agent file; CI runs it (the `agent-guard` job) and so does the preflight whenever `.claude/`
+  changed. A command or option an agent turns out to need is added by the central thread after
+  a human says so, never worked around.
 - `CLAUDE_CODE_SUBAGENT_MODEL` may route focused slices to a lighter model; a per-agent `model`
   field overrides it.
 
@@ -174,8 +178,8 @@ Boundaries that keep the halves clean: `/code-todo` has no `git push`, `gh pr cr
 merge` in its tools; only the central thread commits, staging explicit paths and checking the
 staged diff for secrets first; implementers edit and verify inside their globs, cannot push,
 commit, stash or call `gh` (their Bash calls are checked by the hook described under Guardrails),
-and report a cross-domain need instead of reaching across; pipeline
-configuration is never an implementer's slice; a new or bumped dependency goes through
-`dependency-auditor` first. State lives on the branch and in the Slack thread (its `ts` travels
+and report a cross-domain need instead of reaching across; pipeline configuration is never an
+implementer's slice; a new or bumped dependency goes through `dependency-auditor` first. State
+lives on the branch and in the Slack thread (its `ts` travels
 to `/ship` on the command line and then into the PR body), so an interrupted run resumes from the
 branch.

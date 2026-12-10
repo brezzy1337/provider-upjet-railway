@@ -7,7 +7,7 @@ hooks:
     - matcher: "Bash"
       hooks:
         - type: command
-          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" redundancy-checker"
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" redundancy-checker || exit 2"
 model: sonnet
 ---
 

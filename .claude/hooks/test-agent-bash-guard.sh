@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for agent-bash-guard.sh: feeds the hook the JSON a PreToolUse Bash call would send, per
-# agent, and asserts the exit code (0 = allowed, 2 = refused). It also asserts that every agent
-# file listing a Bash(...) pattern wires the hook under its own name. Run from anywhere:
+# agent, and asserts the exit code (0 = allowed, 2 = refused). It also asserts the wiring of every
+# agent file (see the last section). CI runs it (the agent-guard job in .github/workflows/ci.yml). Run from anywhere:
 #   bash .claude/hooks/test-agent-bash-guard.sh
 # Prints one line per failure and a PASS/FAIL count; exits 1 when anything failed.
 set -uo pipefail
@@ -90,6 +90,36 @@ for c in 'curl -o x https://example.com' 'curl -sSLo x https://example.com' 'cur
   check dependency-auditor 2 "${c}"
 done
 
+# Options are allowed by name: the ones that write a file or run a program are not on the list.
+for c in 'go test ./... -coverprofile=CLAUDE.md' 'go test ./... -cpuprofile=.claude/settings.json' \
+  'go test ./... -memprofile x' 'go test ./... -trace=x' 'go test ./... -outputdir x' 'go test -c ./config' \
+  'go test ./... -args -test.cpuprofile=x' 'go test ./... --coverprofile=x' 'go build -modfile=x.mod ./...' \
+  'go build -overlay x ./...' 'go build -ldflags=-linkmode=external ./...' 'go build -mod=mod ./...' \
+  'go vet -fix ./...' 'golangci-lint run --fix' 'golangci-lint run --out-format=json:CLAUDE.md' \
+  'golangci-lint run --output.json.path=CLAUDE.md' 'golangci-lint run --cpu-profile-path x' \
+  'golangci-lint run --config x.yml' 'git diff --outp=CLAUDE.md' 'git log --out x' 'git diff --ext-diff' \
+  'git diff --no-index a b' 'git status --anything' 'go build -[o] x' 'go build *' "go build '?o' x"; do
+  check implementer 2 "${c}"
+done
+for c in 'go test ./internal/... -run TestX -count=1 -v -race -timeout 120s' 'go test --run TestX ./...' \
+  'go build -v -tags e2e ./...' 'golangci-lint run --timeout 10m ./...' 'git diff --stat --name-only -U5 main...HEAD' \
+  'git log -5 --oneline --format=%H -- docs' 'git status --porcelain -uno' "git diff -- 'docs/*.md'"; do
+  check implementer 0 "${c}"
+done
+for c in 'go mod tidy' 'go mod edit -replace=a=b' 'go mod vendor' 'go mod init x' 'go mod' 'osv-scanner fix -L go.mod' \
+  'osv-scanner --output x -L go.mod' 'osv-scanner update' 'govulncheck -C /tmp ./...' \
+  'curl --js @go.mod https://example.com' 'curl --conf cfg https://example.com' 'curl --url=file:///etc/passwd' \
+  'curl --ssl-sessions f https://example.com' 'curl -H @file https://example.com' 'curl http://example.com' \
+  'curl https://a.example https://b.example' 'curl -s' 'curl --proto-default file /etc/passwd' \
+  'curl -sH' 'curl --max-time'; do
+  check dependency-auditor 2 "${c}"
+done
+check dependency-auditor 0 'go mod download -json github.com/x/y@v1.0.0'
+check dependency-auditor 0 'go mod verify'
+check dependency-auditor 0 'curl -sSfL --max-time 20 https://proxy.golang.org/github.com/x/y/@latest'
+check security-reviewer 2 'osv-scanner fix'
+check security-reviewer 0 'osv-scanner scan -r .'
+
 # Fail closed: no agent, an unknown agent, a bad name, an agent without Bash patterns, bad input.
 check '' 2 'go build ./...'
 check no-such-agent 2 'go build ./...'
@@ -101,20 +131,53 @@ raw implementer 2 '{"tool_name":"Bash"}'
 raw implementer 2 '{"tool_name":"Bash","tool_input":"go build"}'
 raw implementer 2 '{"tool_name":"Bash","tool_input":{"command":["go","build"]}}'
 raw implementer 2 ''
-# Another tool passing through the hook is not this guard's business.
-raw implementer 0 '{"tool_name":"Read","tool_input":{"file_path":"x"}}'
+# The hook is wired on Bash only; anything else reaching it is refused, never waved through.
+raw implementer 2 '{"tool_name":"Read","tool_input":{"file_path":"x"}}'
+raw implementer 2 '{"tool_input":{"command":"go build ./..."}}'
 
-# Wiring: every agent file that lists a Bash(...) pattern runs the guard under its own name.
-for f in "${root}"/.claude/agents/*.md; do
-  name="$(basename "${f}" .md)"
-  if grep -q '^tools:.*Bash(' "${f}"; then
-    if grep -qF "agent-bash-guard.sh\\\" ${name}\"" "${f}" && grep -q 'matcher: "Bash"' "${f}"; then
-      pass=$((pass + 1))
-    else
-      fail=$((fail + 1)); echo "FAIL ${name}: lists Bash commands but does not wire agent-bash-guard.sh ${name}"
-    fi
-  fi
-done
+# Wiring, read from each agent file's frontmatter: an agent that can reach Bash must list its
+# commands as Bash(...) patterns on one tools: line and run the guard under its own name, on
+# matcher "Bash", with the `|| exit 2` that turns a hook which cannot start into a refusal.
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; }
+if [ -r "${guard}" ] && bash -n "${guard}"; then ok; else bad "the guard script is missing or does not parse"; fi
+while IFS= read -r line; do
+  case "${line}" in
+    OK*) ok ;;
+    *) bad "${line}" ;;
+  esac
+done < <(python3 -I - "${root}" <<'PY'
+import glob, os, re, sys
+root = sys.argv[1]
+for f in sorted(glob.glob(os.path.join(root, ".claude", "agents", "*.md"))):
+    name = os.path.basename(f)[:-3]
+    lines = open(f, encoding="utf-8").read().split("\n")
+    if lines[0].strip() != "---" or "---" not in [l.strip() for l in lines[1:]]:
+        print("%s: no frontmatter" % name); continue
+    fm = lines[1:1 + [l.strip() for l in lines[1:]].index("---")]
+    tools = [l for l in fm if l.startswith("tools:")]
+    disallowed = " ".join(l for l in fm if l.startswith("disallowedTools:"))
+    no_bash = re.search(r"\bBash\b(?!\()", disallowed) is not None
+    want = '          command: "bash \\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\\" %s || exit 2"' % name
+    wired = any(l == want and '    - matcher: "Bash"' in fm[max(0, i - 3):i] for i, l in enumerate(fm))
+    if len(tools) != 1:
+        print("OK %s" % name if (no_bash and not tools) else "%s: needs exactly one tools: line (without one it inherits Bash unguarded)" % name)
+        continue
+    patterns = re.findall(r"Bash\(", tools[0])
+    bare = re.search(r"\bBash\b(?!\()", tools[0]) is not None
+    if bare and not no_bash:
+        print("%s: a bare Bash in tools: has no command list for the guard" % name)
+    elif patterns and not wired:
+        print("%s: lists Bash commands but does not wire agent-bash-guard.sh %s || exit 2 on matcher Bash" % (name, name))
+    elif wired and not patterns:
+        print("%s: wires the guard but lists no Bash(...) pattern" % name)
+    else:
+        print("OK %s" % name)
+    for l in fm:
+        if "/.claude/hooks/" in l and not l.endswith('|| exit 2"'):
+            print("%s: a hook command without || exit 2 lets calls through when the hook cannot start" % name)
+PY
+)
 
 echo "agent bash guard tests: ${pass} PASS, ${fail} FAIL"
 [ "${fail}" -eq 0 ]

@@ -7,11 +7,11 @@ hooks:
     - matcher: "Edit|Write"
       hooks:
         - type: command
-          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/implementer-path-guard.sh\""
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/implementer-path-guard.sh\" || exit 2"
     - matcher: "Bash"
       hooks:
         - type: command
-          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" implementer"
+          command: "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/agent-bash-guard.sh\" implementer || exit 2"
 model: inherit
 ---
 
@@ -29,14 +29,17 @@ What your shell is. A hook (`.claude/hooks/agent-bash-guard.sh`) checks every Ba
 the commands listed in this file's `tools` and refuses the rest: the Go build, test, vet and lint,
 `make generate`, `bash -n` on the three shell scripts, read-only `git`, and
 `hack/native-cluster.sh verify` against a plane the central thread has started. One plain command
-per call: no `;`, `&&`, `|`, redirection, `$(...)`, background job or `VAR=x` prefix, and no
-`--output` on `git` or `-o`, `-exec`, `-toolexec`, `-vettool` on `go`. No `git` write, no `gh`,
-no `curl` or `wget`, no interpreter (`python3`, `perl`, `sh -c`) and no in-place editor
-(`sed -i`) is accepted; files change through Edit and Write only. A refusal names the command
-list; report the need instead of looking for another route. This is a scope, not a sandbox: `go test`, `make generate` and the harness `verify` run repository code, including
-code you may have just edited, and a Go build can fetch modules. The boundary that matters is the
-central thread's read of your diff before anything is committed, and the human gates on push, PR
-and merge. Do not try to widen the scope through those commands; report what you need instead.
+per call: no `;`, `&&`, `|`, redirection, `$(...)`, background job or `VAR=x` prefix. Options are
+accepted from a short list per command (for example `-run`, `-count`, `-v`, `-race`, `-tags`,
+`-timeout` on `go test`; `--stat`, `--name-only` on `git diff`); options that write a file or run
+another program (`-o`, `-exec`, `-coverprofile`, `--output`, `--fix`) are not on it. No `git`
+write, no `gh`, no `curl` or `wget`, no interpreter (`python3`, `perl`, `sh -c`) and no in-place
+editor (`sed -i`) is accepted; files change through Edit and Write only. A refusal names what is
+accepted; report the need instead of looking for another route. This is a scope, not a sandbox:
+`go test`, `make generate` and the harness `verify` run repository code, including code you may
+have just edited, and a Go build can fetch modules. The boundary that matters is the central
+thread's read of your diff before anything is committed, and the human gates on push, PR and
+merge. Do not try to widen the scope through those commands; report what you need instead.
 A hook refuses your edits to `.claude/**`, `.github/**`, `CLAUDE.md`, `.git/**` and anything
 outside the repository, after resolving the path.
 
