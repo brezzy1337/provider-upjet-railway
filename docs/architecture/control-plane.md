@@ -214,10 +214,10 @@ expiry. The two CAs stay long-lived. `CONTROL_PLANE_TLS_MIN_VERSION` defaults to
 
 Two limits to be plain about. Nothing revokes a certificate: a kubeconfig issued before this change,
 or one that leaks, stays valid until its own expiry against the same CA, and rotating the CA is the
-only revocation; the supervisor has no procedure for rotating the cluster CA (it generates one only
-when none exists, and refuses to boot when etcd data exists without it). And `ca.key` lives on
-the volume next to the data, so whoever holds the volume can mint any credential; the 90-day
-limit protects against a leaked kubeconfig, not a leaked volume.
+only revocation; the supervisor has no procedure for rotating the cluster CA (it generates one when
+its key or certificate is missing, and refuses to boot when etcd data exists without it). And
+`ca.key` lives on the volume next to the data, so whoever holds the volume can mint any
+credential; the 90-day limit protects against a leaked kubeconfig, not a leaked volume.
 
 **Bearer token.** The static admin token is a cluster-admin credential with no expiry and no
 revocation path, so `CONTROL_PLANE_ADMIN_TOKEN_ENABLED` is `false` in the image: no token file is passed to the

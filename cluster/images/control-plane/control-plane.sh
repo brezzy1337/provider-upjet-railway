@@ -1742,6 +1742,9 @@ one_door_apply() {
     fi
   fi
 
+  # "Applied" means stored: the API server enforces a new policy once its
+  # informer syncs, within seconds; at boot that window precedes any controller,
+  # and the applier credential is held only by the owner.
   # 2. The applier RBAC, only behind its guard, in both modes: with the door
   # on it must exist before the door shuts, or the owner's own kubeconfig
   # would be refused by RBAC; with the door off it is still the owner's

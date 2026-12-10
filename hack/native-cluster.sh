@@ -3246,6 +3246,42 @@ one_door_ns_gone() {
   workload_ns_unstick "$ns"
 }
 
+# The guard on an existing object: one_door_probe creates Workload
+# probe-one-door-guard in crossplane-system with the internal identity (as one
+# left from before the guard, or created with the door off, would be). It aims
+# at the probe's missing ProviderConfig, so nothing is applied anywhere.
+# ONE_DOOR_GUARD_KINDS: what Crossplane may compose for it, selected by the
+# label crossplane.io/composite=probe-one-door-guard.
+ONE_DOOR_GUARD_KINDS=object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io,variables.railway.m.crossplane.io,providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io,secret
+
+# one_door_guard_clear: the internal identity reads neither Workload
+# probe-one-door-guard nor anything composed for it in crossplane-system. An
+# API server that does not answer fails, so it cannot pass as clear.
+one_door_guard_clear() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") out
+  out="$("${k[@]}" -n crossplane-system get workloads.platform.railway.crossplane.io/probe-one-door-guard --ignore-not-found -o name)" || return 1
+  [ -z "$out" ] || return 1
+  out="$("${k[@]}" -n crossplane-system get "${ONE_DOOR_GUARD_KINDS}" -l crossplane.io/composite=probe-one-door-guard -o name)" || return 1
+  [ -z "$out" ]
+}
+
+# one_door_guard_gone: Workload probe-one-door-guard and what was composed for
+# it are gone from crossplane-system: deleted with the internal identity, given
+# 60 s, then their finalizers stripped with it and another 60 s. Harness only:
+# nothing real is behind the probe's objects. Runs inside verify (it reads KC).
+one_door_guard_gone() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") c sel=crossplane.io/composite=probe-one-door-guard
+  one_door_guard_clear && return 0
+  "${k[@]}" -n crossplane-system delete workloads.platform.railway.crossplane.io probe-one-door-guard --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  "${k[@]}" -n crossplane-system delete "${ONE_DOOR_GUARD_KINDS}" -l "$sel" --wait=false >/dev/null 2>&1 || true
+  wait_until 60 one_door_guard_clear && return 0
+  for c in $("${k[@]}" -n crossplane-system get workloads.platform.railway.crossplane.io/probe-one-door-guard --ignore-not-found -o name 2>/dev/null) \
+           $("${k[@]}" -n crossplane-system get "${ONE_DOOR_GUARD_KINDS}" -l "$sel" -o name 2>/dev/null); do
+    "${k[@]}" -n crossplane-system patch "$c" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+  done
+  wait_until 60 one_door_guard_clear
+}
+
 # one_door_probe: the one door (control-plane.sh step 2a, one_door_apply). The
 # admission policy control-plane-one-door lets only the applier identity
 # (kubeconfig-applier, Group control-plane:appliers), the internal identity
@@ -3272,7 +3308,10 @@ one_door_ns_gone() {
 #      a Secret in crossplane-system, the deletion of crossplane-system and a
 #      label on namespace default by the guard's message, and a Workload or a
 #      KubernetesCluster in crossplane-system by the guard's product message;
-#      it may read RailwayPublishTargets but not patch, create or delete them,
+#      on a real Workload the internal identity created in crossplane-system
+#      (one_door_guard_gone removes it on every path), the applier's label (a
+#      real UPDATE) is refused with the product message and its delete is
+#      allowed, the Workload gone within 60 s; it may read RailwayPublishTargets but not patch, create or delete them,
 #      and cannot create ClusterRoles or delete ValidatingAdmissionPolicies;
 #   e. the internal identity patches a label onto the Workload, the admin's
 #      write of its status subresource is accepted (the door matches the main
@@ -3292,7 +3331,7 @@ one_door_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") ns=probe-one-door
   local xrk=workloads.platform.railway.crossplane.io kck=kubernetesclusters.platform.railway.crossplane.io
   local vap=validatingadmissionpolicies.admissionregistration.k8s.io vapb=validatingadmissionpolicybindings.admissionregistration.k8s.io
-  local w=probe-one-door w2=probe-one-door-ns label=one-door-probe
+  local w=probe-one-door w2=probe-one-door-ns gw=probe-one-door-guard label=one-door-probe
   local srv=() kx ka kt tok="${HOME_DIR}/kubeconfig-external-token" tmp sup suplog=""
   if [ -n "${railway_sim:-}" ]; then srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
   kx=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-external" ${srv[@]+"${srv[@]}"})
@@ -3397,6 +3436,27 @@ one_door_probe() {
     one_door_refused "$ONE_DOOR_PRODUCT_MSG" "${ka[@]}" create --dry-run=server -f "$tmp/cs/workload-${w}.yaml"
   check "one door: the applier's server-side dry-run create of a KubernetesCluster in crossplane-system is refused with the guard's KubernetesClusters-and-Workloads message" \
     one_door_refused "$ONE_DOOR_PRODUCT_MSG" "${ka[@]}" create --dry-run=server -f "$tmp/cs/cluster.yaml"
+  # The guard on an object already in crossplane-system, not only on create:
+  # an UPDATE is refused, a DELETE is allowed (applier-guard.yaml's header).
+  if ! one_door_guard_gone; then
+    printf 'FAIL  one door: Workload %s in crossplane-system, left by an earlier run, could not be removed; the existing-object guard checks are skipped\n' "$gw"
+    fails=$((fails+1))
+  else
+    if checked "one door: the internal identity creates Workload ${gw} in crossplane-system (aimed at a ProviderConfig that does not exist, so nothing is applied anywhere)" bash -c '
+        sed "s/^  name: probe-one-door\$/  name: $3/" "$4" | "$1" --kubeconfig "$2" create -f - >/dev/null' \
+        _ "$BIN/kubectl" "$KC" "$gw" "$tmp/cs/workload-${w}.yaml"; then
+      check "one door: the applier's label of the existing Workload ${gw} in crossplane-system (a real UPDATE) is refused with the guard's KubernetesClusters-and-Workloads message, and the label is not on it afterwards (read with the internal identity)" bash -c "$(declare -f one_door_refused)"'
+        m="$1" xrk="$2" gw="$3" label="$4" kc="$5"; shift 5
+        one_door_refused "$m" "$@" -n crossplane-system label "$xrk" "$gw" "$label=applier" || exit 1
+        got=$("$1" --kubeconfig "$kc" -n crossplane-system get "$xrk" "$gw" -o jsonpath="{.metadata.labels.$label}") || exit 1
+        [ -z "$got" ]' _ "$ONE_DOOR_PRODUCT_MSG" "$xrk" "$gw" "$label" "$KC" "${ka[@]}"
+      check "one door: the applier's delete of the existing Workload ${gw} in crossplane-system is allowed (the guard does not match DELETE) and it is gone within 60 s" bash -c '
+        "$1" "${@:4}" -n crossplane-system delete "$2" "$3" --wait=false >/dev/null || exit 1
+        for i in $(seq 1 60); do "$1" "${@:4}" -n crossplane-system get "$2" "$3" >/dev/null 2>&1 || exit 0; sleep 1; done; exit 1' \
+        _ "$BIN/kubectl" "$xrk" "$gw" "${ka[@]:1}"
+    fi
+    check "one door: Workload ${gw} and anything composed for it are gone from crossplane-system (with the internal identity's fallback when stuck)" one_door_guard_gone
+  fi
   check "one door: the applier may get and list RailwayPublishTargets (kubectl auth can-i) and its cluster-wide list of them succeeds" bash -c "$(declare -f reader_can_i)"'
     r=railwaypublishtargets.platform.railway.crossplane.io
     reader_can_i yes "$1" "$2" "${@:3}" get "$r" && reader_can_i yes "$1" "$2" "${@:3}" list "$r" || exit 1
@@ -3492,18 +3552,26 @@ one_door_status_check() {
   return 0
 }
 
-# one_door_states_rescue: the EXIT trap of one_door_states_probe, so an
-# interrupted or aborted probe never leaves the plane with the door off, its
-# manifests half-applied or the applier RBAC withheld. Best effort and loud.
+# one_door_states_rescue: the EXIT trap of one_door_states_probe, armed until
+# its final restore succeeded, so an interrupted or aborted probe (or one whose
+# final restore failed) never leaves the plane with the door off, its
+# manifests half-applied or the applier RBAC withheld. Then it cleans up as
+# the normal path does: the scratch dir ONE_DOOR_STATES_WORK is removed and
+# namespace probe-one-door-states deleted (bounded, best effort); the log is
+# kept and its path printed. Best effort and loud.
 ONE_DOOR_STATES_LOG=/dev/null
+ONE_DOOR_STATES_WORK=""
 one_door_states_rescue() {
   trap - EXIT INT TERM
-  printf '\n=== one door states probe interrupted: restoring the one door (one_door_apply with the plane'"'"'s settings)\n' >&2
+  printf '\n=== one door states probe interrupted or its final restore failed: restoring the one door (one_door_apply with the plane'"'"'s settings)\n' >&2
   if one_door_restore "${ONE_DOOR_STATES_LOG}"; then
     printf 'one door restored: enforced, with the guard, the applier RBAC and the door present\n' >&2
   else
     printf 'FAIL  the one door could NOT be restored: the plane may run with the door off or the applier RBAC withheld. Restart it (%s down, then up) or read %s\n' "$0" "${ONE_DOOR_STATES_LOG}" >&2
   fi
+  "$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig" --request-timeout=20s delete ns probe-one-door-states --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  [ -z "${ONE_DOOR_STATES_WORK}" ] || rm -rf "${ONE_DOOR_STATES_WORK}" || true
+  printf 'one door states: the supervisor'"'"'s log lines are kept in %s\n' "${ONE_DOOR_STATES_LOG}" >&2
 }
 
 # one_door_states_probe: the supervisor's one_door_apply in its other states,
@@ -3537,7 +3605,7 @@ one_door_states_rescue() {
 # every check passed and kept (its path printed) otherwise.
 # Runs inside verify (it uses `check`, `checked`, `fails`, KC and railway_sim).
 one_door_states_probe() {
-  local ns=probe-one-door-states work log before="$fails" srv=() kx ka
+  local ns=probe-one-door-states work log before="$fails" restored=0 srv=() kx ka
   local vap=validatingadmissionpolicies.admissionregistration.k8s.io vapb=validatingadmissionpolicybindings.admissionregistration.k8s.io
   if [ -n "${railway_sim:-}" ]; then srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
   kx=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-external" ${srv[@]+"${srv[@]}"})
@@ -3545,26 +3613,31 @@ one_door_states_probe() {
   work="$(mktemp -d "${NATIVE_WORK}/one-door-states.XXXXXX")" \
     && log="$(mktemp "${NATIVE_WORK}/one-door-states.XXXXXX.log")" \
     || { printf 'FAIL  one door states: no scratch directory or log file under %s\n' "${NATIVE_WORK}"; fails=$((fails+1)); return 0; }
-  ONE_DOOR_STATES_LOG="$log"
+  ONE_DOOR_STATES_LOG="$log" ONE_DOOR_STATES_WORK="$work"
   trap one_door_states_rescue EXIT
   trap 'exit 130' INT TERM
 
   one_door_states_cases
 
-  # Whatever the cases did: the normal state, asserted.
-  trap - EXIT INT TERM
+  # Whatever the cases did: the normal state, asserted. The rescue trap stays
+  # armed through this restore and is cleared only once it succeeded; after a
+  # failed one it stays armed, so verify's exit tries the restore once more.
   check "one door states: final restore: one_door_apply with the plane's settings reports 'enforced', and both policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
     one_door_restore "$log"
   if [ "${_check_ok}" != 1 ]; then
     printf 'the one door could NOT be restored after the states probe: the plane may run with the door off or the applier RBAC withheld. Restart it (%s down, then up); supervisor log lines in %s\n' "$0" "$log" >&2
-  elif [ -r "${work}/m/workload-probe-one-door.yaml" ]; then
+  else
+    trap - EXIT INT TERM; restored=1
+  fi
+  if [ "${_check_ok}" = 1 ] && [ -r "${work}/m/workload-probe-one-door.yaml" ]; then
     check "one door states: final: the exported admin's server-side dry-run create of a Workload in ${ns} is refused with the door's message (within 10 s)" \
       wait_until 10 one_door_refused "$ONE_DOOR_MSG" "${kx[@]}" create --dry-run=server -f "${work}/m/workload-probe-one-door.yaml"
   fi
   "$BIN/kubectl" --kubeconfig "$KC" delete ns "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   rm -rf "$work"
   if [ "$fails" -eq "$before" ]; then rm -f "$log"; else printf 'one door states: the supervisor'"'"'s log lines are kept in %s\n' "$log" >&2; fi
-  ONE_DOOR_STATES_LOG=/dev/null
+  # Reset only when the trap was cleared; an armed one still needs the log.
+  if [ "$restored" = 1 ]; then ONE_DOOR_STATES_LOG=/dev/null ONE_DOOR_STATES_WORK=""; fi
 }
 
 # one_door_states_cases: the cases of one_door_states_probe, in order; returns

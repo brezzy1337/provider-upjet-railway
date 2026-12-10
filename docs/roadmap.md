@@ -356,14 +356,15 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     cluster-admin: its Secrets are write-only, it only reads `RailwayPublishTarget`s, and a guard,
     applied before its RBAC, keeps it out of the plane's own and the system namespaces.
     `CONTROL_PLANE_ONE_DOOR=false` is the recovery switch (driven on the harness, not through a
-    real restart). Native harness 344 PASS, 0 FAIL, 2 SKIP (289 before the PR). See
+    real restart). Native harness 348 PASS, 0 FAIL, 2 SKIP (289 before the PR). See
     [The one door](architecture/control-plane.md#the-one-door), the runbook
     [The one door](getting-started/deploy-to-railway.md#the-one-door) and the
     [2026-12-10 report](reports/2026-12-10.md).
   - **Step 3, plan/apply: prerequisites found in the review of step 2.**
     - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
-      dedicated namespace such as `control-plane-state`; not `default`, which the applier guard
-      protects. The applier's RBAC grants nothing on ConfigMaps today.
+      dedicated namespace such as `control-plane-state`; not `default` or another system namespace;
+      the applier's RBAC grants nothing on ConfigMaps today, and the guard would need extending if
+      the parent were a guarded kind.
     - Secrets kept out of the pruned set, because the applier cannot list Secrets: Secrets are
       created imperatively, and the ApplySet carries the product kinds and the parent.
     - The off-volume snapshot backup, planned beside step 2 or 3, moves to step 3; it is not in
