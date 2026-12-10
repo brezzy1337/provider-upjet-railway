@@ -38,6 +38,15 @@ cover the kind, so the admin can. The applier cannot read the composed Secret an
 either; read them with `kubeconfig-external`
 ([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
 
+**The applier is checked at admission too.** When the applier creates a `Workload` with
+`spec.publish`, or changes its `spec.publish`, the ValidatingAdmissionPolicy
+`control-plane-applier-publish` checks the target it names against the same two lists and refuses
+the write when the namespace or the variable is not listed, before the `Workload` is stored. It is
+a second layer: the Composition's check below still decides what is published, covers every
+writer and every later change to a target, and alone refuses a `targetRef` that names no target.
+The messages and their fixes are on [The applier](applier.md#when-you-are-refused) (built on
+2026-12-10, proven on the native harness only).
+
 ## Step 1: the operator creates the target
 
 `RailwayPublishTarget` is cluster-scoped, in `platform.railway.crossplane.io/v1alpha1`. Nothing

@@ -75,6 +75,37 @@ spec:
   decides which Railway services Workload authors can write to and restart. Workload authors need no
   access to the kind: Crossplane core reads it for the Composition.
 
+## The admission-time check for the applier
+
+A second layer over the Composition's check. The ValidatingAdmissionPolicy
+`control-plane-applier-publish` (`cluster/images/control-plane/manifests/applier-publish.yaml`,
+applied by the supervisor at boot with the applier's other policies) refuses, at admission, a
+create or update of a `Workload` by the applier identity (`kubeconfig-applier`, Group
+`control-plane:appliers`) whose `spec.publish` names a target that does not list the Workload's
+namespace in `allowedNamespaces` or its variable name (explicit, or the derived
+`<METADATA_NAME>_ENDPOINT`) in `variableNames`. The supervisor grants the applier its RBAC only
+when this policy applied, as it does for the applier guard.
+
+With no `RailwayPublishTarget` at all, the policy admits (`parameterNotFoundAction: Allow`) and the
+Composition is the only layer, as for a `targetRef` that names no existing target (below). `Deny`
+is not usable there: the API server applies `parameterNotFoundAction` before it evaluates the
+policy's `matchConditions`, so with no target it would refuse every create and update of every
+`Workload`, by every identity, publishing or not. It would not protect more either: once one real
+target exists, a missing name is the unknown-name case anyway.
+
+What it does not change:
+
+- **The Composition's check remains** and is the one that decides what is published. A target
+  narrowed or deleted after the Workload was admitted is caught there (the freeze above), and a
+  `targetRef` that names no existing target is admitted and refused only by the Composition: an
+  admission policy evaluates each target separately and cannot tell that none matched, and with no
+  target at all it admits (above).
+- **An update that leaves `spec.publish` unchanged, and removing `spec.publish`, are not checked**,
+  so after the operator narrows a target the owner can still edit or delete an existing Workload.
+- **The plane's admin is not subject to this policy.** The one door already refuses the admin on
+  Workloads; the admin can still impersonate the applier group (`--as-group`), the door's
+  documented limit, and is then held to this policy like the applier.
+
 ## What it does not cover
 
 The allowlist guards the `Workload` path. Someone with RBAC to create a
@@ -91,3 +122,10 @@ freeze on revoke) was run on the native harness on 2026-12-03 and 2026-12-04 wit
 CEL rule, is applied by `hack/native-cluster.sh verify`, which checks that it becomes `Established`,
 that a reserved name is refused, and the publish round trip that reads it (run on 2026-12-04 with
 the documented fake tokens).
+
+The admission-time check for the applier (above) was added on 2026-12-10 and run on the native
+harness the same day (`hack/native-cluster.sh verify`, `one_door_publish_probe`, with fake-ID targets
+and server-side dry runs: 380 PASS, 0 FAIL, 2 opt-in SKIP). That includes the no-target case:
+a plain Workload is admitted for the internal identity and the applier, and a publishing one is
+admitted (the gap above). The Composition's refusal of a write the policy admits was not run in
+that probe, and the policy has not been run on the deployed plane.

@@ -78,7 +78,15 @@
 # guarded out of the system namespaces, its KubernetesClusters and Workloads
 # are guarded out of them too, and the internal identity the controllers use
 # still writes. The door's documented limit (an admin impersonating the
-# applier's Group passes) is pinned by a check named as such. The recovery
+# applier's Group passes) is pinned by a check named as such. The applier's
+# publish allowlist (applier-publish.yaml) is one_door_publish_probe's: with
+# its own namespaces and fake-ID RailwayPublishTargets, publishing Workloads
+# sent as server-side dry runs (and one real Workload aimed at a missing
+# ProviderConfig), nothing reaching Railway; its documented gap (a target
+# name that matches none, or any name while no target exists, is admitted and
+# falls to the Composition) is pinned by checks named as such, and with no
+# target a plain Workload write is admitted (parameterNotFoundAction Allow;
+# Deny refused every Workload write). The recovery
 # switch CONTROL_PLANE_ONE_DOOR=false and the degraded states (door manifest
 # missing or naming another Group, the applier RBAC withheld for a missing
 # guard or a moved Crossplane namespace) are exercised by
@@ -3201,6 +3209,17 @@ one_door_message() {
 ONE_DOOR_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/one-door.yaml" 1)"
 ONE_DOOR_GUARD_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-guard.yaml" 1)"
 ONE_DOOR_PRODUCT_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-guard.yaml" 2)"
+# The publish allowlist's two (applier-publish.yaml: namespace, then
+# variable). The API server returns each validation's messageExpression, which
+# names the target, the namespace and the variable; the static message is
+# its fallback. Both end with the same "; see the target's spec...." tail,
+# which is what the checks read from the manifest (ONE_DOOR_PUBLISH_NS_TAIL,
+# ONE_DOOR_PUBLISH_VAR_TAIL; one_door_publish_probe asserts that each
+# messageExpression ends with it too).
+ONE_DOOR_PUBLISH_NS_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-publish.yaml" 1)"
+ONE_DOOR_PUBLISH_VAR_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-publish.yaml" 2)"
+ONE_DOOR_PUBLISH_NS_TAIL=""; [ -z "${ONE_DOOR_PUBLISH_NS_MSG}" ] || ONE_DOOR_PUBLISH_NS_TAIL="${ONE_DOOR_PUBLISH_NS_MSG##*; }"
+ONE_DOOR_PUBLISH_VAR_TAIL=""; [ -z "${ONE_DOOR_PUBLISH_VAR_MSG}" ] || ONE_DOOR_PUBLISH_VAR_TAIL="${ONE_DOOR_PUBLISH_VAR_MSG##*; }"
 
 # one_door_refused WANT CMD...: CMD fails and its stderr holds WANT, so a
 # refusal for any other reason (a dead API server, an invalid spec, RBAC) does
@@ -3342,9 +3361,9 @@ one_door_probe() {
   # applied, and its banner.
   checked "one door: the door's message (one-door.yaml) and the guard's two messages (applier-guard.yaml, Secrets and Namespaces, then KubernetesClusters and Workloads) are read from the manifests" bash -c '
     [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ]' _ "$ONE_DOOR_MSG" "$ONE_DOOR_GUARD_MSG" "$ONE_DOOR_PRODUCT_MSG" || return 0
-  checked "one door: ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding control-plane-one-door and control-plane-applier-guard exist, with ClusterRole and ClusterRoleBinding control-plane-applier" bash -c '
-    "$1" --kubeconfig "$2" get "$3" control-plane-one-door control-plane-applier-guard >/dev/null || exit 1
-    "$1" --kubeconfig "$2" get "$4" control-plane-one-door control-plane-applier-guard >/dev/null || exit 1
+  checked "one door: ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding control-plane-one-door, control-plane-applier-guard and control-plane-applier-publish exist, with ClusterRole and ClusterRoleBinding control-plane-applier" bash -c '
+    "$1" --kubeconfig "$2" get "$3" control-plane-one-door control-plane-applier-guard control-plane-applier-publish >/dev/null || exit 1
+    "$1" --kubeconfig "$2" get "$4" control-plane-one-door control-plane-applier-guard control-plane-applier-publish >/dev/null || exit 1
     "$1" --kubeconfig "$2" get clusterrole.rbac.authorization.k8s.io/control-plane-applier clusterrolebinding.rbac.authorization.k8s.io/control-plane-applier >/dev/null' \
     _ "$BIN/kubectl" "$KC" "$vap" "$vapb" || return 0
   sup="$(sup_pid || true)"
@@ -3482,6 +3501,281 @@ one_door_probe() {
   check "one door: namespace ${ns} is gone (with the internal identity's fallback when it was stuck)" one_door_ns_gone
 }
 
+# ------------------------------------------------------------------------------
+# The applier's publish allowlist (applier-publish.yaml, applied by
+# one_door_apply beside the guard): one_door_publish_probe and its helpers.
+# The probe's own objects, all created and deleted with the internal identity:
+# namespaces probe-publish-a (the one its target allows) and probe-publish-b,
+# and RailwayPublishTargets probe-publish-t1 and probe-publish-t2, whose
+# serviceId and environmentId are fake but schema-valid UUIDs.
+ONE_DOOR_PUBLISH_NS="probe-publish-a probe-publish-b"
+ONE_DOOR_PUBLISH_TARGETS="probe-publish-t1 probe-publish-t2"
+ONE_DOOR_PUBLISH_WORK=""
+
+# one_door_publish_workload FILE NAME NS TARGET [VARIABLE]: write to FILE a
+# Workload NAME in NS with spec.publish.railway.targetRef TARGET and, when
+# given, variableName VARIABLE; TARGET - writes the same Workload without
+# spec.publish (a plain, non-publishing one). The hermes preset with host and tlsSecretName,
+# the shape of hack/fixtures/workload/workload-publish.yaml, because the XRD's
+# CEL rule allows spec.publish with nothing else. Aimed at ProviderConfig
+# probe-publish-none, which does not exist: one created for real composes
+# Objects that provider-kubernetes cannot apply anywhere, so its Ingress never
+# reports Ready and the Composition never renders a Railway Variable for it
+# (the verdict stays "pending: ingress not ready" or a refusal).
+one_door_publish_workload() {
+  {
+    printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: Workload\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  clusterRef:\n    name: probe-publish-none\n  preset: hermes\n  targetNamespace: probe-publish-target\n  hermes:\n    secretRef:\n      name: probe-publish-env\n    host: %s.probe.invalid\n    tlsSecretName: probe-publish-tls\n' "$2" "$3" "$2"
+    [ "$4" = - ] && return 0
+    printf '  publish:\n    railway:\n      targetRef: {name: %s}\n' "$4"
+    [ -z "${5:-}" ] || printf '      variableName: %s\n' "$5"
+  } >"$1"
+}
+
+# one_door_publish_target NAME HEX [NAMESPACE]: apply, with the internal
+# identity, RailwayPublishTarget NAME listing the variable FOO_ENDPOINT and,
+# when given, the one namespace NAMESPACE (no spec.allowedNamespaces
+# otherwise). Its IDs are fake UUIDs ending in HEX1 and HEX2 (HEX one hex
+# digit): they name no Railway service.
+one_door_publish_target() {
+  {
+    printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: RailwayPublishTarget\nmetadata:\n  name: %s\n  labels:\n    app.kubernetes.io/part-of: native-cluster-verify\nspec:\n  serviceId: 00000000-0000-4000-8000-0000000000%s1\n  environmentId: 00000000-0000-4000-8000-0000000000%s2\n  variableNames: [FOO_ENDPOINT]\n' "$1" "$2" "$2"
+    [ -z "${3:-}" ] || printf '  allowedNamespaces: [%s]\n' "$3"
+  } | "$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig" apply -f - >/dev/null
+}
+
+# one_door_publish_refused WANT1 WANT2 CMD...: CMD fails and its stderr holds
+# both WANT1 and WANT2 (the part of the message the probe composes, and the
+# tail read from the manifest). Empty WANTs never pass.
+one_door_publish_refused() {
+  local a="$1" b="$2" err; shift 2
+  [ -n "$a" ] && [ -n "$b" ] || return 1
+  err="$("$@" 2>&1 >/dev/null)" && return 1
+  printf '%s' "$err" | grep -qF -- "$a" && printf '%s' "$err" | grep -qF -- "$b"
+}
+
+# one_door_publish_clear: the internal identity reads none of the probe's
+# namespaces and targets. An API server that does not answer fails.
+one_door_publish_clear() {
+  local k=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig") out n
+  # shellcheck disable=SC2086 # word lists by design
+  out="$("${k[@]}" get railwaypublishtargets.platform.railway.crossplane.io ${ONE_DOOR_PUBLISH_TARGETS} --ignore-not-found -o name)" || return 1
+  [ -z "$out" ] || return 1
+  for n in ${ONE_DOOR_PUBLISH_NS}; do
+    out="$("${k[@]}" get ns "$n" --ignore-not-found -o name)" || return 1
+    [ -z "$out" ] || return 1
+  done
+}
+
+# one_door_publish_cleanup: delete the probe's Workloads, targets and
+# namespaces with the internal identity and wait up to 120 s for them to go;
+# a namespace still there then has its finalizers stripped
+# (workload_ns_unstick, another 120 s at most). Harness only: nothing real is
+# behind the probe's objects. Runs inside verify (workload_ns_unstick reads
+# KC).
+one_door_publish_cleanup() {
+  local k=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig" --request-timeout=20s) n
+  one_door_publish_clear && return 0
+  for n in ${ONE_DOOR_PUBLISH_NS}; do
+    "${k[@]}" -n "$n" delete workloads.platform.railway.crossplane.io --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+  # shellcheck disable=SC2086
+  "${k[@]}" delete railwaypublishtargets.platform.railway.crossplane.io ${ONE_DOOR_PUBLISH_TARGETS} --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  for n in ${ONE_DOOR_PUBLISH_NS}; do
+    "${k[@]}" delete ns "$n" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+  wait_until 120 one_door_publish_clear && return 0
+  for n in ${ONE_DOOR_PUBLISH_NS}; do
+    if "${k[@]}" get ns "$n" >/dev/null 2>&1; then workload_ns_unstick "$n" || true; fi
+  done
+  wait_until 30 one_door_publish_clear
+}
+
+# one_door_publish_rescue: the EXIT trap of one_door_publish_probe, so an
+# interrupted or aborted verify does not leave the probe's targets (which the
+# policy evaluates for every publishing write by the applier) or namespaces
+# behind. Best effort, bounded (no waiting on the deletions) and loud.
+one_door_publish_rescue() {
+  local k=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig" --request-timeout=20s) n
+  trap - EXIT INT TERM
+  printf '\n=== one door publish probe interrupted: deleting its RailwayPublishTargets (%s) and namespaces (%s)\n' "${ONE_DOOR_PUBLISH_TARGETS}" "${ONE_DOOR_PUBLISH_NS}" >&2
+  # shellcheck disable=SC2086
+  "${k[@]}" delete railwaypublishtargets.platform.railway.crossplane.io ${ONE_DOOR_PUBLISH_TARGETS} --ignore-not-found --wait=false >/dev/null 2>&1 \
+    || printf 'FAIL  could not delete the RailwayPublishTargets %s; delete them with the admin kubeconfig\n' "${ONE_DOOR_PUBLISH_TARGETS}" >&2
+  for n in ${ONE_DOOR_PUBLISH_NS}; do
+    "${k[@]}" delete ns "$n" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+  [ -z "${ONE_DOOR_PUBLISH_WORK}" ] || rm -rf "${ONE_DOOR_PUBLISH_WORK}" || true
+}
+
+# one_door_publish_probe: the applier's publish allowlist, the admission-time
+# layer over the Workload Composition's RailwayPublishTarget check. Every
+# publishing write is a server-side dry run, except in e, whose real Workload
+# aims at a ProviderConfig that does not exist (one_door_publish_workload),
+# so nothing reaches Railway. With the probe's targets only:
+#   a. with no RailwayPublishTarget at all (parameterNotFoundAction Allow): a
+#      plain, non-publishing Workload is admitted for the internal identity
+#      and the applier (regression: Deny refused every Workload write, since
+#      the API server applies it before matchConditions), and DOCUMENTED GAP,
+#      the applier's dry-run create of a publishing Workload is admitted (it
+#      falls to the Composition); SKIP when the plane holds other targets;
+#   b. target probe-publish-t1 allows namespace probe-publish-a and the
+#      variable FOO_ENDPOINT: admitted from a with FOO_ENDPOINT and for a
+#      Workload foo without variableName; refused from b (namespace message),
+#      with BAR_ENDPOINT, and for foo-two without variableName (derived
+#      FOO_TWO_ENDPOINT) (variable message);
+#   c. target probe-publish-t2 has no allowedNamespaces: refused from a and b;
+#   d. DOCUMENTED GAP: a targetRef that names no target is admitted while
+#      other targets exist (the Composition refuses it);
+#   f. the admin is refused by the door, not by this policy, and the internal
+#      identity's dry run of a disallowed publish is admitted (applier-only);
+#   e. on a real Workload foo in a, with t1 narrowed to drop a: a label-only
+#      UPDATE is admitted, a variableName change is refused, the removal of
+#      spec.publish and the DELETE are admitted;
+#   g. the Workloads, targets and namespaces are gone.
+# An EXIT trap (one_door_publish_rescue) deletes the targets and namespaces if
+# verify is interrupted meanwhile. Runs inside verify (it uses `check`,
+# `checked`, `fails`, KC and railway_sim).
+one_door_publish_probe() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") xrk=workloads.platform.railway.crossplane.io
+  local tgtk=railwaypublishtargets.platform.railway.crossplane.io
+  local a=probe-publish-a b=probe-publish-b t1=probe-publish-t1 t2=probe-publish-t2
+  local srv=() kx ka tmp
+  if [ -n "${railway_sim:-}" ]; then srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
+  kx=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-external" ${srv[@]+"${srv[@]}"})
+  ka=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"})
+
+  checked "one door publish: the allowlist's two messages are read from applier-publish.yaml (namespace, then variable) and each validation's messageExpression ends with the same tail ('${ONE_DOOR_PUBLISH_NS_TAIL}', '${ONE_DOOR_PUBLISH_VAR_TAIL}')" bash -c '
+    [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || exit 1
+    grep -qF "\"; $1\"" "$3" && grep -qF "\"; $2\"" "$3"' \
+    _ "${ONE_DOOR_PUBLISH_NS_TAIL}" "${ONE_DOOR_PUBLISH_VAR_TAIL}" "${ONE_DOOR_MANIFESTS}/applier-publish.yaml" || return 0
+
+  trap one_door_publish_rescue EXIT
+  trap 'exit 130' INT TERM
+  if ! one_door_publish_cleanup; then
+    printf 'FAIL  one door publish: the probe'"'"'s targets (%s) or namespaces (%s), left by an earlier run, could not be removed; the publish probe was not run\n' "${ONE_DOOR_PUBLISH_TARGETS}" "${ONE_DOOR_PUBLISH_NS}"
+    fails=$((fails+1)); trap - EXIT INT TERM; return 0
+  fi
+  if ! tmp="$(mktemp -d "${NATIVE_WORK}/one-door-publish.XXXXXX")"; then
+    printf 'FAIL  one door publish: no scratch directory under %s\n' "${NATIVE_WORK}"; fails=$((fails+1)); trap - EXIT INT TERM; return 0
+  fi
+  ONE_DOOR_PUBLISH_WORK="$tmp"
+
+  one_door_publish_cases
+
+  check "one door publish: cleanup: Workloads, RailwayPublishTargets ${t1} and ${t2} and namespaces ${a} and ${b} are gone (deleted with the internal identity within 120 s, finalizers stripped after that if a namespace is stuck)" \
+    one_door_publish_cleanup
+  rm -rf "$tmp"
+  if [ "${_check_ok}" = 1 ]; then
+    trap - EXIT INT TERM; ONE_DOOR_PUBLISH_WORK=""
+  else
+    printf 'one door publish: the probe'"'"'s objects were not all removed; the EXIT trap tries once more. Leftover RailwayPublishTargets %s narrow the applier: delete them with the admin kubeconfig\n' "${ONE_DOOR_PUBLISH_TARGETS}" >&2
+  fi
+}
+
+# one_door_publish_cases: the cases of one_door_publish_probe, in order; a
+# failed setup step returns early and the probe cleans up either way. Uses the
+# probe's locals (k, kx, ka, xrk, tgtk, a, b, t1, t2, tmp).
+one_door_publish_cases() {
+  local nsmsg="${ONE_DOOR_PUBLISH_NS_TAIL}" varmsg="${ONE_DOOR_PUBLISH_VAR_TAIL}" others
+
+  checked "one door publish: namespaces ${a} and ${b} created with the internal identity and the probe's Workload manifests written (hermes, host and tlsSecretName, aimed at the missing ProviderConfig probe-publish-none)" bash -c "$(declare -f one_door_publish_workload)"'
+    "$1" --kubeconfig "$2" create ns "$3" >/dev/null && "$1" --kubeconfig "$2" create ns "$4" >/dev/null || exit 1
+    t="$5" a="$3" b="$4" t1="$6" t2="$7"
+    one_door_publish_workload "$t/a-foo.yaml" foo "$a" "$t1" FOO_ENDPOINT \
+      && one_door_publish_workload "$t/b-foo.yaml" foo "$b" "$t1" FOO_ENDPOINT \
+      && one_door_publish_workload "$t/a-bar.yaml" foo "$a" "$t1" BAR_ENDPOINT \
+      && one_door_publish_workload "$t/a-foo-two.yaml" foo-two "$a" "$t1" \
+      && one_door_publish_workload "$t/a-foo-default.yaml" foo "$a" "$t1" \
+      && one_door_publish_workload "$t/a-sync.yaml" foo-sync "$a" "$t1" FOO_ENDPOINT \
+      && one_door_publish_workload "$t/a-t2.yaml" foo "$a" "$t2" FOO_ENDPOINT \
+      && one_door_publish_workload "$t/b-t2.yaml" foo "$b" "$t2" FOO_ENDPOINT \
+      && one_door_publish_workload "$t/a-gap.yaml" foo "$a" no-such-target FOO_ENDPOINT \
+      && one_door_publish_workload "$t/a-plain.yaml" plain "$a" -' \
+    _ "$BIN/kubectl" "$KC" "$a" "$b" "$tmp" "$t1" "$t2" || return 0
+
+  # a. No target at all.
+  if ! others="$("${k[@]}" get "$tgtk" -o name 2>/dev/null)"; then
+    printf 'FAIL  one door publish: the RailwayPublishTargets could not be listed with the internal identity; the no-target case was not run\n'; fails=$((fails+1))
+  elif [ -n "$others" ]; then
+    printf 'SKIP  one door publish: no-target case (the plane holds RailwayPublishTargets other than the probe'"'"'s: %s; the case needs none at all)\n' "$(printf '%s' "$others" | tr '\n' ' ')"
+  else
+    check "one door publish: REGRESSION (parameterNotFoundAction Deny refused every Workload write): with no RailwayPublishTarget at all, the internal identity's server-side dry-run create of a plain, non-publishing Workload in ${a} is admitted (within 15 s, the policy's param informer lags deletions)" \
+      wait_until 15 "${k[@]}" create --dry-run=server -f "$tmp/a-plain.yaml"
+    check "one door publish: REGRESSION: with no RailwayPublishTarget at all, the applier's server-side dry-run create of the same plain Workload in ${a} is admitted" \
+      "${ka[@]}" create --dry-run=server -f "$tmp/a-plain.yaml"
+    check "one door publish: DOCUMENTED GAP, not a defect: with no RailwayPublishTarget at all, the applier's server-side dry-run create of a publishing Workload in ${a} is admitted by this policy (parameterNotFoundAction Allow; it falls to the Composition, which refuses it with 'refused: no RailwayPublishTarget named ${t1}')" \
+      "${ka[@]}" create --dry-run=server -f "$tmp/a-foo.yaml"
+    check "one door publish: with no RailwayPublishTarget at all, the internal identity's server-side dry-run create of the same publishing Workload is admitted (the policy matches the applier's Group only)" \
+      "${k[@]}" create --dry-run=server -f "$tmp/a-foo.yaml"
+  fi
+
+  # b. One target, allowing namespace a and the variable FOO_ENDPOINT.
+  checked "one door publish: RailwayPublishTarget ${t1} (variableNames [FOO_ENDPOINT], allowedNamespaces [${a}], fake IDs) applied with the internal identity" \
+    one_door_publish_target "$t1" a "$a" || return 0
+  check "one door publish: target ${t1}: the applier's server-side dry-run create of Workload foo in ${a} with variableName FOO_ENDPOINT is admitted (within 15 s, the policy's param informer lags the create)" \
+    wait_until 15 "${ka[@]}" create --dry-run=server -f "$tmp/a-foo.yaml"
+  check "one door publish: target ${t1}: the applier's server-side dry-run create of Workload foo in ${b} (not in allowedNamespaces) is refused with the namespace message ('RailwayPublishTarget ${t1} from namespace ${b}' ... '${nsmsg}')" \
+    one_door_publish_refused "RailwayPublishTarget ${t1} from namespace ${b}" "$nsmsg" "${ka[@]}" create --dry-run=server -f "$tmp/b-foo.yaml"
+  check "one door publish: target ${t1}: the applier's server-side dry-run create of Workload foo in ${a} with variableName BAR_ENDPOINT (not in variableNames) is refused with the variable message ('variable BAR_ENDPOINT to RailwayPublishTarget ${t1}' ... '${varmsg}')" \
+    one_door_publish_refused "variable BAR_ENDPOINT to RailwayPublishTarget ${t1}" "$varmsg" "${ka[@]}" create --dry-run=server -f "$tmp/a-bar.yaml"
+  check "one door publish: target ${t1}: the applier's server-side dry-run create of Workload foo-two in ${a} without variableName is refused with the variable message for the derived FOO_TWO_ENDPOINT (metadata.name upper-cased, dash to underscore, plus _ENDPOINT)" \
+    one_door_publish_refused "variable FOO_TWO_ENDPOINT to RailwayPublishTarget ${t1}" "$varmsg" "${ka[@]}" create --dry-run=server -f "$tmp/a-foo-two.yaml"
+  check "one door publish: target ${t1}: the applier's server-side dry-run create of Workload foo in ${a} without variableName is admitted (derived FOO_ENDPOINT is listed)" \
+    "${ka[@]}" create --dry-run=server -f "$tmp/a-foo-default.yaml"
+
+  # c. A target without allowedNamespaces allows nobody.
+  checked "one door publish: RailwayPublishTarget ${t2} (variableNames [FOO_ENDPOINT], no allowedNamespaces, fake IDs) applied with the internal identity" \
+    one_door_publish_target "$t2" b || return 0
+  check "one door publish: target ${t2} (no allowedNamespaces): the applier's server-side dry-run create of Workload foo in ${a} naming it is refused with the namespace message (within 15 s, the param informer lags the create)" \
+    wait_until 15 one_door_publish_refused "RailwayPublishTarget ${t2} from namespace ${a}" "$nsmsg" "${ka[@]}" create --dry-run=server -f "$tmp/a-t2.yaml"
+  check "one door publish: target ${t2} (no allowedNamespaces): the applier's server-side dry-run create of Workload foo in ${b} naming it is refused with the namespace message" \
+    one_door_publish_refused "RailwayPublishTarget ${t2} from namespace ${b}" "$nsmsg" "${ka[@]}" create --dry-run=server -f "$tmp/b-t2.yaml"
+
+  # d. The gap applier-publish.yaml documents: each evaluation sees one
+  # target, so none sees that no target has the name.
+  check "one door publish: DOCUMENTED GAP, not a defect: with ${t1} and ${t2} present, the applier's server-side dry-run create of a Workload in ${a} naming targetRef no-such-target is admitted by this policy (no per-target evaluation sees that none matches; the Workload Composition, the second layer, refuses it with 'refused: no RailwayPublishTarget named no-such-target')" \
+    "${ka[@]}" create --dry-run=server -f "$tmp/a-gap.yaml"
+
+  # f. Not the admin's policy, nor the controllers'.
+  check "one door publish: the exported admin's server-side dry-run create of the publishing Workload foo in ${b} is refused by the door (its message), not by this policy" \
+    one_door_refused "$ONE_DOOR_MSG" "${kx[@]}" create --dry-run=server -f "$tmp/b-foo.yaml"
+  check "one door publish: the internal identity's server-side dry-run create of Workload foo in ${b}, which ${t1} does not allow, is admitted (the policy matches the applier's Group only; the Composition refuses it)" \
+    "${k[@]}" create --dry-run=server -f "$tmp/b-foo.yaml"
+
+  # e. Update semantics on a real Workload: matched only when spec.publish
+  # changes, never on DELETE.
+  checked "one door publish: the applier creates Workload foo in ${a} (target ${t1}, variableName FOO_ENDPOINT; aimed at the missing ProviderConfig probe-publish-none, so nothing is applied anywhere and no Railway Variable is rendered)" \
+    "${ka[@]}" create -f "$tmp/a-foo.yaml" || return 0
+  checked "one door publish: the internal identity narrows ${t1} to allowedNamespaces [probe-publish-elsewhere] (drops ${a})" \
+    "${k[@]}" patch "$tgtk" "$t1" --type=merge -p '{"spec":{"allowedNamespaces":["probe-publish-elsewhere"]}}' || return 0
+  check "one door publish: after the narrowing, the applier's server-side dry-run create of another Workload (foo-sync) in ${a} naming ${t1} is refused with the namespace message (within 15 s, the param informer lags the patch; the update checks below wait for this)" \
+    wait_until 15 one_door_publish_refused "RailwayPublishTarget ${t1} from namespace ${a}" "$nsmsg" "${ka[@]}" create --dry-run=server -f "$tmp/a-sync.yaml"
+  if [ "${_check_ok}" = 1 ]; then
+    check "one door publish: narrowed: the applier's label-only UPDATE of Workload foo in ${a} is admitted (spec.publish unchanged, so the policy does not match) and the label is on it" bash -c '
+      "$1" "${@:5}" -n "$2" label "$3" foo one-door-publish=applier >/dev/null || exit 1
+      [ "$("$1" --kubeconfig "$4" -n "$2" get "$3" foo -o jsonpath="{.metadata.labels.one-door-publish}")" = applier ]' \
+      _ "$BIN/kubectl" "$a" "$xrk" "$KC" "${ka[@]:1}"
+    check "one door publish: narrowed: the applier's change of spec.publish.railway.variableName of Workload foo to FOO_OTHER_ENDPOINT is refused with the namespace message, and the variableName is still FOO_ENDPOINT afterwards (read with the internal identity)" bash -c "$(declare -f one_door_publish_refused)"'
+      ns="$1" xrk="$2" kc="$3" m1="$4" m2="$5"; shift 5
+      one_door_publish_refused "$m1" "$m2" "$@" -n "$ns" patch "$xrk" foo --type=merge -p "{\"spec\":{\"publish\":{\"railway\":{\"variableName\":\"FOO_OTHER_ENDPOINT\"}}}}" || exit 1
+      [ "$("$1" --kubeconfig "$kc" -n "$ns" get "$xrk" foo -o jsonpath="{.spec.publish.railway.variableName}")" = FOO_ENDPOINT ]' \
+      _ "$a" "$xrk" "$KC" "RailwayPublishTarget ${t1} from namespace ${a}" "$nsmsg" "${ka[@]}"
+    check "one door publish: nothing was published for Workload foo: no Railway Variable is composed for it in ${a} (read with the internal identity; its Ingress cannot become Ready)" bash -c '
+      out=$("$1" --kubeconfig "$2" -n "$3" get variables.railway.m.crossplane.io -l crossplane.io/composite=foo -o name) || exit 1
+      [ -z "$out" ]' _ "$BIN/kubectl" "$KC" "$a"
+    check "one door publish: narrowed: the applier's removal of spec.publish from Workload foo (JSON patch) is admitted and spec.publish is gone (read with the internal identity)" bash -c '
+      "$1" "${@:5}" -n "$2" patch "$3" foo --type=json -p "[{\"op\":\"remove\",\"path\":\"/spec/publish\"}]" >/dev/null || exit 1
+      [ -z "$("$1" --kubeconfig "$4" -n "$2" get "$3" foo -o jsonpath="{.spec.publish}")" ]' \
+      _ "$BIN/kubectl" "$a" "$xrk" "$KC" "${ka[@]:1}"
+  else
+    printf 'one door publish: the narrowed target %s did not reach the policy within 15 s, so the real UPDATE checks (label, variableName change, removal of spec.publish) were not run\n' "$t1" >&2
+  fi
+  check "one door publish: the applier's delete of Workload foo in ${a} is admitted (the policy does not match DELETE) and it is gone within 60 s" bash -c '
+    "$1" "${@:4}" -n "$2" delete "$3" foo --wait=false >/dev/null || exit 1
+    for i in $(seq 1 60); do "$1" "${@:4}" -n "$2" get "$3" foo >/dev/null 2>&1 || exit 0; sleep 1; done; exit 1' \
+    _ "$BIN/kubectl" "$a" "$xrk" "${ka[@]:1}"
+}
+
 # one_door_run LOG ONE_DOOR MANIFESTS_DIR [CROSSPLANE_NS]: run the supervisor's
 # own one_door_apply against the running plane, as a boot would, without a
 # restart. control-plane.sh is sourced in a subshell (sourcing only defines
@@ -3508,15 +3802,15 @@ one_door_run() {
 # one_door_restore LOG: put the one door back as the plane booted it
 # (one_door_run with the door on, the plane's own manifests dir and
 # namespace) and assert the normal state: the status is exactly "enforced",
-# and both policies, both bindings and the applier ClusterRole and
-# ClusterRoleBinding exist. Reads no local of verify, so the EXIT trap of
-# one_door_states_probe can call it.
+# and the three policies (door, guard, publish allowlist), their bindings
+# and the applier ClusterRole and ClusterRoleBinding exist. Reads no local of
+# verify, so the EXIT trap of one_door_states_probe can call it.
 one_door_restore() {
   local st k=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig")
   st="$(one_door_run "$1" true "${CONTROL_PLANE_MANIFESTS_DIR}")" || return 1
   [ "$st" = enforced ] || return 1
-  "${k[@]}" get validatingadmissionpolicies.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard >/dev/null 2>&1 \
-    && "${k[@]}" get validatingadmissionpolicybindings.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard >/dev/null 2>&1 \
+  "${k[@]}" get validatingadmissionpolicies.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard control-plane-applier-publish >/dev/null 2>&1 \
+    && "${k[@]}" get validatingadmissionpolicybindings.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard control-plane-applier-publish >/dev/null 2>&1 \
     && "${k[@]}" get clusterrole.rbac.authorization.k8s.io/control-plane-applier clusterrolebinding.rbac.authorization.k8s.io/control-plane-applier >/dev/null 2>&1
 }
 
@@ -3592,11 +3886,13 @@ one_door_states_rescue() {
 #      its guard did not apply"), deletes ClusterRoleBinding
 #      control-plane-applier, so the applier is Forbidden; the restore brings
 #      the binding back and the applier is admitted again;
+#   e2. a dir without applier-publish.yaml does the same ("withheld: its
+#      publish allowlist policy did not apply"), and the restore likewise;
 #   f. CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns withholds it as well
 #      ("withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system")
 #      and deletes the binding.
 # Every degraded state is followed by a restore with the defaults that is
-# asserted (status "enforced", both policies and bindings, the applier RBAC);
+# asserted (status "enforced", the three policies and bindings, the applier RBAC);
 # a failed restore ends the cases. The probe ends, whatever happened, with a
 # final restore and the same assertion, plus the admin refused again, and an
 # EXIT trap restores the door if verify is interrupted or aborted meanwhile.
@@ -3622,7 +3918,7 @@ one_door_states_probe() {
   # Whatever the cases did: the normal state, asserted. The rescue trap stays
   # armed through this restore and is cleared only once it succeeded; after a
   # failed one it stays armed, so verify's exit tries the restore once more.
-  check "one door states: final restore: one_door_apply with the plane's settings reports 'enforced', and both policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
+  check "one door states: final restore: one_door_apply with the plane's settings reports 'enforced', and the three policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
     one_door_restore "$log"
   if [ "${_check_ok}" != 1 ]; then
     printf 'the one door could NOT be restored after the states probe: the plane may run with the door off or the applier RBAC withheld. Restart it (%s down, then up); supervisor log lines in %s\n' "$0" "$log" >&2
@@ -3647,16 +3943,16 @@ one_door_states_cases() {
   local real="${CONTROL_PLANE_MANIFESTS_DIR}" wl="${work}/m/workload-probe-one-door.yaml"
   local crb=clusterrolebinding.rbac.authorization.k8s.io
 
-  checked "one door states: baseline: control-plane.sh sourced in a subshell with the plane's settings, its one_door_apply reports 'enforced', and both policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
+  checked "one door states: baseline: control-plane.sh sourced in a subshell with the plane's settings, its one_door_apply reports 'enforced', and the three policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
     one_door_restore "$log" || return 0
-  checked "one door states: namespace ${ns} created with the internal identity, the probe manifests written, and three scratch copies of the manifests dir prepared (without one-door.yaml; one-door.yaml naming another Group; without applier-guard.yaml)" \
+  checked "one door states: namespace ${ns} created with the internal identity, the probe manifests written, and four scratch copies of the manifests dir prepared (without one-door.yaml; one-door.yaml naming another Group; without applier-guard.yaml; without applier-publish.yaml)" \
     bash -c "$(declare -f one_door_manifests)"'
       k="$1" kc="$2" ns="$3" w="$4" r="$5"
       "$k" --kubeconfig "$kc" delete ns "$ns" --ignore-not-found --timeout=60s >/dev/null || exit 1
       "$k" --kubeconfig "$kc" create ns "$ns" >/dev/null || exit 1
       mkdir "$w/m" && one_door_manifests "$w/m" "$ns" || exit 1
-      for d in no-door bad-group no-guard; do mkdir "$w/$d" && cp "$r"/*.yaml "$w/$d"/ || exit 1; done
-      rm "$w/no-door/one-door.yaml" "$w/no-guard/applier-guard.yaml" || exit 1
+      for d in no-door bad-group no-guard no-publish; do mkdir "$w/$d" && cp "$r"/*.yaml "$w/$d"/ || exit 1; done
+      rm "$w/no-door/one-door.yaml" "$w/no-guard/applier-guard.yaml" "$w/no-publish/applier-publish.yaml" || exit 1
       sed -i "s/control-plane:appliers/control-plane:altered/g" "$w/bad-group/one-door.yaml" || exit 1
       ! grep -qF "control-plane:appliers" "$w/bad-group/one-door.yaml"' \
       _ "$BIN/kubectl" "$KC" "$ns" "$work" "$real" || return 0
@@ -3669,12 +3965,13 @@ one_door_states_cases() {
     one_door_absent "${vap}/control-plane-one-door" "${vapb}/control-plane-one-door"
   check "one door states: CONTROL_PLANE_ONE_DOOR=false: the exported admin's server-side dry-run create of a Workload in ${ns} is accepted (within 10 s)" \
     wait_until 10 "${kx[@]}" create --dry-run=server -f "$wl"
-  check "one door states: CONTROL_PLANE_ONE_DOOR=false: the guard (policy and binding control-plane-applier-guard) and the applier RBAC (ClusterRole and ClusterRoleBinding control-plane-applier) are still present" \
+  check "one door states: CONTROL_PLANE_ONE_DOOR=false: the guard and the publish allowlist (policies and bindings control-plane-applier-guard and control-plane-applier-publish) and the applier RBAC (ClusterRole and ClusterRoleBinding control-plane-applier) are still present" \
     "$BIN/kubectl" --kubeconfig "$KC" get "${vap}/control-plane-applier-guard" "${vapb}/control-plane-applier-guard" \
+      "${vap}/control-plane-applier-publish" "${vapb}/control-plane-applier-publish" \
       clusterrole.rbac.authorization.k8s.io/control-plane-applier "${crb}/control-plane-applier"
 
   # b. Back on.
-  checked "one door states: restored with the defaults after CONTROL_PLANE_ONE_DOOR=false: 'enforced', both policies and bindings and the applier RBAC present" \
+  checked "one door states: restored with the defaults after CONTROL_PLANE_ONE_DOOR=false: 'enforced', the three policies and bindings and the applier RBAC present" \
     one_door_restore "$log" || return 0
   check "one door states: after the restore the exported admin's server-side dry-run create of a Workload in ${ns} is refused with the door's message again (within 10 s)" \
     wait_until 10 one_door_refused "$ONE_DOOR_MSG" "${kx[@]}" create --dry-run=server -f "$wl"
@@ -3683,14 +3980,14 @@ one_door_states_cases() {
   one_door_state_set "$log" true "${work}/no-door"
   one_door_status_check "one door states: a manifests dir without one-door.yaml: one_door_apply reports 'NOT ENFORCED (one-door.yaml missing, ...)'" \
     starts "NOT ENFORCED (one-door.yaml missing"
-  checked "one door states: restored with the defaults after the missing one-door.yaml: 'enforced', both policies and bindings and the applier RBAC present" \
+  checked "one door states: restored with the defaults after the missing one-door.yaml: 'enforced', the three policies and bindings and the applier RBAC present" \
     one_door_restore "$log" || return 0
 
   # d. A door that would not admit the applier.
   one_door_state_set "$log" true "${work}/bad-group"
   one_door_status_check "one door states: one-door.yaml naming another Group (control-plane:altered): one_door_apply reports 'NOT ENFORCED (one-door.yaml does not name ...)'" \
     starts "NOT ENFORCED (one-door.yaml does not name"
-  checked "one door states: restored with the defaults after the altered one-door.yaml: 'enforced', both policies and bindings and the applier RBAC present" \
+  checked "one door states: restored with the defaults after the altered one-door.yaml: 'enforced', the three policies and bindings and the applier RBAC present" \
     one_door_restore "$log" || return 0
 
   # e. No guard manifest: the applier RBAC is withheld and unbound.
@@ -3701,9 +3998,23 @@ one_door_states_cases() {
     one_door_absent "${crb}/control-plane-applier"
   check "one door states: without applier-guard.yaml: the applier's server-side dry-run create of a Workload in ${ns} is Forbidden by RBAC (within 10 s)" \
     wait_until 10 one_door_forbidden "${ka[@]}" create --dry-run=server -f "$wl"
-  checked "one door states: restored with the defaults after the missing applier-guard.yaml: 'enforced', both policies and bindings and the applier RBAC (ClusterRoleBinding control-plane-applier back) present" \
+  checked "one door states: restored with the defaults after the missing applier-guard.yaml: 'enforced', the three policies and bindings and the applier RBAC (ClusterRoleBinding control-plane-applier back) present" \
     one_door_restore "$log" || return 0
   check "one door states: after the restore the applier's server-side dry-run create of a Workload in ${ns} is admitted again (within 10 s)" \
+    wait_until 10 "${ka[@]}" create --dry-run=server -f "$wl"
+
+  # e2. No publish allowlist manifest: the applier RBAC is withheld and
+  # unbound as well, the guard having applied.
+  one_door_state_set "$log" true "${work}/no-publish"
+  one_door_status_check "one door states: a manifests dir without applier-publish.yaml: one_door_apply reports the applier RBAC 'withheld: its publish allowlist policy did not apply'" \
+    has "withheld: its publish allowlist policy did not apply"
+  check "one door states: without applier-publish.yaml: ClusterRoleBinding control-plane-applier is gone" \
+    one_door_absent "${crb}/control-plane-applier"
+  check "one door states: without applier-publish.yaml: the applier's server-side dry-run create of a Workload in ${ns} is Forbidden by RBAC (within 10 s)" \
+    wait_until 10 one_door_forbidden "${ka[@]}" create --dry-run=server -f "$wl"
+  checked "one door states: restored with the defaults after the missing applier-publish.yaml: 'enforced', the three policies and bindings and the applier RBAC (ClusterRoleBinding control-plane-applier back) present" \
+    one_door_restore "$log" || return 0
+  check "one door states: after the restore without applier-publish.yaml the applier's server-side dry-run create of a Workload in ${ns} is admitted again (within 10 s)" \
     wait_until 10 "${ka[@]}" create --dry-run=server -f "$wl"
 
   # f. A moved Crossplane namespace: the guard's literal would protect the
@@ -3713,7 +4024,7 @@ one_door_states_cases() {
     has "withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system"
   check "one door states: CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: ClusterRoleBinding control-plane-applier is gone" \
     one_door_absent "${crb}/control-plane-applier"
-  checked "one door states: restored with the defaults after CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: 'enforced', both policies and bindings and the applier RBAC present" \
+  checked "one door states: restored with the defaults after CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: 'enforced', the three policies and bindings and the applier RBAC present" \
     one_door_restore "$log" || return 0
 }
 
@@ -4125,6 +4436,9 @@ verify() {
   # runs with the functions off as well. Then its other states, by sourcing
   # the supervisor (one_door_states_probe), which ends with the door restored.
   one_door_probe
+  # The applier's publish allowlist (applier-publish.yaml), with its own
+  # namespaces and RailwayPublishTargets, deleted at its end.
+  one_door_publish_probe
   one_door_states_probe
 
   say "cluster contents"

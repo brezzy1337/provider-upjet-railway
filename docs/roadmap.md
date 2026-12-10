@@ -350,7 +350,7 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     cluster in `sfo3` still waits for the owner.
   - **Step 1, the read-only identity:** merged as `6cc60ea` (PR #42) and deployed on 2026-12-10
     (deployment `5a58f01e`).
-  - **Step 2, the one door: built and harness-proven on 2026-12-10, draft PR #43, not merged or
+  - **Step 2, the one door: built and harness-proven on 2026-12-10, PR #43, not merged or
     live.** A ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and
     the plane's own controllers) change `KubernetesCluster`s and `Workload`s. The applier is not
     cluster-admin: its Secrets are write-only, it only reads `RailwayPublishTarget`s, and a guard,
@@ -360,6 +360,15 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     [The one door](architecture/control-plane.md#the-one-door), the runbook
     [The one door](getting-started/deploy-to-railway.md#the-one-door) and the
     [2026-12-10 report](reports/2026-12-10.md).
+  - **Step 2b, the applier checked against the publish allowlist at admission: built and
+    harness-proven on 2026-12-10, on its own branch stacked on PR #43, not merged or live.** A
+    third ValidatingAdmissionPolicy, `control-plane-applier-publish`, refuses the applier's create
+    of a publishing `Workload`, or its change of `spec.publish`, when the `RailwayPublishTarget` it
+    names does not list the Workload's namespace or variable; a second layer over the
+    Composition's check, which stays. The applier's RBAC is withheld when the policy does not
+    apply. Native harness 380 PASS, 0 FAIL, 2 SKIP (348 before). See
+    [The applier](platform/applier.md) and the
+    [2026-12-10 report](reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist).
   - **Step 3, plan/apply: prerequisites found in the review of step 2.**
     - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
       dedicated namespace such as `control-plane-state`; not `default` or another system namespace;

@@ -1,8 +1,9 @@
 # Deploy the control plane to Railway
 
 _Last updated 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
-what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`; proven on
-the native harness, not yet on Railway); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
+what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`; then the
+applier's publish allowlist policy, its banner statuses and refusals; proven on the native
+harness, not yet on Railway); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
 and the old names no longer read; the GitHub App's repository access added to the connection step; Later deploys rewritten around the GitHub connection,
 Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
@@ -48,7 +49,7 @@ different value is not a rename but a new key, which leaves every Secret in etcd
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CONTROL_PLANE_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CONTROL_PLANE_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
 | `CONTROL_PLANE_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 | `CONTROL_PLANE_ONE_DOOR` | not needed (default `true`) | `true` keeps [the one door](#the-one-door) shut: only `kubeconfig-applier` changes `KubernetesCluster`s and `Workload`s. `false` is the recovery switch, which removes the admission policy at the next boot. Any other value fails the boot with a `FATAL` line that names the variable |
-| `CONTROL_PLANE_MANIFESTS_DIR` | not needed (default `${CONTROL_PLANE_HOME}/manifests`, `/var/lib/control-plane/manifests` in the image) | Where the supervisor reads its own manifests: the one door's `applier-guard.yaml`, `applier.yaml` and `one-door.yaml`, and the dashboard's `dashboard-reader.yaml`. The image ships them there; unset and empty both mean the default. A missing file costs the door or the dashboard with a `WARNING`, never the boot. See [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page |
+| `CONTROL_PLANE_MANIFESTS_DIR` | not needed (default `${CONTROL_PLANE_HOME}/manifests`, `/var/lib/control-plane/manifests` in the image) | Where the supervisor reads its own manifests: the one door's `applier-guard.yaml`, `applier-publish.yaml`, `applier.yaml` and `one-door.yaml`, and the dashboard's `dashboard-reader.yaml`. The image ships them there; unset and empty both mean the default. A missing file costs the door or the dashboard with a `WARNING`, never the boot. See [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
 hostname into the API server's serving certificate and `domain:port` into the exported kubeconfig.
@@ -188,6 +189,9 @@ What `kubeconfig-applier` cannot do:
   the `platform` of the examples.
 - **Edit `RailwayPublishTarget`s.** The publish allowlist is operator-owned; change it with
   `kubeconfig-external`.
+- **Publish outside a target's allowlist.** A `Workload` it creates, or whose `spec.publish` it
+  changes, is refused at admission unless the target it names lists the Workload's namespace and
+  variable ([The applier](../platform/applier.md)).
 - **Change RBAC, the admission policies, CRDs, Compositions or the providers.**
 
 The full rules, and why, are under [The one door](../architecture/control-plane.md#the-one-door)
@@ -328,7 +332,7 @@ existing kubeconfig only needs its server URL updated.
 ## The one door
 
 _Added 2026-12-10, step 2 of the plan to make the plane act like Terraform (see the
-[roadmap](../roadmap.md)). Proven on the native harness only (draft PR #43); not yet merged or
+[roadmap](../roadmap.md)). Proven on the native harness only (PR #43); not yet merged or
 deployed to Railway when this was written. The recovery switch has been driven on the harness,
 not through a real restart and not on Railway. The design, the identities and the guard's rules
 are under [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page._
@@ -347,9 +351,12 @@ changes to KubernetesClusters and Workloads go through the applier identity (kub
 `KubernetesCluster` or `Workload` stuck on a finalizer is patched with it too. Reading is not
 affected: the admin can still `get` and `describe` everything. The door covers no other kind and
 does not match status writes. If the applier is refused as well, read the `one door:` banner line
-below. If the applier is refused with `the applier may not ...`, the object or Secret is in one of
-the protected namespaces (see [Which kubeconfig for what](#which-kubeconfig-for-what)); use a
-namespace of your own.
+below. If the applier is refused with `the applier may not write ...` or `the applier may not
+create or change ...`, the object or Secret is in one of the protected namespaces (see
+[Which kubeconfig for what](#which-kubeconfig-for-what)); use a namespace of your own. If it is
+refused with `the applier may not publish ...`, the `RailwayPublishTarget` the `Workload` names
+does not list its namespace or its variable; the message names which, and
+[The applier](../platform/applier.md#when-you-are-refused) gives the fix for each message.
 
 **The banner line to look for.** The door is re-applied at every boot, before Crossplane starts,
 so a hand edit lasts until the next boot; a failure never stops the boot and is a `WARNING` in the
@@ -363,10 +370,12 @@ the `dashboard:` line, the door's state:
 
 | Banner | Meaning |
 |--------|---------|
-| `one door: enforced` | The door, the applier's guard and the applier's permissions were applied. |
-| `one door: enforced, but the applier RBAC is missing (withheld: its guard did not apply, see log)` | The guard `control-plane-applier-guard` could not be applied, so the applier's permissions were withheld and its ClusterRoleBinding deleted: no external identity can change the two kinds. Fix the cause the log names and redeploy, or use the recovery switch. |
+| `one door: enforced` | The door, the applier's guard, its publish allowlist policy and its permissions were applied. |
+| `one door: enforced, but the applier RBAC is missing (withheld: its guard did not apply, see log)` | The guard `control-plane-applier-guard` could not be applied (its file missing, not naming `control-plane:appliers`, or the apply failed), so the applier's permissions were withheld and its ClusterRoleBinding deleted: no external identity can change the two kinds. Fix the cause the log names and redeploy, or use the recovery switch. |
+| `one door: enforced, but the applier RBAC is missing (withheld: its guard did not apply, nor its publish allowlist policy, see log)` | As above, and the publish allowlist policy `control-plane-applier-publish` could not be applied either. |
+| `one door: enforced, but the applier RBAC is missing (withheld: its publish allowlist policy did not apply, see log)` | The guard applied, but the publish allowlist policy `control-plane-applier-publish` (`applier-publish.yaml`) could not be applied, so the permissions were withheld and the ClusterRoleBinding deleted, as above. |
 | `one door: enforced, but the applier RBAC is missing (withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system, see log)` | As above, because the guard protects `crossplane-system` by name. Unset `CONTROL_PLANE_CROSSPLANE_NAMESPACE` or set it back to `crossplane-system`, and redeploy. |
-| `one door: enforced, but the applier RBAC is missing (see log)` | The guard applied, but `applier.yaml` was missing, did not bind `control-plane:appliers`, or could not be applied. |
+| `one door: enforced, but the applier RBAC is missing (see log)` | Both policies applied, but `applier.yaml` was missing, did not bind `control-plane:appliers`, or could not be applied. |
 | `one door: NOT ENFORCED (one-door.yaml missing, see log)` | The door's manifest is not in `CONTROL_PLANE_MANIFESTS_DIR`. A door applied by an earlier boot, if any, is still in place. |
 | `one door: NOT ENFORCED (one-door.yaml does not name control-plane:appliers, see log)` | The manifest would lock the applier out, so it was not applied. A door from an earlier boot, if any, is still in place. |
 | `one door: NOT ENFORCED (apply failed, see log)` | The apply failed three times. A door from an earlier boot, if any, is still in place. |
@@ -374,17 +383,17 @@ the `dashboard:` line, the door's state:
 | `one door: off requested (CONTROL_PLANE_ONE_DOOR=false) but the policy could not be removed, see log` | The switch is on but the delete failed; the log gives the admin command that removes the door by hand. |
 
 A `NOT ENFORCED` or `off` line can end with `; the applier RBAC is missing (...)`, with one of the
-three reasons above, when the applier's permissions are missing as well.
+five reasons above, when the applier's permissions are missing as well.
 
 **The recovery switch.** Set the service variable `CONTROL_PLANE_ONE_DOOR` to `false` (service,
 Variables) and make sure a deployment follows: `railway variable set` redeploys by itself (seen on
 2026-12-09), and a variable edited in the dashboard may need a redeploy. At boot the supervisor
 then deletes the door's binding and policy instead of applying them, logs a `WARNING`, and the
 banner reads `one door: off (CONTROL_PLANE_ONE_DOOR=false)`; the admin kubeconfig can then change
-the two kinds directly. The applier's guard and permissions are applied either way, so
-`kubeconfig-applier` keeps working. To shut the door again, set the variable to `true` or delete
-it, and redeploy. Any value other than `true` or `false` fails the boot with a `FATAL` line, so a
-typo neither turns the door off nor leaves it on unnoticed.
+the two kinds directly. The applier's guard, its publish allowlist policy and its permissions are
+applied either way, so `kubeconfig-applier` keeps working. To shut the door again, set the
+variable to `true` or delete it, and redeploy. Any value other than `true` or `false` fails the
+boot with a `FATAL` line, so a typo neither turns the door off nor leaves it on unnoticed.
 
 **The limit.** The admin kubeconfig is `system:masters`: it can remove the door or impersonate the
 applier group, so the door guards against mistakes and stray writes, not against the plane's own
