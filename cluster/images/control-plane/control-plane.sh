@@ -558,6 +558,9 @@ kc_retry() {
 # are not YAML comments (a line whose first non-blank character is # is
 # skipped): every one of these files explains the Group in its header, and a
 # header that mentions it must not stand in for an expression that does not.
+# The "names" check is lexical, not structural: a trailing comment on an
+# expression line, or the quoted group inside a message string, still counts;
+# it guards against a mis-edited file, not an attacker.
 # The match is a fixed string, never a pattern. Read in the shell rather than
 # with grep -v piped into grep -q, whose early exit would fail the pipeline
 # under pipefail. A file that does not name the group would bind or admit

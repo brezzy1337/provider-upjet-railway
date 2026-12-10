@@ -84,15 +84,24 @@
 # the supervisor refuses to apply this file when the name is missing from it
 # (comment lines do not count).
 #
-# Hazard: failurePolicy Fail with a paramKind. While the RailwayPublishTarget
-# CRD is missing or not yet established, the paramKind does not resolve, the
-# API server treats the policy as misconfigured and refuses the creates and
-# updates of Workloads, for every identity, not only the applier. At boot
-# this is the time before step 11 applies the CRD, when Workloads do not
-# exist either. Afterwards it happens only if the CRD is deleted. Repair with the admin kubeconfig: re-apply the
-# CRD (cluster/compositions/railwaypublishtarget/crd.yaml, or redeploy), or
-# delete the binding, which leaves the Composition as the only layer until
-# the next boot: kubectl delete validatingadmissionpolicybinding
+# failurePolicy Ignore, and what it costs. With failurePolicy Ignore an
+# evaluation error, or a paramKind the API server cannot resolve (the
+# RailwayPublishTarget CRD missing or not yet established), admits the write
+# instead of refusing it, and the Workload Composition still decides. This was
+# chosen because the layer is advisory and must not be able to stop Workload
+# writes (owner decision 2026-12-10, review of PR #45): with Fail, either case
+# would refuse the creates and updates of Workloads. So a Workload whose
+# publish block makes an expression fail is admitted by this policy and left
+# to the Composition (the Workload schema requires spec.publish.railway and
+# its targetRef, so the API server refuses a Workload without them first).
+# The sibling policies applier-guard.yaml and one-door.yaml keep failurePolicy
+# Fail because they are enforcing controls: there, a policy that cannot be
+# evaluated must refuse the write. The behaviour with the CRD missing has not
+# been run on the harness. If Workload writes are ever refused by this policy
+# unexpectedly, repair with the admin kubeconfig: re-apply the CRD
+# (cluster/compositions/railwaypublishtarget/crd.yaml, or redeploy), or delete
+# the binding, which leaves the Composition as the only layer until the next
+# boot: kubectl delete validatingadmissionpolicybinding
 # control-plane-applier-publish
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -101,7 +110,7 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: control-plane-supervisor
 spec:
-  failurePolicy: Fail
+  failurePolicy: Ignore
   paramKind:
     apiVersion: platform.railway.crossplane.io/v1alpha1
     kind: RailwayPublishTarget

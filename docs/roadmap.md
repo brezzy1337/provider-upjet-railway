@@ -368,7 +368,8 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     ValidatingAdmissionPolicy, `control-plane-applier-publish`, refuses the applier's create of a
     publishing `Workload`, or its change of `spec.publish`, when the `RailwayPublishTarget` it
     names exists and does not list the Workload's namespace or variable. It is early feedback, a
-    second layer over the Composition's check, which remains the enforcing layer. By the owner's
+    second layer over the Composition's check, which remains the enforcing layer; being advisory,
+    it has `failurePolicy: Ignore`. By the owner's
     decision at the review (2026-12-10), a policy that does not apply no longer withholds the
     applier's RBAC: the supervisor applies it best effort, with a `WARNING` and a note on the
     banner's `one door:` line when it fails. Native harness 390 PASS, 0 FAIL, 2 SKIP after the

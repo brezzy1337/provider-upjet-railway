@@ -67,12 +67,15 @@ From its ClusterRole `control-plane-applier`
 | The Composition's allowlist check | The `Workload` Composition, after admission | Publishing for every writer, not only the applier: a target that does not exist, a namespace or variable the target does not list, also when the target is narrowed after the Workload was admitted (the variable is then frozen). It refuses in `status.publish`, not at admission. |
 
 The manifests are in `cluster/images/control-plane/manifests/`. The three policies are evaluated
-inside the API server with `failurePolicy: Fail`. The supervisor applies the guard and the publish
-allowlist policy at every boot, with the door on or off.
+inside the API server: the door and the guard with `failurePolicy: Fail`, the publish allowlist
+policy with `failurePolicy: Ignore`, because it is advisory and must not be able to stop
+`Workload` writes. The supervisor applies the guard and the publish allowlist policy at every
+boot, with the door on or off.
 
 - **The guard gates the applier's RBAC.** When the guard did not apply, the applier holds no
   rights at all and the `control plane UP` banner says why
-  ([the banner table](../getting-started/deploy-to-railway.md#the-one-door)).
+  ([the banner table](../getting-started/deploy-to-railway.md#the-one-door)). The RBAC is also
+  withheld when `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is not `crossplane-system`.
 - **The publish allowlist policy gates nothing** (the owner's decision, 2026-12-10). It is applied
   best effort. When it does not apply, the applier keeps its RBAC, the log carries a `WARNING`,
   and the banner's `one door:` line ends with `the applier publish allowlist is not enforced at
@@ -121,8 +124,11 @@ switch `CONTROL_PLANE_ONE_DOOR=false` the admin changes `Workload`s directly, an
 Composition checks its publishing. The layers guard against mistakes and stray writes, not against
 the plane's own superuser; the supervisor re-applies them at every boot.
 
-The publish allowlist policy depends on the `RailwayPublishTarget` CRD. If that CRD is missing,
-`Workload` creates and updates are refused until it is back; the runbook has the repair under
+The publish allowlist policy reads the `RailwayPublishTarget` CRD. If that CRD is missing or not
+established, or one of the policy's expressions fails, the write is admitted (`failurePolicy:
+Ignore`) and the Composition decides; the early refusal at admission is then missing. The
+behaviour with the CRD missing has not been run. If the policy ever refuses a `Workload` write
+unexpectedly, the runbook has the repair under
 [The one door](../getting-started/deploy-to-railway.md#the-one-door) (not run).
 
 There is no revocation: a leaked `kubeconfig-applier` stays valid until it expires, and outside

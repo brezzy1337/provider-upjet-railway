@@ -415,12 +415,19 @@ every writer and every later change to a target (the freeze on revoke). That is 
 gates nothing at boot (step 2a, below). What it does not check is listed under
 [The applier is checked at admission too](../platform/publish-to-railway.md#the-applier-is-checked-at-admission-too).
 
-A hazard comes with `failurePolicy: Fail` and a `paramKind`: while the `RailwayPublishTarget` CRD
-is missing or not established, the `paramKind` does not resolve and the API server refuses
-`Workload` creates and updates. At boot that is the time before step 11 creates the CRD, when no
-`Workload` exists either; afterwards it takes a deleted CRD. This is the API server's documented
-behaviour, stated in the manifest's header; it was not run on the harness. The repair is in the
-runbook, under [The one door](../getting-started/deploy-to-railway.md#the-one-door).
+`failurePolicy` is `Ignore` for this policy, changed from `Fail` at the second review of PR #45
+on 2026-12-10: an advisory layer must not be able to stop `Workload` writes. With `Ignore`, an
+evaluation error, or a `paramKind` the API server cannot resolve (the `RailwayPublishTarget` CRD
+missing or not established), admits the write, and the Composition still decides. With `Fail`,
+either case would have refused `Workload` creates and updates. So a `Workload` whose publish block
+makes an expression fail is admitted by this policy and left to the Composition; the `Workload`
+schema requires `spec.publish.railway` and its `targetRef`, so the API server's schema validation
+refuses a `Workload` without them before either layer. The guard and the door keep
+`failurePolicy: Fail` because they are enforcing controls: there, a policy that cannot be
+evaluated must refuse the write. The behaviour with the CRD missing was not run on the harness;
+the manifest's header states it. Should this policy ever refuse `Workload` writes unexpectedly,
+the repair is in the runbook, under
+[The one door](../getting-started/deploy-to-railway.md#the-one-door).
 
 Design note, `parameterNotFoundAction: Allow`. With no target at all, the policy admits, and a
 `targetRef` that names no existing target is admitted too, since no single per-target evaluation

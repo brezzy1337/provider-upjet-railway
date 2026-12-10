@@ -366,14 +366,16 @@ refused with `the applier may not publish ...`, the `RailwayPublishTarget` the `
 does not list its namespace or its variable; the message names which, and
 [The applier](../platform/applier.md#when-you-are-refused) gives the fix for each message.
 
-**If every `Workload` create and update is refused** (not run; from the API server's documented
-behaviour, stated in the header of `applier-publish.yaml`). The publish allowlist policy has
-`failurePolicy: Fail` and reads `RailwayPublishTarget`s as its parameters, so while the
-`RailwayPublishTarget` CRD is missing or not established, the API server refuses `Workload` creates
-and updates. Repair with the admin kubeconfig: re-apply the CRD
-(`cluster/compositions/railwaypublishtarget/crd.yaml`, or redeploy), or delete the binding with
+**The publish allowlist policy cannot refuse on an error.** It has `failurePolicy: Ignore` (since
+the second review of PR #45): when one of its expressions fails, or while the
+`RailwayPublishTarget` CRD it reads its parameters from is missing or not established, the API
+server admits the write and the `Workload` Composition still decides. The behaviour with the CRD
+missing has not been run on the harness; it is stated in the header of `applier-publish.yaml`.
+**If a publishing `Workload` write is refused by `control-plane-applier-publish` unexpectedly**
+(repair not run): with the admin kubeconfig, delete the binding with
 `kubectl delete validatingadmissionpolicybinding control-plane-applier-publish`, which leaves the
-Composition as the only check until the next boot applies the binding again.
+Composition as the only check until the next boot applies the binding again; or re-apply the CRD
+(`cluster/compositions/railwaypublishtarget/crd.yaml`), or redeploy.
 
 **The banner line to look for.** The door is re-applied at every boot, before Crossplane starts,
 so a hand edit lasts until the next boot; a failure never stops the boot and is a `WARNING` in the
