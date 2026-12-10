@@ -2,7 +2,10 @@
 # 3, item 2). One pipeline step renders, through function-go-templating, a
 # namespaced provider-upjet-digitalocean v1.0.2 Cluster and the two namespaced
 # ProviderConfigs (kubernetes.m.crossplane.io, helm.m.crossplane.io) named after
-# the composite that the Workload API (item 3) targets; function-auto-ready
+# the composite that the Workload API (item 3) targets, plus a Role and
+# RoleBinding that let the admin dashboard's read-only identity get the
+# kubeconfig Secret, by name (see docs/platform/admin-dashboard.md; not in
+# the namespace crossplane-system, see the Role below); function-auto-ready
 # marks the composite Ready once the Cluster is (the ProviderConfigs are marked
 # ready by the template). The Cluster relies on the CRD default
 # providerConfigRef (ClusterProviderConfig/default), which the supervisor writes
@@ -133,6 +136,59 @@ spec:
                 namespace: {{ $xr.metadata.namespace | quote }}
                 name: {{ $secretName | quote }}
                 key: attribute.kube_config.0.raw_config
+          {{- end }}
+          {{- /* Not in crossplane-system, the plane's own namespace: it holds the
+                 provider token Secrets and Crossplane's own, and the tenant chooses
+                 spec.connectionSecretName, so a grant there could name one of them.
+                 The literal mirrors the supervisor's default
+                 CONTROL_PLANE_CROSSPLANE_NAMESPACE (a Composition cannot read the
+                 supervisor's variables); a plane that changes that default must
+                 change this line too. Everything else above and below still
+                 renders: the cluster works, and only the dashboard cannot read its
+                 kubeconfig (its page says "could not be read"). */}}
+          {{- $xrNamespace := $xr.metadata.namespace | default "" }}
+          {{- if not (has $xrNamespace (list "crossplane-system" "kube-system" "kube-public" "kube-node-lease" "default")) }}
+          ---
+          # The admin dashboard's read of this cluster's kubeconfig. The
+          # dashboard generator runs as the read-only group
+          # control-plane:dashboard-readers (the supervisor's step 12), which has
+          # no Secret access of its own: a cluster-wide read would include the
+          # Railway and DigitalOcean provider tokens. This Role grants get on
+          # one Secret, the kubeconfig Secret above, by name and in the
+          # composite's namespace only; the RoleBinding gives it to that group.
+          # Named after the composite so two clusters in one namespace do not
+          # collide. Neither kind reports a Ready condition, hence the ready
+          # annotation (see the ProviderConfigs above); they are ready when
+          # they exist.
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: {{ printf "%s-dashboard-reader" $name | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "dashboard-reader-role" }}
+              gotemplating.fn.crossplane.io/ready: "True"
+          rules:
+          - apiGroups: [""]
+            resources: ["secrets"]
+            resourceNames: [{{ $secretName | quote }}]
+            verbs: ["get"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: {{ printf "%s-dashboard-reader" $name | quote }}
+            annotations:
+              {{ setResourceNameAnnotation "dashboard-reader-rolebinding" }}
+              gotemplating.fn.crossplane.io/ready: "True"
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: {{ printf "%s-dashboard-reader" $name | quote }}
+          subjects:
+          - apiGroup: rbac.authorization.k8s.io
+            kind: Group
+            # A contract with the supervisor (step 12, dashboard_rbac_apply).
+            name: "control-plane:dashboard-readers"
           {{- end }}
           ---
           # Composite status: a document of the composite's own type without a

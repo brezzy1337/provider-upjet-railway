@@ -4,8 +4,11 @@
 #
 #   hack/admin-dashboard.sh [--kubeconfig FILE] [--output FILE] [--namespace NS]...
 #
-# Admin only, run locally with the plane's admin kubeconfig. It reads the two
-# product APIs of the plane (KubernetesCluster and Workload, group
+# Admin only. In the plane the supervisor runs it as the read-only identity
+# control-plane:dashboard-readers (get and list on the two product APIs, get
+# on ProviderConfigs, and get on each KubernetesCluster's kubeconfig Secret by
+# name); from a laptop it takes any kubeconfig that can read those objects.
+# It reads the two product APIs of the plane (KubernetesCluster and Workload, group
 # platform.railway.crossplane.io) and writes one self-contained page: no
 # service, no login, nothing deployed, no JavaScript, no external asset. The
 # page is grouped by plane namespace (one per user): the clusters, under each
@@ -72,12 +75,15 @@ usage() {
   cat <<'EOF'
 usage: hack/admin-dashboard.sh [--kubeconfig FILE] [--output FILE] [--namespace NS]...
 
-Reads the control plane with its admin kubeconfig and writes the admin
-dashboard as one static HTML page (clusters, workloads and their pods, grouped
-by plane namespace).
+Reads the control plane and writes the admin dashboard as one static HTML
+page (clusters, workloads and their pods, grouped by plane namespace). In the
+plane it runs as the read-only control-plane:dashboard-readers identity; from
+a laptop any kubeconfig that can read those objects will do.
 
-  --kubeconfig FILE  the plane's admin kubeconfig (default: $KUBECONFIG, then
-                     kubectl's default)
+  --kubeconfig FILE  a kubeconfig of the plane that can list KubernetesClusters
+                     and Workloads, get ProviderConfigs and get the kubeconfig
+                     Secrets they name (default: $KUBECONFIG, then kubectl's
+                     default)
   --output FILE      the page (default: .work/admin-dashboard/index.html under
                      the repository root; .work is git-ignored), created with
                      mode 600
@@ -143,7 +149,7 @@ for n in ${NAMESPACES[@]+"${NAMESPACES[@]}"}; do
   [[ "$n" =~ ${DNS_LABEL} ]] || usage_error "--namespace ${n} is not a namespace name"
 done
 if [ -n "${PLANE_KUBECONFIG}" ] && [ -z "${FIXTURES}" ] && [ ! -r "${PLANE_KUBECONFIG}" ]; then
-  die "cannot read the kubeconfig ${PLANE_KUBECONFIG}; pass the plane's admin kubeconfig with --kubeconfig"
+  die "cannot read the kubeconfig ${PLANE_KUBECONFIG}; pass a kubeconfig of the plane that can read its KubernetesClusters, Workloads, ProviderConfigs and their kubeconfig Secrets with --kubeconfig"
 fi
 
 command -v jq >/dev/null 2>&1 || die "jq is not installed; install jq (1.6 or later) and run again"

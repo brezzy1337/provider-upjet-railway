@@ -975,7 +975,7 @@ log under `CONTROL_PLANE_LOG_DIR`:
 | Process | Command | Listens on |
 |---------|---------|------------|
 | `dashboard` | `CONTROL_PLANE_DASHBOARD_BIN` (`cmd/dashboard`, Go standard library only) with `--listen 127.0.0.1:${CONTROL_PLANE_DASHBOARD_PORT}` and `--file`, plus, when `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true`, `--public-listen ${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND}:${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT}`, `--public-host ${RAILWAY_PUBLIC_DOMAIN}` and `--password-file ${CONTROL_PLANE_RUN_DIR}/dashboard/dashboard.password` | `127.0.0.1:8096` (harness 18096), loopback only, plus the opt-in `0.0.0.0:8097` (harness `127.0.0.1:18097`) behind HTTP Basic auth; neither is in the image's `EXPOSE` list |
-| `dashboard-generator` | a bash loop that runs `CONTROL_PLANE_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CONTROL_PLANE_DASHBOARD_INTERVAL` seconds with the internal admin kubeconfig, each run bounded by `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT` | nothing |
+| `dashboard-generator` | a bash loop that runs `CONTROL_PLANE_DASHBOARD_SCRIPT` (`hack/admin-dashboard.sh`, copied into the image) every `CONTROL_PLANE_DASHBOARD_INTERVAL` seconds with the read-only `kubeconfig-dashboard` (group `control-plane:dashboard-readers`, since 2026-12-09), each run bounded by `CONTROL_PLANE_DASHBOARD_RUN_TIMEOUT` | nothing |
 
 The page is `${CONTROL_PLANE_RUN_DIR}/dashboard/index.html` (directory 700, file 600): derived data, in the
 ephemeral run directory and never on the volume. The image gains `jq`, which the script needs; the
@@ -1005,10 +1005,12 @@ coreutils the image already had.
   flush, a bash loop); it was not measured.
 
 **No credential on a command line, and an emptied environment.** The generator's arguments are
-paths (the script, the internal admin kubeconfig, the page, the work directory) and numbers of
+paths (the script, the read-only kubeconfig, the page, the work directory) and numbers of
 seconds. It starts under `env -i` with only `PATH`, `HOME`, `KUBECTL`, `XDG_RUNTIME_DIR` and, when
-they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It still reads the plane with
-the internal admin kubeconfig, because the script has to read Secrets.
+they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`. It reads the plane with a read-only
+identity since 2026-12-09 (`control-plane:dashboard-readers`: the platform objects and
+`ProviderConfig`s, and each `KubernetesCluster`'s kubeconfig Secret through a Role that cluster
+composes; see [What the generator holds](../platform/admin-dashboard.md)).
 
 **A work directory the supervisor owns.** `XDG_RUNTIME_DIR` points the script's private directory
 at `DASHBOARD_WORK`, which `dashboard_work_prepare` creates with mode 700:

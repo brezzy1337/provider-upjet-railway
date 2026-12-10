@@ -294,13 +294,31 @@ Compositions. It starts two processes:
 | Process | What it does |
 |---------|--------------|
 | `dashboard` | A small web server, built from [`cmd/dashboard`](../../cmd/dashboard/main.go) with the Go standard library only. It serves one file on `127.0.0.1:8096` and, when `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true`, a second listener on `CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:CONTROL_PLANE_DASHBOARD_PUBLIC_PORT` (`0.0.0.0:8097` by default) behind HTTP Basic auth (see [Public URL](#public-url)). |
-| `dashboard-generator` | A loop that runs this page's script every interval, with the plane's internal admin kubeconfig, over all namespaces. The script replaces the page file atomically. |
+| `dashboard-generator` | A loop that runs this page's script every interval, with the read-only identity `control-plane-dashboard-reader` (group `control-plane:dashboard-readers`, since 2026-12-09), over all namespaces. The script replaces the page file atomically. |
 
 The interval and the other values named below are settings; their defaults are in the table under
 [Endpoint settings](#endpoint-settings).
 
-**What the generator holds.** It reads the plane with the plane's internal admin kubeconfig. It
-has to: the script reads the kubeconfig Secret of every cluster, in every namespace. Its
+**What the generator holds.** Since 2026-12-09 it reads the plane with its own client
+certificate, `control-plane-dashboard-reader` in the group `control-plane:dashboard-readers`,
+through `${CONTROL_PLANE_HOME}/kubeconfig-dashboard` (mode 600, issued every boot, never
+exported). The supervisor applies a ClusterRole and binding of the same name at step 12: `get` and
+`list` on `kubernetesclusters` and `workloads`, `get` on `providerconfigs`
+(`kubernetes.m.crossplane.io`), and nothing on Secrets. Each `KubernetesCluster` composes a Role
+and RoleBinding `<name>-dashboard-reader` in its namespace that grant `get` on its own kubeconfig
+Secret, by name. The identity can change nothing on the plane and cannot read the provider token
+Secrets. **Its blast radius is still every target cluster:** whoever holds it can read each
+cluster's kubeconfig, which is admin on that cluster, because the page needs those kubeconfigs to
+list pods. It protects the plane, not the target clusters. The remedy is a requirement of the Go
+collector that replaces the script: per-target read-only credentials (a ServiceAccount token the
+cluster's Composition installs), not the target's admin kubeconfig. The per-cluster grant follows
+the cluster's connection Secret name, which the tenant may choose (`spec.connectionSecretName`);
+it never covers a Secret in the plane's own namespace, `crossplane-system`, or in `kube-system`,
+`kube-public`, `kube-node-lease` or `default`, where the Composition renders no grant, and the
+supervisor sets the identity up only while the plane's namespace is `crossplane-system`. The collector will poll, so `get` and `list` suffice; there is no `watch`. A `ProviderConfig` whose Secret is not a
+`KubernetesCluster`'s connection Secret now shows as "could not be read". When the role cannot be
+applied, the dashboard is reported unavailable; the generator never falls back to the admin
+kubeconfig. Its
 environment is not the supervisor's. It is started with `env -i` and holds only these names:
 
 | Name | Value |
@@ -545,8 +563,9 @@ generator makes. These are the rules of the endpoint itself:
 - **Target kubeconfigs stay in a directory the supervisor owns and empties.** It is on tmpfs
   under `/dev/shm`, or in the run directory when `/dev/shm` is not writable, never on the volume
   (see [How the endpoint works](#how-the-endpoint-works)).
-- **The generator holds the plane's internal admin kubeconfig.** This is not reduced: the script
-  has to read the kubeconfig Secrets of every namespace. The kubeconfig is passed as a path.
+- **The generator holds a read-only identity** (since 2026-12-09): it reads the platform objects
+  and `ProviderConfig`s, and each cluster's kubeconfig Secret by name, and can write nothing.
+  The kubeconfig is passed as a path.
 - **The page file is private** to the plane's user: mode 600 in a directory of mode 700, off the
   volume.
 
@@ -991,8 +1010,9 @@ inside the plane's container instead of on the admin's machine. That changes whe
   prevent the request. Inside the plane the run is unattended, so a tenant can trigger it at no
   cost: a Workload, a `ProviderConfig` and a kubeconfig Secret in the tenant's namespace are
   enough, and the next run follows them.
-- **The generator holds the plane's internal admin kubeconfig.** It has to, to read the kubeconfig
-  Secrets of every namespace. Its environment is emptied to `PATH`, `HOME`, `KUBECTL`,
+- **The generator can read every cluster's kubeconfig.** Its identity is read-only on the plane
+  since 2026-12-09, but the page needs each target cluster's kubeconfig, and those are admin
+  credentials for the target clusters. Its environment is emptied to `PATH`, `HOME`, `KUBECTL`,
   `XDG_RUNTIME_DIR` and, when they are set, `ADMIN_DASHBOARD_REQUEST_TIMEOUT` and `GOMEMLIMIT`, so
   no other variable of the supervisor reaches the script or kubectl.
 - **The kubeconfigs are read on every run.** The generator reads the kubeconfig Secret of every

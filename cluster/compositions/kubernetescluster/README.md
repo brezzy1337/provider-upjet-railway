@@ -13,7 +13,7 @@ at boot with server-side apply, and `hack/native-cluster.sh verify` applies the 
 | File                            | What it is                                                                                                                                                                                              |
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `xrd.yaml`                      | Namespaced v2 XRD `kubernetesclusters.platform.railway.crossplane.io`, kind `KubernetesCluster`, version `v1alpha1`, `defaultCompositionRef: kubernetescluster-digitalocean`.                            |
-| `composition-digitalocean.yaml` | Composition `kubernetescluster-digitalocean`: `render` (function-go-templating, one `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster`, two namespaced `ProviderConfig`s named after the XR for the `Workload` API, plus the XR status), `ready` (function-auto-ready). |
+| `composition-digitalocean.yaml` | Composition `kubernetescluster-digitalocean`: `render` (function-go-templating, one `kubernetes.digitalocean.m.crossplane.io/v1alpha1 Cluster`, two namespaced `ProviderConfig`s named after the XR for the `Workload` API, a `Role` and `RoleBinding` that let the admin dashboard read the kubeconfig Secret by name, plus the XR status), `ready` (function-auto-ready). |
 | `README.md`                     | This file.                                                                                                                                                                                              |
 
 ## API contract
@@ -66,7 +66,7 @@ cluster running.
 
 The template reads the composite (`$xr`), looks up the observed composed Cluster with
 `getComposedResource . "cluster"` (a nil map on the first pass; sprig's `dig` returns its default
-for a nil map, so no guard is needed) and emits four documents:
+for a nil map, so no guard is needed) and emits up to six documents (the Role and RoleBinding are skipped in the plane's own and the Kubernetes system namespaces):
 
 1. **`Cluster`** (`kubernetes.digitalocean.m.crossplane.io/v1alpha1`, composition resource name
    `cluster`), inside `{{ if eq $spec.provider "digitalocean" }}`. `spec.forProvider.name` is the
@@ -89,7 +89,29 @@ for a nil map, so no guard is needed) and emits four documents:
    every Object and Release at them. See [the key name](#the-providerconfig-key) and
    [readiness](#providerconfig-readiness) below. Inside the `digitalocean` branch, because the key
    name is this provider's.
-3. **Status** of the composite: a document with the XR's own `apiVersion`/`kind`, no
+3. **A `Role` and a `RoleBinding`** (`rbac.authorization.k8s.io/v1`, composition resource names
+   `dashboard-reader-role` and `dashboard-reader-rolebinding`), both named
+   `<metadata.name>-dashboard-reader` in the XR's namespace. The Role grants `get` on `secrets` with
+   `resourceNames` set to the kubeconfig Secret's name above and nothing else; the RoleBinding gives
+   it to the Group `control-plane:dashboard-readers`, the read-only identity the supervisor runs the
+   admin dashboard generator as. That identity has no Secret access of its own (a cluster-wide read
+   would include the Railway and DigitalOcean provider token Secrets), so this pair is how the
+   dashboard reads one cluster's kubeconfig, by name. Both carry the
+   `gotemplating.fn.crossplane.io/ready: "True"` annotation for the reason given under
+   [readiness](#providerconfig-readiness): they are ready when they exist. Outside the
+   `digitalocean` branch, because the Secret name is the XRD's contract, not the provider's.
+   **Not rendered when the XR's namespace is `crossplane-system`**, the plane's own namespace,
+   which holds the provider token Secrets and Crossplane's own: `spec.connectionSecretName` is the
+   tenant's choice, so a grant there could name one of those Secrets. The template compares against
+   the literal `crossplane-system`, the supervisor's default `CONTROL_PLANE_CROSSPLANE_NAMESPACE` (a
+   Composition cannot read the supervisor's variables), and also skips `kube-system`,
+   `kube-public`, `kube-node-lease` and `default`. The supervisor does not set the reader identity
+   up at all when `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is not `crossplane-system`, so a moved
+   namespace cannot turn this guard into a grant. Everything else is rendered as usual in that namespace and the
+   cluster works; only the admin dashboard cannot read its kubeconfig, and its page reports the
+   cluster as one that could not be read. The Group name `control-plane:dashboard-readers` is a
+   contract with the supervisor (step 12, `dashboard_rbac_apply`, `DASHBOARD_READER_GROUP`).
+4. **Status** of the composite: a document with the XR's own `apiVersion`/`kind`, no
    composition-resource-name annotation and only a `status`, which function-go-templating treats as
    a status update rather than a composed resource (it merges the document's `status` into the
    desired composite's, creating it when absent). Emitted on every pass: `kubeconfigSecretName` is
@@ -183,7 +205,8 @@ which the details are absent and, applied server-side, drops keys the provider h
 
 The Secret holds cluster-admin credentials: anyone who can read Secrets in the XR's namespace holds
 cluster-admin on the DOKS cluster. Put `KubernetesCluster` resources in a namespace platform admins
-own, never `crossplane-system`. Two XRs in one namespace with the same `connectionSecretName`
+own, never `crossplane-system` (where, besides, the dashboard gets no grant on the Secret; see
+item 3 above). Two XRs in one namespace with the same `connectionSecretName`
 would fight over the Secret; the default name avoids that.
 
 **Credential expiry.** DOKS credentials expire seven days after they are issued
