@@ -250,13 +250,17 @@ spec:
   connectionSecretName: hermes-dev-kubeconfig   # the default; shown for the contract
 ```
 
+KubernetesClusters change only through the applier kubeconfig (the one door), so the `apply` and
+`delete` below name it; the reads use the admin kubeconfig, as the applier cannot read the
+composed Cluster or any Secret.
+
 ```sh
-kubectl apply -f kubernetescluster.yaml
+kubectl --kubeconfig .work/kubeconfig-applier apply -f kubernetescluster.yaml
 kubectl get kubernetescluster hermes-dev -n platform            # SYNCED, READY
 kubectl get cluster.kubernetes.digitalocean.m.crossplane.io -n platform -l crossplane.io/composite=hermes-dev
 kubectl get providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io -n platform   # both named hermes-dev
 kubectl get secret hermes-dev-kubeconfig -n platform -o jsonpath='{.data}' | head -c 200   # keys only; do not print values
-kubectl delete kubernetescluster hermes-dev -n platform         # the Cluster and its Secret go with it
+kubectl --kubeconfig .work/kubeconfig-applier delete kubernetescluster hermes-dev -n platform   # the Cluster and its Secret go with it
 ```
 
 No `spec.crossplane.compositionRef` is needed: the XRD's `defaultCompositionRef` selects

@@ -214,8 +214,10 @@ expiry. The two CAs stay long-lived. `CONTROL_PLANE_TLS_MIN_VERSION` defaults to
 
 Two limits to be plain about. Nothing revokes a certificate: a kubeconfig issued before this change,
 or one that leaks, stays valid until its own expiry against the same CA, and rotating the CA is the
-only revocation. And `ca.key` lives on the volume next to the data, so whoever holds the volume can
-mint any credential; the 90-day limit protects against a leaked kubeconfig, not a leaked volume.
+only revocation; the supervisor has no procedure for rotating the cluster CA (it generates one only
+when none exists, and refuses to boot when etcd data exists without it). And `ca.key` lives on
+the volume next to the data, so whoever holds the volume can mint any credential; the 90-day
+limit protects against a leaked kubeconfig, not a leaked volume.
 
 **Bearer token.** The static admin token is a cluster-admin credential with no expiry and no
 revocation path, so `CONTROL_PLANE_ADMIN_TOKEN_ENABLED` is `false` in the image: no token file is passed to the
@@ -311,9 +313,10 @@ identity for the provider in place of `system:masters`.
 ## The one door
 
 Step 2 of the plan to make the plane act like Terraform (decided 2026-12-09, see the
-[roadmap](../roadmap.md)), built on 2026-12-10 and proven on the native harness only; not run on
-Railway when this was written. The operator's runbook, with the banner states and the recovery
-switch, is [The one door](../getting-started/deploy-to-railway.md#the-one-door).
+[roadmap](../roadmap.md)), built on 2026-12-10 and proven on the native harness only (draft
+PR #43); not merged or run on Railway when this was written. This section is the design. The
+operator's runbook, with the refusal message, the banner states and the recovery switch, is
+[The one door](../getting-started/deploy-to-railway.md#the-one-door).
 
 **What it is.** `KubernetesCluster`s and `Workload`s change only through declared state, so a
 stray write with the admin kubeconfig cannot change them. A built-in ValidatingAdmissionPolicy,
@@ -339,57 +342,96 @@ the subresource `workloads/status`, so Crossplane's status writes never meet it.
 
 **The applier.** The `applier` certificate (O `control-plane:appliers`, the supervisor's
 `APPLIER_GROUP`) is not cluster-admin. Its ClusterRole `control-plane-applier`
-(`manifests/applier.yaml`) grants every verb on `kubernetesclusters`, `workloads` and
-`railwaypublishtargets`; get, list, watch, create, update, patch and delete on namespaces;
-create, update, patch and delete on Secrets, never get, list or watch, so it cannot read the
-provider tokens or any kubeconfig Secret; get and list on `providerconfigs` of
-`kubernetes.m.crossplane.io` and `helm.m.crossplane.io`; and get, list and watch on events.
-RBAC can only grant Secrets and namespaces cluster-wide, so a second policy,
-`control-plane-applier-guard` in the same file, matches the applier group alone and refuses its
-CREATE, UPDATE and DELETE of Secrets in, and of the Namespace objects of, `crossplane-system`,
-`kube-system`, `kube-public`, `kube-node-lease` and `default`. Other identities are not matched,
-so Crossplane and the supervisor keep writing their Secrets there. The guard is applied whether
-the door is on or off.
+(`cluster/images/control-plane/manifests/applier.yaml`) grants:
+
+- every verb on `kubernetesclusters` and `workloads`;
+- get, list and watch on `railwaypublishtargets`, nothing more. The allowlist is operator-owned:
+  it bounds what a `Workload` may publish to Railway with the plane's own Railway token, so the
+  identity that declares `Workload`s must not also widen it. Targets are changed with the admin
+  kubeconfig, which the door does not refuse for that kind;
+- get, list, watch, create, update, patch and delete on namespaces;
+- create, update, patch and delete on Secrets, never get, list or watch, so it cannot read the
+  provider tokens or any kubeconfig Secret;
+- get and list on `providerconfigs` of `kubernetes.m.crossplane.io` and `helm.m.crossplane.io`,
+  and get, list and watch on events.
+
+It cannot change RBAC, the admission policies, CRDs, Compositions or the providers.
+
+**The applier guard.** RBAC can only grant Secrets, namespaces and the product kinds
+cluster-wide, so a second ValidatingAdmissionPolicy, `control-plane-applier-guard`, in its own
+file (`cluster/images/control-plane/manifests/applier-guard.yaml`), narrows that for the applier
+group alone. It protects the plane's own namespace and the Kubernetes system namespaces:
+`crossplane-system`, `kube-system`, `kube-public`, `kube-node-lease` and `default`. For the
+applier it refuses:
+
+- CREATE, UPDATE and DELETE of a Secret in a protected namespace, and of a protected Namespace
+  object itself, with the message `the applier may not write Secrets in, or change, the plane's
+  own and the Kubernetes system namespaces`;
+- CREATE and UPDATE of a `KubernetesCluster` or a `Workload` in a protected namespace, with the
+  message `the applier may not create or change KubernetesClusters or Workloads in the plane's own
+  and the Kubernetes system namespaces`. A product object's Composition reads Secrets by name in
+  the object's own namespace (a `Workload`'s `secretRef`, a `KubernetesCluster`'s
+  `connectionSecretName`), so a product object belongs in a namespace that holds the owner's own
+  Secrets, never in one that holds the plane's.
+
+DELETE of a product object is not matched on purpose: a delete reads no Secret, and an object left
+in a protected namespace (from before the guard, or created while the door was off) must stay
+removable through `kubeconfig-applier`, the only external identity the door lets delete it. Other
+identities are not matched, so Crossplane and the supervisor keep writing their own Secrets in
+these namespaces. The list of namespaces is literal and names `crossplane-system`, which is why
+the supervisor withholds the applier's RBAC when `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is anything
+else (below). `failurePolicy` is `Fail`.
 
 **Step 2a, at boot.** `one_door_apply` runs right after the API server is ready and before
 kube-controller-manager (step 3), Crossplane or any provider starts, so no controller writes a
 composite before the door is in place; on every boot after the first the policy is already in
 etcd from the boot before. The XRDs come much later (step 11); a policy on a resource that does
-not exist yet is accepted and matches nothing until it does. The step applies `applier.yaml` first
-(the role and the guard), then `one-door.yaml`, both with server-side apply and
-`--force-conflicts`, each tried three times 5 s apart with a 30 s request timeout (`kc_retry`).
-Before applying, it refuses a file that does not name `control-plane:appliers`, which would bind
-or admit nobody. Nothing in the step is fatal: a failure is a `WARNING` that names the fix, and
-the `control plane UP` banner's `one door:` line reads `one door: enforced`, `one door: NOT ENFORCED (...)`
-or `one door: off (CONTROL_PLANE_ONE_DOOR=false)` (every state is listed in the runbook).
+not exist yet is accepted and matches nothing until it does. The order, guard first and fail
+closed, so the applier never holds its rights unguarded:
 
-**Settings.** `CONTROL_PLANE_ONE_DOOR` (default `true`): `false` is the recovery switch, which
-deletes the binding and then the policy instead of applying them; any other value is `FATAL` at
-boot. `CONTROL_PLANE_MANIFESTS_DIR` (default `${CONTROL_PLANE_HOME}/manifests`; unset and empty
-both mean the default): where the supervisor reads `applier.yaml`, `one-door.yaml` and
-`dashboard-reader.yaml`. The Dockerfile copies `cluster/images/control-plane/manifests/` there; the
-native harness points it at the repository directory.
+1. **The guard** (`applier-guard.yaml`), with the door on or off.
+2. **The applier RBAC** (`applier.yaml`), with the door on or off, but only when the guard applied
+   and `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is `crossplane-system`. Otherwise the RBAC is withheld
+   and the ClusterRoleBinding `control-plane-applier` an earlier boot may have left is deleted
+   (`one_door_unbind_applier`), so `kubeconfig-applier` has no permissions until the cause is
+   fixed.
+3. **The door** (`one-door.yaml`), or, with `CONTROL_PLANE_ONE_DOOR=false`, the deletion of its
+   binding and then its policy. The door is applied even when the applier RBAC is missing: it then
+   shuts on everyone but the in-container controllers, and the banner says the applier is broken.
+
+Each apply is server-side with `--force-conflicts`, tried three times 5 s apart with a 30 s
+request timeout (`kc_retry`), so a hand edit of any of the objects lasts until the next boot.
+Before each apply the step refuses a file that is missing or does not name
+`control-plane:appliers` (`manifest_names_group`), which would guard, bind or admit nobody; a
+door that does not admit the applier would lock the owner out. Nothing in the step is fatal: a
+failure is a `WARNING` that names the fix, and the `control plane UP` banner's `one door:` line
+reports the outcome (every state is in the runbook's table).
+
+**Settings.** `CONTROL_PLANE_ONE_DOOR` (default `true`): `false` is the recovery switch; any other
+value is `FATAL` at boot. `CONTROL_PLANE_MANIFESTS_DIR` (default
+`${CONTROL_PLANE_HOME}/manifests`; unset and empty both mean the default): where the supervisor
+reads `applier-guard.yaml`, `applier.yaml`, `one-door.yaml` and `dashboard-reader.yaml`. The
+Dockerfile copies `cluster/images/control-plane/manifests/` there; the native harness points it
+at the repository directory. `CONTROL_PLANE_CROSSPLANE_NAMESPACE` must stay `crossplane-system`
+for the applier to get its RBAC.
 
 **What it is not.** A defence against the plane's own superuser. The admin kubeconfig is
-`system:masters`, which RBAC does not stop: it can delete or edit the policy and its binding, or
-impersonate the applier group (`kubectl --as-group`; not tested). The door guards against mistakes
-and stray writes. The supervisor re-asserts both objects on every boot, so a hand edit lasts
-until the next restart.
+`system:masters`, which RBAC does not stop: it can delete or edit the policies and their bindings,
+or impersonate the applier group with `kubectl --as-group`, which passes the door (the harness
+pins this as a documented limit, not a defect). The door guards against mistakes and stray
+writes. The supervisor re-asserts every object on every boot.
 
-**What the harness proves.** `one_door_probe` in `hack/native-cluster.sh`, 26 checks, run after the
-Workload probe: the two policies, their bindings and the applier's role exist, and the banner says
-`one door: enforced`; the admin certificate and the bearer token are refused a dry-run create of a
-`Workload` and of a `KubernetesCluster` with the door's message, while an admin ConfigMap in the
-same namespace is accepted; the applier creates, patches and deletes a `Workload` and may dry-run
-create a `KubernetesCluster`; the admin is refused a label patch and a dry-run delete of the
-applier's `Workload`; the applier creates a Secret but cannot get it, is refused a Secret in
-`crossplane-system` and the deletion of `crossplane-system` by the guard's message, and cannot
-create ClusterRoles or delete ValidatingAdmissionPolicies; the internal identity patches the
-`Workload`, the admin's write of its status subresource is accepted, the deleted `Workload` is gone
-within 60 s (Crossplane removed its finalizer through the door), and deleting the namespace removes
-a second `Workload` through the namespace controller. Not proven: the recovery switch and the
-`NOT ENFORCED` states (`verify` never restarts the supervisor), impersonation, and anything on
-Railway. The first run is in the [2026-12-10 report](../reports/2026-12-10.md).
+**What the harness proves.** Two probes in `hack/native-cluster.sh`. `one_door_probe` checks the
+door as booted: who is refused and who is admitted, the applier's Secrets write-only, the guard's
+two refusals, `RailwayPublishTarget`s read-only for the applier, the controllers' writes and
+deletes through the door, and the `--as-group` limit. `one_door_states_probe` sources the
+supervisor and drives `one_door_apply` against the running plane, without a restart: the recovery
+switch and its restore, a missing `one-door.yaml`, one naming another group, a missing
+`applier-guard.yaml` (RBAC withheld, binding deleted, applier Forbidden, then restored) and a moved
+`CONTROL_PLANE_CROSSPLANE_NAMESPACE`. Not proven: a real supervisor restart in those states (the
+banner line), the `apply failed` and RBAC-apply-failure statuses, the failed removal with the
+door off, the probe's rescue trap, and anything on Railway. The runs and their counts are in the
+[2026-12-10 report](../reports/2026-12-10.md#session-2-2026-12-10-the-one-door).
 
 ## Composition functions
 

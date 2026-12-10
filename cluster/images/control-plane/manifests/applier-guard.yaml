@@ -1,0 +1,92 @@
+# The applier's guard (control-plane.sh, step 2a, one_door_apply). It narrows,
+# for the applier identity alone (matchConditions: Group
+# control-plane:appliers), what the RBAC in applier.yaml grants cluster-wide,
+# because RBAC cannot exclude a namespace. Other identities are not matched, so
+# Crossplane and the supervisor keep writing their own Secrets in these
+# namespaces.
+#
+# The protected namespaces are the plane's own (crossplane-system, where the
+# provider tokens are) and the Kubernetes system namespaces (kube-system,
+# kube-public, kube-node-lease, default). The rules, for the applier:
+#   * no create, update or delete of a Secret in a protected namespace, and no
+#     create, update or delete of a protected Namespace itself;
+#   * no create or update of a KubernetesCluster or a Workload in a protected
+#     namespace. A product object in the plane's own namespace could reference
+#     plane Secrets: its Composition reads Secrets by name in the object's own
+#     namespace (a Workload's secretRef, a KubernetesCluster's
+#     connectionSecretName), so a product object belongs in a namespace the
+#     owner's own Secrets live in, never in one of these.
+# DELETE of a product object is not matched on purpose: deleting one reads no
+# Secret, and an object left in a protected namespace (from before this guard,
+# or created while the door was off) must stay removable through the applier
+# kubeconfig, the only external identity the door lets delete it.
+#
+# Its own file, applied before applier.yaml: the supervisor applies the
+# applier's RBAC only once this guard is in place, and removes the applier's
+# ClusterRoleBinding when it cannot apply the guard, so the applier never holds
+# its rights unguarded. Applied whether or not the door is on
+# (CONTROL_PLANE_ONE_DOOR), with server-side apply and --force-conflicts on
+# every boot, so an edit by hand lasts until the next restart.
+#
+# The protected list is literal and names crossplane-system: the supervisor
+# withholds the applier's RBAC when CONTROL_PLANE_CROSSPLANE_NAMESPACE is
+# anything else. The Group name is a contract with APPLIER_GROUP in
+# control-plane.sh, with applier.yaml and with one-door.yaml; the supervisor
+# refuses to apply this file when the name is missing from it. The two
+# validation messages are checked verbatim by hack/native-cluster.sh.
+#
+# failurePolicy Fail: a policy that cannot be evaluated refuses the write
+# rather than letting it through.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: control-plane-applier-guard
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["secrets", "namespaces"]
+    - apiGroups: ["platform.railway.crossplane.io"]
+      # Every version the XRDs serve, as in one-door.yaml. No DELETE: see the
+      # header.
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["kubernetesclusters", "workloads"]
+  matchConditions:
+  - name: applier-only
+    expression: "has(request.userInfo.groups) && 'control-plane:appliers' in request.userInfo.groups"
+  variables:
+  - name: protected
+    expression: "['crossplane-system', 'kube-system', 'kube-public', 'kube-node-lease', 'default']"
+  - name: product
+    expression: "request.resource.group == 'platform.railway.crossplane.io'"
+  validations:
+  # Secrets by namespace, Namespaces by name; product objects pass here and
+  # are judged by the next rule.
+  - expression: >-
+      variables.product
+      || (request.resource.resource == 'namespaces'
+          ? !(request.name in variables.protected)
+          : !(request.namespace in variables.protected))
+    message: "the applier may not write Secrets in, or change, the plane's own and the Kubernetes system namespaces"
+    reason: Forbidden
+  # KubernetesClusters and Workloads by namespace.
+  - expression: >-
+      !variables.product || !(request.namespace in variables.protected)
+    message: "the applier may not create or change KubernetesClusters or Workloads in the plane's own and the Kubernetes system namespaces"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: control-plane-applier-guard
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  policyName: control-plane-applier-guard
+  validationActions: [Deny]

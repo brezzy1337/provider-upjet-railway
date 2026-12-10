@@ -213,9 +213,10 @@ kubectl --kubeconfig .work/kubeconfig-applier delete kubernetescluster hermes-de
 
 - **Delete the namespace's Workloads first, and wait for them to finish.** The two
   `ProviderConfig`s go with the cluster object, and a `Workload` deleted afterwards cannot reach
-  the cluster to remove what it applied, so it hangs on its finalizers. `kubectl delete workload`
-  returns at once while the Workload's objects are still being removed in the background, so a
-  finished command is not the signal. Wait until the composed objects are gone
+  the cluster to remove what it applied, so it hangs on its finalizers.
+  `kubectl --kubeconfig .work/kubeconfig-applier delete workload` returns at once while the
+  Workload's objects are still being removed in the background, so a finished command is not the
+  signal. Wait until the composed objects are gone
   ([Workload, Deleting](workload.md#deleting) has the commands); on 2026-12-05 that took about 70
   to 90 seconds for two Workloads. The order that left nothing behind on 2026-12-05 is: delete the Workloads, wait until no composed
   `Object` or `Release` is left and the cluster shows no Service of type `LoadBalancer` and no

@@ -340,8 +340,8 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     and the public URL ([Session 3](reports/2026-12-07.md#session-3-2026-12-07-public-url-for-the-admin-dashboard));
     the review and fix round of PR #38 are in the
     [2026-12-08 report](reports/2026-12-08.md#session-1-2026-12-08-review-and-fix-round-of-pr-38).
-  - **Decided 2026-12-09:** the generator gets a read-only identity (built and harness-proven on
-    the branch of this change, 2026-12-09); the page moves to a Go collector writing a JSON snapshot
+  - **Decided 2026-12-09:** the generator gets a read-only identity (merged and deployed, step 1
+    below); the page moves to a Go collector writing a JSON snapshot
     and a static TypeScript UI compiled by esbuild used as a Go library (no npm), served by the
     existing server. The plane is to act like Terraform with its state in etcd on Railway: a
     `plan`/`apply` command over manifest files (ApplySets), one door (an admission rule so only an
@@ -350,14 +350,24 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     cluster in `sfo3` still waits for the owner.
   - **Step 1, the read-only identity:** merged as `6cc60ea` (PR #42) and deployed on 2026-12-10
     (deployment `5a58f01e`).
-  - **Step 2, the one door: built and harness-proven on 2026-12-10, not yet merged or live.** A
-    ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and the
-    plane's own controllers) change `KubernetesCluster`s and `Workload`s; the applier is not
-    cluster-admin, its Secrets are write-only and a guard keeps it out of the system namespaces;
-    `CONTROL_PLANE_ONE_DOOR=false` is the recovery switch (not exercised). Native harness 315 PASS,
-    0 FAIL, 2 SKIP with 26 new checks. See [The one door](getting-started/deploy-to-railway.md#the-one-door)
-    and the [2026-12-10 report](reports/2026-12-10.md). The off-volume snapshot backup, planned
-    beside step 2 or 3, is not in this change and moves to step 3.
+  - **Step 2, the one door: built and harness-proven on 2026-12-10, draft PR #43, not merged or
+    live.** A ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and
+    the plane's own controllers) change `KubernetesCluster`s and `Workload`s. The applier is not
+    cluster-admin: its Secrets are write-only, it only reads `RailwayPublishTarget`s, and a guard,
+    applied before its RBAC, keeps it out of the plane's own and the system namespaces.
+    `CONTROL_PLANE_ONE_DOOR=false` is the recovery switch (driven on the harness, not through a
+    real restart). Native harness 344 PASS, 0 FAIL, 2 SKIP (289 before the PR). See
+    [The one door](architecture/control-plane.md#the-one-door), the runbook
+    [The one door](getting-started/deploy-to-railway.md#the-one-door) and the
+    [2026-12-10 report](reports/2026-12-10.md).
+  - **Step 3, plan/apply: prerequisites found in the review of step 2.**
+    - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
+      dedicated namespace such as `control-plane-state`; not `default`, which the applier guard
+      protects. The applier's RBAC grants nothing on ConfigMaps today.
+    - Secrets kept out of the pruned set, because the applier cannot list Secrets: Secrets are
+      created imperatively, and the ApplySet carries the product kinds and the parent.
+    - The off-volume snapshot backup, planned beside step 2 or 3, moves to step 3; it is not in
+      step 2.
 
 ### Phase 4: more clouds
 

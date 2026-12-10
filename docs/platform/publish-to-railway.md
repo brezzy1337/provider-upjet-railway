@@ -27,19 +27,22 @@ not](#what-is-proven-and-what-is-not) has the detail.
 The split is the point. A Workload carries no Railway ID, so its author can only reach the services
 the operator listed, under the names the operator listed.
 
-**Which kubeconfig.** On the plane as shipped, both roles are the owner's, through the applier
-kubeconfig `kubeconfig-applier`: it creates and edits `Workload`s, which
+**Which kubeconfig.** On the plane as shipped, both roles are the owner's, through two
+kubeconfigs. The author's role goes through the applier kubeconfig `kubeconfig-applier`: it
+creates and edits `Workload`s, which
 [the one door](../getting-started/deploy-to-railway.md#the-one-door) refuses to the admin
-kubeconfig, and it holds full access to `RailwayPublishTarget`s, which the door does not cover
-(added 2026-12-10, proven on the native harness only). Whoever holds `kubeconfig-applier` is
-therefore an operator in the sense of this page. The applier cannot read the composed Secret and
-`Variable`; read them with the admin kubeconfig `kubeconfig-external`
+kubeconfig. The operator's role goes through the admin kubeconfig `kubeconfig-external`: the
+applier can get, list and watch `RailwayPublishTarget`s but not create, edit or delete them, so
+that the identity that declares `Workload`s cannot also widen the allowlist; the door does not
+cover the kind, so the admin can. The applier cannot read the composed Secret and `Variable`
+either; read them with `kubeconfig-external`
 ([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
 
 ## Step 1: the operator creates the target
 
 `RailwayPublishTarget` is cluster-scoped, in `platform.railway.crossplane.io/v1alpha1`. Nothing
-reconciles it and it has no status; the `Workload` Composition reads it by name.
+reconciles it and it has no status; the `Workload` Composition reads it by name. Create and edit
+it with the admin kubeconfig (`kubectl --kubeconfig .work/kubeconfig-external apply -f ...`).
 
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
@@ -226,9 +229,10 @@ practice is one namespace per target, which the operator sets in `allowedNamespa
 
 - **RBAC on `RailwayPublishTarget` is yours alone.** Whoever may create or edit a target decides
   which Railway services Workload authors can write to and restart. Authors need no access to the
-  kind; Crossplane reads it for the Composition. The applier kubeconfig holds that RBAC (every verb
-  on `railwaypublishtargets`), so do not hand `kubeconfig-applier` to a Workload author you would
-  not let edit a target.
+  kind; Crossplane reads it for the Composition. On the plane as shipped only the admin
+  kubeconfig `kubeconfig-external` holds that RBAC; the applier kubeconfig only reads the kind
+  (get, list, watch on `railwaypublishtargets`), so `kubeconfig-applier` cannot widen the
+  allowlist.
 - **Do not grant tenants RBAC on `railway.m.crossplane.io` resources.** The allowlist guards the
   `Workload` path only. Someone who can create a `Variable` directly is not stopped by it. Per
   the operator README, nobody but the operator has that RBAC today; nothing in the repository

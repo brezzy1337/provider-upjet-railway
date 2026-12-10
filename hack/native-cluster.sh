@@ -75,9 +75,18 @@
 # through the applier identity (one_door_probe, after the Workload probe): the
 # exported admin kubeconfigs (certificate and token) are refused, the applier
 # creates, patches and deletes a Workload, its Secrets are write-only and
-# guarded out of the system namespaces, and the internal identity the
-# controllers use still writes. The recovery switch CONTROL_PLANE_ONE_DOOR=false
-# is not exercised: verify restarts no supervisor.
+# guarded out of the system namespaces, its KubernetesClusters and Workloads
+# are guarded out of them too, and the internal identity the controllers use
+# still writes. The door's documented limit (an admin impersonating the
+# applier's Group passes) is pinned by a check named as such. The recovery
+# switch CONTROL_PLANE_ONE_DOOR=false and the degraded states (door manifest
+# missing or naming another Group, the applier RBAC withheld for a missing
+# guard or a moved Crossplane namespace) are exercised by
+# one_door_states_probe, which sources control-plane.sh in a subshell and
+# calls its one_door_apply against the running plane, then restores and
+# asserts the normal state. A real supervisor restart in those states is
+# still not exercised (verify restarts no supervisor), so the boot path and
+# the UP banner line for them are unproven by the harness.
 #
 # DIGITALOCEAN_TOKEN: handled exactly like RAILWAY_TOKEN. Pass it to `up` as the
 # image would receive it; the fake value DIGITALOCEAN_TOKEN=fake_do_token-for-item2-test
@@ -641,11 +650,11 @@ reader_can_i() {
 # the identity of READER, an annotate of NAME, is refused by the API server
 # with Forbidden (kubectl's "(Forbidden)", not any other failure), and the
 # annotation is not on the object afterwards, read with ADMIN (an object that
-# cannot be read fails, so a missing object cannot pass).
+# cannot be read fails, so a missing object cannot pass). The refusal test is
+# one_door_refused's (defined with the one-door probe below).
 reader_write_refused() {
-  local err got
-  err="$("$1" --kubeconfig "$2" -n "$4" annotate "$5" "$6" control-plane-dashboard-reader-probe=written --overwrite 2>&1 >/dev/null)" && return 1
-  printf '%s' "$err" | grep -qF '(Forbidden)' || return 1
+  local got
+  one_door_refused '(Forbidden)' "$1" --kubeconfig "$2" -n "$4" annotate "$5" "$6" control-plane-dashboard-reader-probe=written --overwrite || return 1
   got="$("$1" --kubeconfig "$3" -n "$4" get "$5" "$6" -o jsonpath='{.metadata.annotations.control-plane-dashboard-reader-probe}')" || return 1
   [ -z "$got" ]
 }
@@ -3176,41 +3185,51 @@ dashboard_endpoint_probe() {
   rm -rf "$dash"
 }
 
-# The one door's literal messages, from cluster/images/control-plane/manifests
-# (one-door.yaml and applier.yaml); a change there must change these too.
-ONE_DOOR_MSG='changes to KubernetesClusters and Workloads go through the applier identity (kubeconfig-applier)'
-ONE_DOOR_GUARD_MSG="the applier may not write Secrets in, or change, the plane's own and the Kubernetes system namespaces"
+# The one door's messages, read from the supervisor's own manifests
+# (cluster/images/control-plane/manifests) rather than repeated here, so a
+# reworded message cannot leave the harness checking a stale one.
+# one_door_message FILE N: the Nth `message:` value of FILE, unquoted; empty
+# when the file or the line is missing (never fails, so it is safe in a bare
+# assignment under set -e). one_door_refused refuses an empty WANT and
+# one_door_probe fails a check when any of the three is empty.
+ONE_DOOR_MANIFESTS="${REPO}/cluster/images/control-plane/manifests"
+one_door_message() {
+  { sed -n 's/^    message: "\(.*\)"$/\1/p' "$1" 2>/dev/null | sed -n "${2}p"; } || true
+}
+# The door's (one-door.yaml), the guard's for Secrets and Namespaces, and the
+# guard's for KubernetesClusters and Workloads (applier-guard.yaml, in order).
+ONE_DOOR_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/one-door.yaml" 1)"
+ONE_DOOR_GUARD_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-guard.yaml" 1)"
+ONE_DOOR_PRODUCT_MSG="$(one_door_message "${ONE_DOOR_MANIFESTS}/applier-guard.yaml" 2)"
 
 # one_door_refused WANT CMD...: CMD fails and its stderr holds WANT, so a
 # refusal for any other reason (a dead API server, an invalid spec, RBAC) does
-# not pass as the door's or the guard's.
+# not pass as the door's or the guard's. An empty WANT never passes.
 one_door_refused() {
   local want="$1" err; shift
+  [ -n "$want" ] || return 1
   err="$("$@" 2>&1 >/dev/null)" && return 1
   printf '%s' "$err" | grep -qF -- "$want"
 }
 
 # one_door_forbidden CMD...: CMD fails with kubectl's "(Forbidden)", the RBAC
 # refusal, rather than any other error.
-one_door_forbidden() {
-  local err
-  err="$("$@" 2>&1 >/dev/null)" && return 1
-  printf '%s' "$err" | grep -qF '(Forbidden)'
-}
+one_door_forbidden() { one_door_refused '(Forbidden)' "$@"; }
 
-# one_door_manifests DIR: write the probe's two XRs into DIR. workload-NAME.yaml
-# is a Workload of the manifests preset with one ConfigMap, aimed at
-# ProviderConfig probe-one-door-none, which does not exist: Crossplane
-# composes the Objects, provider-kubernetes cannot connect, and nothing is
-# applied anywhere (only admission is under test). cluster.yaml is the
-# KubernetesCluster shape of hack/fixtures/kubernetescluster/xr.yaml in the
-# probe namespace; it is only ever sent with --dry-run=server.
+# one_door_manifests DIR [NS]: write the probe's two XRs into DIR, in namespace
+# NS (default probe-one-door). workload-NAME.yaml is a Workload of the
+# manifests preset with one ConfigMap, aimed at ProviderConfig
+# probe-one-door-none, which does not exist: Crossplane composes the Objects,
+# provider-kubernetes cannot connect, and nothing is applied anywhere (only
+# admission is under test). cluster.yaml is the KubernetesCluster shape of
+# hack/fixtures/kubernetescluster/xr.yaml; it is only ever sent with
+# --dry-run=server.
 one_door_manifests() {
-  local n
+  local n ns="${2:-probe-one-door}"
   for n in probe-one-door probe-one-door-ns; do
-    printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: Workload\nmetadata:\n  name: %s\n  namespace: probe-one-door\nspec:\n  clusterRef:\n    name: probe-one-door-none\n  preset: manifests\n  targetNamespace: probe-one-door-target\n  manifests:\n    items:\n    - apiVersion: v1\n      kind: ConfigMap\n      metadata:\n        name: probe-one-door-cm\n      data:\n        hello: world\n' "$n" >"$1/workload-${n}.yaml" || return 1
+    printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: Workload\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  clusterRef:\n    name: probe-one-door-none\n  preset: manifests\n  targetNamespace: probe-one-door-target\n  manifests:\n    items:\n    - apiVersion: v1\n      kind: ConfigMap\n      metadata:\n        name: probe-one-door-cm\n      data:\n        hello: world\n' "$n" "$ns" >"$1/workload-${n}.yaml" || return 1
   done
-  printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: KubernetesCluster\nmetadata:\n  name: probe-one-door\n  namespace: probe-one-door\nspec:\n  provider: digitalocean\n  region: sfo3\n  nodeSize: s-1vcpu-2gb\n  nodeCount: 1\n  connectionSecretName: probe-one-door-kubeconfig\n' >"$1/cluster.yaml"
+  printf 'apiVersion: platform.railway.crossplane.io/v1alpha1\nkind: KubernetesCluster\nmetadata:\n  name: probe-one-door\n  namespace: %s\nspec:\n  provider: digitalocean\n  region: sfo3\n  nodeSize: s-1vcpu-2gb\n  nodeCount: 1\n  connectionSecretName: probe-one-door-kubeconfig\n' "$ns" >"$1/cluster.yaml"
 }
 
 # one_door_ns_gone: namespace probe-one-door is gone within 120 s; when it is
@@ -3235,7 +3254,8 @@ one_door_ns_gone() {
 # Secret and Namespace writes out of the plane's own and the system
 # namespaces; the applier's Secrets are write-only. In a throwaway namespace
 # probe-one-door, created and torn down with the internal identity:
-#   a. both policies and bindings and the applier RBAC exist, and the last
+#   a. the door's and the guard's messages were read from the manifests, both
+#      policies and bindings and the applier RBAC exist, and the last
 #      "one door:" line of the supervisor's UP banner says "enforced" (one SKIP
 #      line when its stderr is not a file verify can read);
 #   b. the exported admin (kubeconfig-external, system:masters) and, when it
@@ -3246,11 +3266,14 @@ one_door_ns_gone() {
 #   c. the applier creates a real Workload; the admin is refused a label patch
 #      (the label is not there afterwards) and a dry-run delete of it; the
 #      applier patches a label onto it; a dry-run create of a KubernetesCluster
-#      as the applier is accepted;
+#      as the applier is accepted; and the documented limit is pinned: the
+#      admin impersonating the applier's Group passes the door;
 #   d. the applier creates a Secret but cannot get it (Forbidden), is refused
-#      a Secret in crossplane-system and the deletion of crossplane-system by
-#      the guard's message, and cannot create ClusterRoles or delete
-#      ValidatingAdmissionPolicies;
+#      a Secret in crossplane-system, the deletion of crossplane-system and a
+#      label on namespace default by the guard's message, and a Workload or a
+#      KubernetesCluster in crossplane-system by the guard's product message;
+#      it may read RailwayPublishTargets but not patch, create or delete them,
+#      and cannot create ClusterRoles or delete ValidatingAdmissionPolicies;
 #   e. the internal identity patches a label onto the Workload, the admin's
 #      write of its status subresource is accepted (the door matches the main
 #      resource only), the applier's delete is accepted and the Workload is
@@ -3263,7 +3286,7 @@ one_door_ns_gone() {
 # kubeconfigs point at a hostname that does not resolve here, so their
 # requests are sent to the loopback API server instead (--server; the serving
 # certificate names 127.0.0.1). The recovery switch CONTROL_PLANE_ONE_DOOR=false
-# is not exercised (it needs a supervisor restart, which verify never does).
+# and the degraded states are one_door_states_probe's, which runs next.
 # Runs inside verify (it uses `check`, `checked`, `fails`, KC and railway_sim).
 one_door_probe() {
   local k=("$BIN/kubectl" --kubeconfig "$KC") ns=probe-one-door
@@ -3276,7 +3299,10 @@ one_door_probe() {
   ka=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"})
   kt=("$BIN/kubectl" --kubeconfig "$tok" ${srv[@]+"${srv[@]}"})
 
-  # a. The objects the supervisor applied, and its banner.
+  # a. The messages the checks look for, and the objects the supervisor
+  # applied, and its banner.
+  checked "one door: the door's message (one-door.yaml) and the guard's two messages (applier-guard.yaml, Secrets and Namespaces, then KubernetesClusters and Workloads) are read from the manifests" bash -c '
+    [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ]' _ "$ONE_DOOR_MSG" "$ONE_DOOR_GUARD_MSG" "$ONE_DOOR_PRODUCT_MSG" || return 0
   checked "one door: ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding control-plane-one-door and control-plane-applier-guard exist, with ClusterRole and ClusterRoleBinding control-plane-applier" bash -c '
     "$1" --kubeconfig "$2" get "$3" control-plane-one-door control-plane-applier-guard >/dev/null || exit 1
     "$1" --kubeconfig "$2" get "$4" control-plane-one-door control-plane-applier-guard >/dev/null || exit 1
@@ -3302,8 +3328,8 @@ one_door_probe() {
   one_door_ns_gone \
     || { printf 'FAIL  namespace %s, left by an earlier run, could not be removed before the one-door probe\n' "$ns"; fails=$((fails+1)); return 0; }
   tmp="$(mktemp -d)"
-  checked "one door: namespace ${ns} created with the internal identity and the probe manifests written" bash -c "$(declare -f one_door_manifests)"'
-    "$1" --kubeconfig "$2" create ns "$3" >/dev/null && one_door_manifests "$4"' _ "$BIN/kubectl" "$KC" "$ns" "$tmp" \
+  checked "one door: namespace ${ns} created with the internal identity and the probe manifests written (also a copy in crossplane-system, sent only with --dry-run=server)" bash -c "$(declare -f one_door_manifests)"'
+    "$1" --kubeconfig "$2" create ns "$3" >/dev/null && one_door_manifests "$4" && mkdir "$4/cs" && one_door_manifests "$4/cs" crossplane-system' _ "$BIN/kubectl" "$KC" "$ns" "$tmp" \
     || { rm -rf "$tmp"; return 0; }
 
   # b. The exported admin identities are refused; the door is narrow.
@@ -3349,6 +3375,12 @@ one_door_probe() {
   fi
   check "one door: the applier's server-side dry-run create of a KubernetesCluster in ${ns} is accepted (nothing is created)" \
     "${ka[@]}" create --dry-run=server -f "$tmp/cluster.yaml"
+  # The door's documented limit: an identity allowed to impersonate (the
+  # admin is system:masters) can claim the applier's Group, and the door
+  # admits on the Group. The door guards against mistakes and stray writes,
+  # not against an admin; this pins that behaviour so a change to it is seen.
+  check "one door: DOCUMENTED LIMIT, not a defect: the exported admin impersonating the applier's Group (--as=probe --as-group=control-plane:appliers) passes the door on a server-side dry-run create of a Workload in ${ns}" \
+    "${kx[@]}" --as=probe --as-group=control-plane:appliers create --dry-run=server -f "$tmp/workload-${w}.yaml"
 
   # d. Applier RBAC and the guard.
   check "one door: the applier creates Secret probe-one-door-secret in ${ns} without reading it (kubectl create secret)" \
@@ -3359,6 +3391,19 @@ one_door_probe() {
     one_door_refused "$ONE_DOOR_GUARD_MSG" "${ka[@]}" -n crossplane-system create secret generic probe-one-door-guard --from-literal=probe=refused --dry-run=server
   check "one door: the applier's server-side dry-run delete of namespace crossplane-system is refused with the guard's message" \
     one_door_refused "$ONE_DOOR_GUARD_MSG" "${ka[@]}" delete namespace crossplane-system --dry-run=server
+  check "one door: the applier's server-side dry-run label of namespace default (a protected Namespace UPDATE) is refused with the guard's message" \
+    one_door_refused "$ONE_DOOR_GUARD_MSG" "${ka[@]}" label namespace default one-door-probe=applier --dry-run=server
+  check "one door: the applier's server-side dry-run create of a Workload in crossplane-system is refused with the guard's KubernetesClusters-and-Workloads message" \
+    one_door_refused "$ONE_DOOR_PRODUCT_MSG" "${ka[@]}" create --dry-run=server -f "$tmp/cs/workload-${w}.yaml"
+  check "one door: the applier's server-side dry-run create of a KubernetesCluster in crossplane-system is refused with the guard's KubernetesClusters-and-Workloads message" \
+    one_door_refused "$ONE_DOOR_PRODUCT_MSG" "${ka[@]}" create --dry-run=server -f "$tmp/cs/cluster.yaml"
+  check "one door: the applier may get and list RailwayPublishTargets (kubectl auth can-i) and its cluster-wide list of them succeeds" bash -c "$(declare -f reader_can_i)"'
+    r=railwaypublishtargets.platform.railway.crossplane.io
+    reader_can_i yes "$1" "$2" "${@:3}" get "$r" && reader_can_i yes "$1" "$2" "${@:3}" list "$r" || exit 1
+    "$1" --kubeconfig "$2" "${@:3}" get "$r" >/dev/null' _ "$BIN/kubectl" "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"}
+  check "one door: the applier may not patch, create or delete RailwayPublishTargets (kubectl auth can-i answers no; the allowlist is operator-owned)" bash -c "$(declare -f reader_can_i)"'
+    r=railwaypublishtargets.platform.railway.crossplane.io
+    for v in patch create delete; do reader_can_i no "$1" "$2" "${@:3}" "$v" "$r" || exit 1; done' _ "$BIN/kubectl" "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"}
   check "one door: the applier cannot create ClusterRoles (kubectl auth can-i answers no)" \
     reader_can_i no "$BIN/kubectl" "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"} create clusterroles.rbac.authorization.k8s.io
   check "one door: the applier cannot delete ValidatingAdmissionPolicies (kubectl auth can-i answers no)" \
@@ -3375,6 +3420,228 @@ one_door_probe() {
   fi
   rm -rf "$tmp"
   check "one door: namespace ${ns} is gone (with the internal identity's fallback when it was stuck)" one_door_ns_gone
+}
+
+# one_door_run LOG ONE_DOOR MANIFESTS_DIR [CROSSPLANE_NS]: run the supervisor's
+# own one_door_apply against the running plane, as a boot would, without a
+# restart. control-plane.sh is sourced in a subshell (sourcing only defines
+# settings and functions, see its header) with the plane's settings (the port
+# exports at the top of this file and export_env, which verify has in its
+# environment), CONTROL_PLANE_ONE_DOOR=ONE_DOOR,
+# CONTROL_PLANE_MANIFESTS_DIR=MANIFESTS_DIR and, when given,
+# CONTROL_PLANE_CROSSPLANE_NAMESPACE=CROSSPLANE_NS. The subshell keeps this
+# script's set -euo pipefail, the executed supervisor's own options. Prints
+# ONE_DOOR_STATUS; the supervisor's log lines are appended to LOG. Fails when
+# the source refuses a setting or one_door_apply fails (it never should).
+one_door_run() {
+  (
+    export CONTROL_PLANE_HOME="${HOME_DIR}" CONTROL_PLANE_BIN_DIR="${BIN}"
+    export CONTROL_PLANE_ONE_DOOR="$2" CONTROL_PLANE_MANIFESTS_DIR="$3"
+    [ -z "${4:-}" ] || export CONTROL_PLANE_CROSSPLANE_NAMESPACE="$4"
+    # shellcheck source=cluster/images/control-plane/control-plane.sh
+    source "${REPO}/cluster/images/control-plane/control-plane.sh" 2>>"$1" || exit 1
+    one_door_apply 2>>"$1" || exit 1
+    printf '%s\n' "${ONE_DOOR_STATUS}"
+  )
+}
+
+# one_door_restore LOG: put the one door back as the plane booted it
+# (one_door_run with the door on, the plane's own manifests dir and
+# namespace) and assert the normal state: the status is exactly "enforced",
+# and both policies, both bindings and the applier ClusterRole and
+# ClusterRoleBinding exist. Reads no local of verify, so the EXIT trap of
+# one_door_states_probe can call it.
+one_door_restore() {
+  local st k=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig")
+  st="$(one_door_run "$1" true "${CONTROL_PLANE_MANIFESTS_DIR}")" || return 1
+  [ "$st" = enforced ] || return 1
+  "${k[@]}" get validatingadmissionpolicies.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard >/dev/null 2>&1 \
+    && "${k[@]}" get validatingadmissionpolicybindings.admissionregistration.k8s.io control-plane-one-door control-plane-applier-guard >/dev/null 2>&1 \
+    && "${k[@]}" get clusterrole.rbac.authorization.k8s.io/control-plane-applier clusterrolebinding.rbac.authorization.k8s.io/control-plane-applier >/dev/null 2>&1
+}
+
+# one_door_absent KIND/NAME...: the internal identity reads none of the
+# objects. An API server that does not answer fails, so it cannot pass as
+# absent.
+one_door_absent() {
+  local out
+  out="$("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig" get "$@" --ignore-not-found -o name)" || return 1
+  [ -z "$out" ]
+}
+
+# one_door_state_set LOG ONE_DOOR MANIFESTS_DIR [CROSSPLANE_NS]: one_door_run,
+# its status kept in ONE_DOOR_ST for one_door_status_check (a failed run
+# leaves a status that no check accepts).
+ONE_DOOR_ST=""
+one_door_state_set() {
+  ONE_DOOR_ST="$(one_door_run "$@")" || ONE_DOOR_ST="(control-plane.sh could not be sourced or one_door_apply failed; see $1)"
+}
+
+# one_door_status_check DESC is|starts|has WANT: a check that ONE_DOOR_ST
+# equals, starts with or contains WANT; on a FAIL the status it saw follows on
+# stderr. Runs inside verify (it uses `check`).
+one_door_status_check() {
+  local desc="$1" op="$2" want="$3" ok=0
+  case "$op" in
+    is) [ "$ONE_DOOR_ST" = "$want" ] && ok=1 ;;
+    starts) case "$ONE_DOOR_ST" in "$want"*) ok=1 ;; esac ;;
+    has) case "$ONE_DOOR_ST" in *"$want"*) ok=1 ;; esac ;;
+  esac
+  check "$desc" test "$ok" = 1
+  [ "${_check_ok}" = 1 ] || printf '      one_door_apply reported: %s\n' "$ONE_DOOR_ST" >&2
+  return 0
+}
+
+# one_door_states_rescue: the EXIT trap of one_door_states_probe, so an
+# interrupted or aborted probe never leaves the plane with the door off, its
+# manifests half-applied or the applier RBAC withheld. Best effort and loud.
+ONE_DOOR_STATES_LOG=/dev/null
+one_door_states_rescue() {
+  trap - EXIT INT TERM
+  printf '\n=== one door states probe interrupted: restoring the one door (one_door_apply with the plane'"'"'s settings)\n' >&2
+  if one_door_restore "${ONE_DOOR_STATES_LOG}"; then
+    printf 'one door restored: enforced, with the guard, the applier RBAC and the door present\n' >&2
+  else
+    printf 'FAIL  the one door could NOT be restored: the plane may run with the door off or the applier RBAC withheld. Restart it (%s down, then up) or read %s\n' "$0" "${ONE_DOOR_STATES_LOG}" >&2
+  fi
+}
+
+# one_door_states_probe: the supervisor's one_door_apply in its other states,
+# driven by sourcing control-plane.sh against the running plane
+# (one_door_run): no supervisor is restarted, so the boot-time path that
+# calls it (main, the UP banner) is not what is under test here. In a
+# throwaway namespace probe-one-door-states, from a baseline of "enforced":
+#   a. CONTROL_PLANE_ONE_DOOR=false reports "off (CONTROL_PLANE_ONE_DOOR=false)",
+#      deletes the door's policy and binding, so the exported admin's dry-run
+#      Workload create is accepted, and leaves the guard and the applier RBAC;
+#   b. the defaults bring back "enforced" and the admin is refused again
+#      within 10 s (the API server's policy informer lags the write);
+#   c. a manifests dir without one-door.yaml reports "NOT ENFORCED
+#      (one-door.yaml missing";
+#   d. one-door.yaml naming another Group reports "NOT ENFORCED (one-door.yaml
+#      does not name";
+#   e. a dir without applier-guard.yaml withholds the applier RBAC ("withheld:
+#      its guard did not apply"), deletes ClusterRoleBinding
+#      control-plane-applier, so the applier is Forbidden; the restore brings
+#      the binding back and the applier is admitted again;
+#   f. CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns withholds it as well
+#      ("withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system")
+#      and deletes the binding.
+# Every degraded state is followed by a restore with the defaults that is
+# asserted (status "enforced", both policies and bindings, the applier RBAC);
+# a failed restore ends the cases. The probe ends, whatever happened, with a
+# final restore and the same assertion, plus the admin refused again, and an
+# EXIT trap restores the door if verify is interrupted or aborted meanwhile.
+# The scratch manifests dirs live under a temp dir in NATIVE_WORK, removed at
+# the end; the supervisor's log lines go to a temp file there, removed when
+# every check passed and kept (its path printed) otherwise.
+# Runs inside verify (it uses `check`, `checked`, `fails`, KC and railway_sim).
+one_door_states_probe() {
+  local ns=probe-one-door-states work log before="$fails" srv=() kx ka
+  local vap=validatingadmissionpolicies.admissionregistration.k8s.io vapb=validatingadmissionpolicybindings.admissionregistration.k8s.io
+  if [ -n "${railway_sim:-}" ]; then srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
+  kx=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-external" ${srv[@]+"${srv[@]}"})
+  ka=("$BIN/kubectl" --kubeconfig "${HOME_DIR}/kubeconfig-applier" ${srv[@]+"${srv[@]}"})
+  work="$(mktemp -d "${NATIVE_WORK}/one-door-states.XXXXXX")" \
+    && log="$(mktemp "${NATIVE_WORK}/one-door-states.XXXXXX.log")" \
+    || { printf 'FAIL  one door states: no scratch directory or log file under %s\n' "${NATIVE_WORK}"; fails=$((fails+1)); return 0; }
+  ONE_DOOR_STATES_LOG="$log"
+  trap one_door_states_rescue EXIT
+  trap 'exit 130' INT TERM
+
+  one_door_states_cases
+
+  # Whatever the cases did: the normal state, asserted.
+  trap - EXIT INT TERM
+  check "one door states: final restore: one_door_apply with the plane's settings reports 'enforced', and both policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
+    one_door_restore "$log"
+  if [ "${_check_ok}" != 1 ]; then
+    printf 'the one door could NOT be restored after the states probe: the plane may run with the door off or the applier RBAC withheld. Restart it (%s down, then up); supervisor log lines in %s\n' "$0" "$log" >&2
+  elif [ -r "${work}/m/workload-probe-one-door.yaml" ]; then
+    check "one door states: final: the exported admin's server-side dry-run create of a Workload in ${ns} is refused with the door's message (within 10 s)" \
+      wait_until 10 one_door_refused "$ONE_DOOR_MSG" "${kx[@]}" create --dry-run=server -f "${work}/m/workload-probe-one-door.yaml"
+  fi
+  "$BIN/kubectl" --kubeconfig "$KC" delete ns "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  rm -rf "$work"
+  if [ "$fails" -eq "$before" ]; then rm -f "$log"; else printf 'one door states: the supervisor'"'"'s log lines are kept in %s\n' "$log" >&2; fi
+  ONE_DOOR_STATES_LOG=/dev/null
+}
+
+# one_door_states_cases: the cases of one_door_states_probe, in order; returns
+# at the first failed setup or restore, so no case runs on a plane that was
+# not put back. Uses the probe's locals (ns, work, log, kx, ka, vap, vapb).
+one_door_states_cases() {
+  local real="${CONTROL_PLANE_MANIFESTS_DIR}" wl="${work}/m/workload-probe-one-door.yaml"
+  local crb=clusterrolebinding.rbac.authorization.k8s.io
+
+  checked "one door states: baseline: control-plane.sh sourced in a subshell with the plane's settings, its one_door_apply reports 'enforced', and both policies and bindings and the applier ClusterRole and ClusterRoleBinding exist" \
+    one_door_restore "$log" || return 0
+  checked "one door states: namespace ${ns} created with the internal identity, the probe manifests written, and three scratch copies of the manifests dir prepared (without one-door.yaml; one-door.yaml naming another Group; without applier-guard.yaml)" \
+    bash -c "$(declare -f one_door_manifests)"'
+      k="$1" kc="$2" ns="$3" w="$4" r="$5"
+      "$k" --kubeconfig "$kc" delete ns "$ns" --ignore-not-found --timeout=60s >/dev/null || exit 1
+      "$k" --kubeconfig "$kc" create ns "$ns" >/dev/null || exit 1
+      mkdir "$w/m" && one_door_manifests "$w/m" "$ns" || exit 1
+      for d in no-door bad-group no-guard; do mkdir "$w/$d" && cp "$r"/*.yaml "$w/$d"/ || exit 1; done
+      rm "$w/no-door/one-door.yaml" "$w/no-guard/applier-guard.yaml" || exit 1
+      sed -i "s/control-plane:appliers/control-plane:altered/g" "$w/bad-group/one-door.yaml" || exit 1
+      ! grep -qF "control-plane:appliers" "$w/bad-group/one-door.yaml"' \
+      _ "$BIN/kubectl" "$KC" "$ns" "$work" "$real" || return 0
+
+  # a. The recovery switch.
+  one_door_state_set "$log" false "$real"
+  one_door_status_check "one door states: CONTROL_PLANE_ONE_DOOR=false: one_door_apply reports 'off (CONTROL_PLANE_ONE_DOOR=false)'" \
+    is "off (CONTROL_PLANE_ONE_DOOR=false)"
+  check "one door states: CONTROL_PLANE_ONE_DOOR=false: ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding control-plane-one-door are gone" \
+    one_door_absent "${vap}/control-plane-one-door" "${vapb}/control-plane-one-door"
+  check "one door states: CONTROL_PLANE_ONE_DOOR=false: the exported admin's server-side dry-run create of a Workload in ${ns} is accepted (within 10 s)" \
+    wait_until 10 "${kx[@]}" create --dry-run=server -f "$wl"
+  check "one door states: CONTROL_PLANE_ONE_DOOR=false: the guard (policy and binding control-plane-applier-guard) and the applier RBAC (ClusterRole and ClusterRoleBinding control-plane-applier) are still present" \
+    "$BIN/kubectl" --kubeconfig "$KC" get "${vap}/control-plane-applier-guard" "${vapb}/control-plane-applier-guard" \
+      clusterrole.rbac.authorization.k8s.io/control-plane-applier "${crb}/control-plane-applier"
+
+  # b. Back on.
+  checked "one door states: restored with the defaults after CONTROL_PLANE_ONE_DOOR=false: 'enforced', both policies and bindings and the applier RBAC present" \
+    one_door_restore "$log" || return 0
+  check "one door states: after the restore the exported admin's server-side dry-run create of a Workload in ${ns} is refused with the door's message again (within 10 s)" \
+    wait_until 10 one_door_refused "$ONE_DOOR_MSG" "${kx[@]}" create --dry-run=server -f "$wl"
+
+  # c. No door manifest.
+  one_door_state_set "$log" true "${work}/no-door"
+  one_door_status_check "one door states: a manifests dir without one-door.yaml: one_door_apply reports 'NOT ENFORCED (one-door.yaml missing, ...)'" \
+    starts "NOT ENFORCED (one-door.yaml missing"
+  checked "one door states: restored with the defaults after the missing one-door.yaml: 'enforced', both policies and bindings and the applier RBAC present" \
+    one_door_restore "$log" || return 0
+
+  # d. A door that would not admit the applier.
+  one_door_state_set "$log" true "${work}/bad-group"
+  one_door_status_check "one door states: one-door.yaml naming another Group (control-plane:altered): one_door_apply reports 'NOT ENFORCED (one-door.yaml does not name ...)'" \
+    starts "NOT ENFORCED (one-door.yaml does not name"
+  checked "one door states: restored with the defaults after the altered one-door.yaml: 'enforced', both policies and bindings and the applier RBAC present" \
+    one_door_restore "$log" || return 0
+
+  # e. No guard manifest: the applier RBAC is withheld and unbound.
+  one_door_state_set "$log" true "${work}/no-guard"
+  one_door_status_check "one door states: a manifests dir without applier-guard.yaml: one_door_apply reports the applier RBAC 'withheld: its guard did not apply'" \
+    has "withheld: its guard did not apply"
+  check "one door states: without applier-guard.yaml: ClusterRoleBinding control-plane-applier is gone" \
+    one_door_absent "${crb}/control-plane-applier"
+  check "one door states: without applier-guard.yaml: the applier's server-side dry-run create of a Workload in ${ns} is Forbidden by RBAC (within 10 s)" \
+    wait_until 10 one_door_forbidden "${ka[@]}" create --dry-run=server -f "$wl"
+  checked "one door states: restored with the defaults after the missing applier-guard.yaml: 'enforced', both policies and bindings and the applier RBAC (ClusterRoleBinding control-plane-applier back) present" \
+    one_door_restore "$log" || return 0
+  check "one door states: after the restore the applier's server-side dry-run create of a Workload in ${ns} is admitted again (within 10 s)" \
+    wait_until 10 "${ka[@]}" create --dry-run=server -f "$wl"
+
+  # f. A moved Crossplane namespace: the guard's literal would protect the
+  # wrong one, so the RBAC is withheld.
+  one_door_state_set "$log" true "$real" other-ns
+  one_door_status_check "one door states: CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: one_door_apply reports the applier RBAC 'withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system'" \
+    has "withheld: CONTROL_PLANE_CROSSPLANE_NAMESPACE is not crossplane-system"
+  check "one door states: CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: ClusterRoleBinding control-plane-applier is gone" \
+    one_door_absent "${crb}/control-plane-applier"
+  checked "one door states: restored with the defaults after CONTROL_PLANE_CROSSPLANE_NAMESPACE=other-ns: 'enforced', both policies and bindings and the applier RBAC present" \
+    one_door_restore "$log" || return 0
 }
 
 verify() {
@@ -3782,8 +4049,10 @@ verify() {
   # Step 2 of the Terraform-like plane: the one door. After the Workload probe
   # (which, like every probe above, writes as the internal identity the door
   # admits), so a refusal there cannot hide a door bug. Admission only, so it
-  # runs with the functions off as well.
+  # runs with the functions off as well. Then its other states, by sourcing
+  # the supervisor (one_door_states_probe), which ends with the door restored.
   one_door_probe
+  one_door_states_probe
 
   say "cluster contents"
   "${k[@]}" get crd -o name | wc -l | xargs printf 'CRDs: %s\n'

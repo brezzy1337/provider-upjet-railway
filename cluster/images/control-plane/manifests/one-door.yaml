@@ -49,9 +49,12 @@ spec:
   failurePolicy: Fail
   matchConstraints:
     resourceRules:
+    # The bare resources only (see "Status is not matched" above). The XRDs
+    # must not gain a scale subresource without revisiting this rule: a write
+    # to "workloads/scale" would change the spec without matching it.
     - apiGroups: ["platform.railway.crossplane.io"]
-      # Every version the XRDs serve (v1alpha1 today), so a new version does
-      # not open a side door.
+      # Every version the XRDs serve (currently v1alpha1), so a new version
+      # does not open a side door.
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE", "DELETE"]
       resources: ["kubernetesclusters", "workloads"]
