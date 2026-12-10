@@ -2609,6 +2609,14 @@ dashboard_public_host_valid() {
 dashboard_rbac_apply() {
   local manifest attempt attempts=3 delay=5
   rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
+  # The KubernetesCluster Composition withholds the per-cluster Secret grant
+  # in the literal namespace crossplane-system, where the provider tokens are.
+  # Were the plane's namespace moved, that guard would protect the wrong
+  # namespace, so the reader identity is not set up at all.
+  if [ "${CONTROL_PLANE_CROSSPLANE_NAMESPACE}" != "crossplane-system" ]; then
+    log "WARNING: admin dashboard: CONTROL_PLANE_CROSSPLANE_NAMESPACE is ${CONTROL_PLANE_CROSSPLANE_NAMESPACE}, not crossplane-system, which the KubernetesCluster Composition's Secret-grant guard names; the read-only identity is not set up"
+    return 1
+  fi
   if ! { write_kubeconfig "${KUBECONFIG_DASHBOARD}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" dashboard-reader \
          && [ -s "${KUBECONFIG_DASHBOARD}" ]; } 2>/dev/null; then
     rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true

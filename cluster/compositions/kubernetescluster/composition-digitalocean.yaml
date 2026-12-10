@@ -147,7 +147,7 @@ spec:
                  renders: the cluster works, and only the dashboard cannot read its
                  kubeconfig (its page says "could not be read"). */}}
           {{- $xrNamespace := $xr.metadata.namespace | default "" }}
-          {{- if ne $xrNamespace "crossplane-system" }}
+          {{- if not (has $xrNamespace (list "crossplane-system" "kube-system" "kube-public" "kube-node-lease" "default")) }}
           ---
           # The admin dashboard's read of this cluster's kubeconfig. The
           # dashboard generator runs as the read-only group

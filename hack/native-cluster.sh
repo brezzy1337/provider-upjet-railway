@@ -1468,8 +1468,7 @@ kubernetescluster_probe() {
 # never created; the teardown strips its finalizer like the main probe's.
 # Runs inside verify (it uses `check` and `fails`).
 kubernetescluster_ns_guard_probe() {
-  local k=("$BIN/kubectl" --kubeconfig "$KC")
-  local ns="${CONTROL_PLANE_CROSSPLANE_NAMESPACE:-crossplane-system}" xr=probe-ns-guard secret=probe-ns-guard-kubeconfig
+  local ns=crossplane-system xr=probe-ns-guard secret=probe-ns-guard-kubeconfig
   local xrk=kubernetesclusters.platform.railway.crossplane.io
   local pcs=providerconfig.kubernetes.m.crossplane.io,providerconfig.helm.m.crossplane.io
   local rb="${xr}-dashboard-reader"
