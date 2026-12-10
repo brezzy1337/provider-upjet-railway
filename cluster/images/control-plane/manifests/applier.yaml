@@ -26,6 +26,10 @@
 # Kubernetes system namespaces, and no KubernetesCluster or Workload created
 # or changed in them. The supervisor applies this file only once that guard is
 # in place, and removes the binding below when it cannot apply the guard.
+# The publish allowlist (control-plane-applier-publish, applier-publish.yaml)
+# is applied alongside, best effort: an early check at admission of what a
+# Workload may publish, which the Workload Composition enforces either way, so
+# this file does not wait for it.
 # The applier cannot change RBAC, the admission policies, CRDs, Compositions or
 # the providers. Anything else (composed managed resources, Crossplane's own
 # objects) is read or repaired with the admin kubeconfig, which the door
@@ -34,9 +38,9 @@
 # The supervisor applies this file with server-side apply and
 # --force-conflicts on every boot, so a rule added by hand is overwritten.
 # The Group name is a contract with APPLIER_GROUP in control-plane.sh (the O of
-# the applier certificate) and with the expressions in one-door.yaml and
-# applier-guard.yaml; the supervisor refuses to apply any of the three files
-# when the name is missing from it.
+# the applier certificate) and with the expressions in applier-guard.yaml,
+# applier-publish.yaml and one-door.yaml; the supervisor refuses to apply any
+# of the four files when the name is missing from it.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

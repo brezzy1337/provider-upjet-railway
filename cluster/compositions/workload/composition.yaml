@@ -1045,6 +1045,7 @@ spec:
           {{- if $publish }}
           {{- $ref := dig "targetRef" "name" "" $publish }}
           {{- $var := dig "variableName" (printf "%s_ENDPOINT" ($name | replace "-" "_" | upper)) $publish }}
+          {{- /* Keep this derivation and the allowlist field names read below (allowedNamespaces, variableNames) in step with cluster/images/control-plane/manifests/applier-publish.yaml. */}}
           {{- /* One writer per variable: the Secret and the Variable are named
                  from the target and the variable, not from the Workload, so a
                  second Workload in this namespace publishing the same variable

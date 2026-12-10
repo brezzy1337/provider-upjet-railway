@@ -1,0 +1,182 @@
+# The applier's publish allowlist (control-plane.sh, applied by one_door_apply
+# before the applier RBAC). A second layer over the Workload Composition's
+# check: the Composition reads the RailwayPublishTarget a Workload names in
+# spec.publish.railway.targetRef and renders the Railway Variable only when
+# the target lists the Workload's namespace (spec.allowedNamespaces) and the
+# variable name (spec.variableNames); otherwise it marks the Workload refused
+# in its status, after admission.
+#
+# What this policy does, for the applier identity alone: it refuses the write
+# at admission when the target the Workload names exists and does not allow
+# the Workload's namespace or its variable. It admits a targetRef that names
+# no existing target, any publishing Workload while no target exists at all,
+# and an update that leaves spec.publish unchanged (each explained below). So
+# a Workload the allowlist does not cover can still be stored through
+# kubeconfig-applier in those cases; what keeps it from being published is the
+# Composition.
+#
+# Its role is early feedback: the owner reads the refusal at admission, and in
+# a server-side dry run (kubectl apply --dry-run=server), instead of in the
+# Workload's status a reconcile later. It is not the enforcing control. The
+# Workload Composition remains the enforcing layer: it covers every writer
+# and every later change to a target. The supervisor therefore applies this
+# file best effort and does not withhold the applier's RBAC when it cannot:
+# the failure is a WARNING in the log and a note in the UP banner.
+#
+# The variable name is spec.publish.railway.variableName, or by default
+# <METADATA_NAME>_ENDPOINT: metadata.name upper-cased with dashes replaced by
+# underscores, the same derivation as the Composition
+# (cluster/compositions/workload/composition.yaml); keep the two in step.
+#
+# The params are every RailwayPublishTarget (the binding's paramRef selector
+# {}). Kubernetes evaluates the policy once per param and ANDs the results
+# (ParamRef.selector, k8s.io/api admissionregistration/v1), so each validation
+# reads "this target is not the one the Workload names, or it allows the
+# namespace and the variable". A target without spec.allowedNamespaces or
+# spec.variableNames allows nothing (has(), treated as an empty list).
+# A name that matches none of the existing targets is not refused here, since
+# no single evaluation sees all of them; the Composition refuses it ("no
+# RailwayPublishTarget named ...").
+#
+# parameterNotFoundAction Allow: with no target at all, the policy admits, and
+# the Composition is the only layer, as for an unknown target name above. Deny
+# is not usable: the API server applies parameterNotFoundAction while it
+# configures the binding, before matchConditions are evaluated, so with no
+# target it would refuse every CREATE and UPDATE of every Workload, by every
+# identity, publishing or not ("no params found for policy binding with `Deny`
+# parameterNotFoundAction"; seen on the native harness on 2026-12-10). Nor
+# would Deny protect more: once a single real target exists, a Workload naming
+# a missing target is the unknown-name case anyway.
+#
+# Why each match condition:
+#   * applier-only: the policy narrows kubeconfig-applier (Group
+#     control-plane:appliers). Crossplane and the supervisor write Workloads
+#     too (finalizers, resourceRefs) and must not be held to it; the plane's
+#     admin is not matched either (one-door.yaml already refuses it).
+#   * publishes: only a Workload with spec.publish asks for a Railway write.
+#     Removing spec.publish is not matched, so it is always allowed.
+#   * publish-changed: on UPDATE, matched only when spec.publish differs from
+#     the stored object. metadata.name, the other input to the variable name,
+#     and the namespace cannot change on an update. So when the operator
+#     narrows a target, the owner can still edit the rest of an existing
+#     Workload (or remove its spec.publish) through the applier; the
+#     Composition then freezes the variable as before. DELETE is not matched.
+#
+# messageExpression is used so that the refusal names the target, the
+# namespace or the variable it is about; the static message is the fallback
+# the API server uses when the expression cannot be evaluated. All three are
+# values the writer already knows; no service or environment ID is read into
+# them.
+#
+# The expressions are written against the v1alpha1 Workload and
+# RailwayPublishTarget schemas (spec.publish.railway.targetRef.name and
+# variableName, spec.allowedNamespaces and variableNames), while the rule
+# matches every served version: revisit them with any new Workload version.
+#
+# Its own file, applied after applier-guard.yaml and before applier.yaml. The
+# supervisor applies the applier's RBAC once the guard is in place; this file
+# is applied alongside, best effort, and gates nothing. When it is missing,
+# does not name the Group or cannot be applied, a policy an earlier boot
+# applied is left in place. Applied whether or not the door is on
+# (CONTROL_PLANE_ONE_DOOR), with server-side apply and --force-conflicts on
+# every boot. The Group name is a contract with APPLIER_GROUP in
+# control-plane.sh, with applier.yaml, applier-guard.yaml and one-door.yaml;
+# the supervisor refuses to apply this file when the name is missing from it
+# (comment lines do not count).
+#
+# failurePolicy Ignore, and what it costs. With failurePolicy Ignore an
+# evaluation error, or a paramKind the API server cannot resolve (the
+# RailwayPublishTarget CRD missing or not yet established), admits the write
+# instead of refusing it, and the Workload Composition still decides. This
+# follows from the owner's decision of 2026-12-10 that the layer is advisory:
+# it must not be able to stop Workload writes. Ignore itself was recommended
+# by the security and architecture lenses at the re-review of PR #45, not
+# chosen by the owner. With Fail, either case would refuse the creates and
+# updates of Workloads. So a Workload whose
+# publish block makes an expression fail is admitted by this policy and left
+# to the Composition (the Workload schema requires spec.publish.railway and
+# its targetRef, so the API server refuses a Workload without them first).
+# The sibling policies applier-guard.yaml and one-door.yaml keep failurePolicy
+# Fail because they are enforcing controls: there, a policy that cannot be
+# evaluated must refuse the write. The behaviour with the CRD missing has not
+# been run on the harness. If Workload writes are ever refused by this policy
+# unexpectedly, repair with the admin kubeconfig: re-apply the CRD
+# (cluster/compositions/railwaypublishtarget/crd.yaml, or redeploy), or delete
+# the binding, which leaves the Composition as the only layer until the next
+# boot: kubectl delete validatingadmissionpolicybinding
+# control-plane-applier-publish
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: control-plane-applier-publish
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  failurePolicy: Ignore
+  paramKind:
+    apiVersion: platform.railway.crossplane.io/v1alpha1
+    kind: RailwayPublishTarget
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["platform.railway.crossplane.io"]
+      # Every version the XRD serves, as in one-door.yaml. No DELETE: see the
+      # header.
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["workloads"]
+  matchConditions:
+  - name: applier-only
+    expression: "has(request.userInfo.groups) && 'control-plane:appliers' in request.userInfo.groups"
+  - name: publishes
+    expression: "has(object.spec) && has(object.spec.publish)"
+  - name: publish-changed
+    expression: >-
+      request.operation != 'UPDATE' || oldObject == null
+      || !has(oldObject.spec) || !has(oldObject.spec.publish)
+      || oldObject.spec.publish != object.spec.publish
+  variables:
+  - name: railway
+    expression: "object.spec.publish.railway"
+  - name: variableName
+    expression: >-
+      has(variables.railway.variableName)
+      ? variables.railway.variableName
+      : object.metadata.name.replace('-', '_').upperAscii() + '_ENDPOINT'
+  - name: named
+    expression: "params.metadata.name == variables.railway.targetRef.name"
+  validations:
+  - expression: >-
+      !variables.named
+      || (has(params.spec) && has(params.spec.allowedNamespaces)
+          && request.namespace in params.spec.allowedNamespaces)
+    message: "the applier may not publish to this RailwayPublishTarget from this namespace; see the target's spec.allowedNamespaces"
+    messageExpression: >-
+      'the applier may not publish to RailwayPublishTarget ' + params.metadata.name
+      + ' from namespace ' + request.namespace
+      + "; see the target's spec.allowedNamespaces"
+    reason: Forbidden
+  - expression: >-
+      !variables.named
+      || (has(params.spec) && has(params.spec.variableNames)
+          && variables.variableName in params.spec.variableNames)
+    message: "the applier may not publish this variable to this RailwayPublishTarget; see the target's spec.variableNames"
+    messageExpression: >-
+      'the applier may not publish variable ' + variables.variableName
+      + ' to RailwayPublishTarget ' + params.metadata.name
+      + "; see the target's spec.variableNames"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: control-plane-applier-publish
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  policyName: control-plane-applier-publish
+  validationActions: [Deny]
+  paramRef:
+    selector: {}
+    # Allow, not Deny: see the header (Deny refuses every Workload write while
+    # no target exists).
+    parameterNotFoundAction: Allow
