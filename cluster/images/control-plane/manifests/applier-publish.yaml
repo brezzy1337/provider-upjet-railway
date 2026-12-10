@@ -87,10 +87,12 @@
 # failurePolicy Ignore, and what it costs. With failurePolicy Ignore an
 # evaluation error, or a paramKind the API server cannot resolve (the
 # RailwayPublishTarget CRD missing or not yet established), admits the write
-# instead of refusing it, and the Workload Composition still decides. This was
-# chosen because the layer is advisory and must not be able to stop Workload
-# writes (owner decision 2026-12-10, review of PR #45): with Fail, either case
-# would refuse the creates and updates of Workloads. So a Workload whose
+# instead of refusing it, and the Workload Composition still decides. This
+# follows from the owner's decision of 2026-12-10 that the layer is advisory:
+# it must not be able to stop Workload writes. Ignore itself was recommended
+# by the security and architecture lenses at the re-review of PR #45, not
+# chosen by the owner. With Fail, either case would refuse the creates and
+# updates of Workloads. So a Workload whose
 # publish block makes an expression fail is admitted by this policy and left
 # to the Composition (the Workload schema requires spec.publish.railway and
 # its targetRef, so the API server refuses a Workload without them first).

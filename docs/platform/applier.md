@@ -125,8 +125,8 @@ Composition checks its publishing. The layers guard against mistakes and stray w
 the plane's own superuser; the supervisor re-applies them at every boot.
 
 The publish allowlist policy reads the `RailwayPublishTarget` CRD. If that CRD is missing or not
-established, or one of the policy's expressions fails, the write is admitted (`failurePolicy:
-Ignore`) and the Composition decides; the early refusal at admission is then missing. The
+established, or one of the policy's expressions fails, the API server's documented behaviour is
+to admit the write (`failurePolicy: Ignore`) and the Composition decides; the early refusal at admission is then missing. The
 behaviour with the CRD missing has not been run. If the policy ever refuses a `Workload` write
 unexpectedly, the runbook has the repair under
 [The one door](../getting-started/deploy-to-railway.md#the-one-door) (not run).
