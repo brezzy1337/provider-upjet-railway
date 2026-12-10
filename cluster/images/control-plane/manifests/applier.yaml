@@ -1,0 +1,79 @@
+# The applier identity: the one door through which KubernetesClusters and
+# Workloads change (one-door.yaml beside this file). The supervisor issues a
+# client certificate CN control-plane-applier, O control-plane:appliers, and
+# exports it as CONTROL_PLANE_HOME/kubeconfig-applier, next to the admin
+# kubeconfig-external (control-plane.sh, one_door_apply).
+#
+# This is NOT cluster-admin. It grants what an owner needs to declare platform
+# state and nothing more:
+#   * the product API: KubernetesClusters and Workloads, in full;
+#   * read-only access to the RailwayPublishTarget allowlist those Workloads
+#     name. The allowlist is operator-owned: it bounds what a Workload may
+#     publish to Railway with the plane's own Railway token, so the identity
+#     that declares Workloads must not also widen it. It is changed with the
+#     admin kubeconfig, which the door does not refuse for this kind;
+#   * Namespaces to put them in, and Secrets they create (a Workload's env
+#     Secret). Secrets are write-only for the applier: create, update, patch
+#     and delete, never get, list or watch, so the applier cannot read the
+#     provider tokens or any kubeconfig Secret (use `kubectl create secret` or
+#     `kubectl apply --server-side`, which need no read);
+#   * read access to the composed ProviderConfigs and to Events (kubectl
+#     describe), so the owner can see what was declared without switching to
+#     the admin kubeconfig.
+# RBAC can only grant Secrets, Namespaces and the product kinds cluster-wide.
+# The policy control-plane-applier-guard (applier-guard.yaml) narrows that: no
+# writes to Secrets in, or to the Namespaces of, the plane's own and the
+# Kubernetes system namespaces, and no KubernetesCluster or Workload created
+# or changed in them. The supervisor applies this file only once that guard is
+# in place, and removes the binding below when it cannot apply the guard.
+# The applier cannot change RBAC, the admission policies, CRDs, Compositions or
+# the providers. Anything else (composed managed resources, Crossplane's own
+# objects) is read or repaired with the admin kubeconfig, which the door
+# refuses for the two product kinds only.
+#
+# The supervisor applies this file with server-side apply and
+# --force-conflicts on every boot, so a rule added by hand is overwritten.
+# The Group name is a contract with APPLIER_GROUP in control-plane.sh (the O of
+# the applier certificate) and with the expressions in one-door.yaml and
+# applier-guard.yaml; the supervisor refuses to apply any of the three files
+# when the name is missing from it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: control-plane-applier
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+rules:
+- apiGroups: ["platform.railway.crossplane.io"]
+  resources: ["kubernetesclusters", "workloads"]
+  verbs: ["*"]
+- apiGroups: ["platform.railway.crossplane.io"]
+  resources: ["railwaypublishtargets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "update", "patch", "delete"]
+- apiGroups: ["kubernetes.m.crossplane.io", "helm.m.crossplane.io"]
+  resources: ["providerconfigs"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: control-plane-applier
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: control-plane-applier
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: control-plane:appliers

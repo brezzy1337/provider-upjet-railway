@@ -331,6 +331,12 @@ COPY --from=providers-build  /out/crds/helm/            ${CONTROL_PLANE_HOME}/cr
 # Applied by the supervisor at boot, after the CRDs (CONTROL_PLANE_COMPOSITIONS_DIR).
 COPY cluster/compositions/ ${CONTROL_PLANE_HOME}/compositions/
 
+# ---- the supervisor's own manifests -----------------------------------------
+# The applier RBAC, its guard and the one-door admission policy (step 2a) and the admin
+# dashboard reader's RBAC (step 12), applied by the supervisor at boot
+# (CONTROL_PLANE_MANIFESTS_DIR).
+COPY cluster/images/control-plane/manifests/ ${CONTROL_PLANE_HOME}/manifests/
+
 # ---- writable state ---------------------------------------------------------
 # CONTROL_PLANE_STATE_DIR is the one persistent mount (etcd, PKI, VERSION); the why and
 # the guards are documented at CONTROL_PLANE_STATE_DIR in control-plane.sh. Mount the

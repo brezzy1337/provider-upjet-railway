@@ -47,6 +47,9 @@ the unit tests of `cmd/dashboard`. See
   believed to work; tested with 1.8.2.
 - The plane's admin kubeconfig. How to download it is in
   [Deploy the control plane to Railway](../getting-started/deploy-to-railway.md#the-first-deploy-with-the-cli).
+  The applier kubeconfig `kubeconfig-applier` does not work here: it cannot read Secrets, and the
+  script reads each cluster's kubeconfig Secret. The script only reads, so
+  [the one door](../getting-started/deploy-to-railway.md#the-one-door) does not affect it.
 - A network path from the admin's machine to the plane and to the API endpoint of every target
   cluster.
 
@@ -304,7 +307,11 @@ certificate, `control-plane-dashboard-reader` in the group `control-plane:dashbo
 through `${CONTROL_PLANE_HOME}/kubeconfig-dashboard` (mode 600, issued every boot, never
 exported). The supervisor applies a ClusterRole and binding of the same name at step 12: `get` and
 `list` on `kubernetesclusters` and `workloads`, `get` on `providerconfigs`
-(`kubernetes.m.crossplane.io`), and nothing on Secrets. Each `KubernetesCluster` composes a Role
+(`kubernetes.m.crossplane.io`), and nothing on Secrets. Since the one-door change (2026-12-10) the
+two objects are a file, `cluster/images/control-plane/manifests/dashboard-reader.yaml`, which the
+image copies to `CONTROL_PLANE_MANIFESTS_DIR`, instead of text inside the supervisor; when the file
+is missing or does not bind the group `control-plane:dashboard-readers`, the dashboard is
+unavailable with a `WARNING`. Each `KubernetesCluster` composes a Role
 and RoleBinding `<name>-dashboard-reader` in its namespace that grant `get` on its own kubeconfig
 Secret, by name. The identity can change nothing on the plane and cannot read the provider token
 Secrets. **Its blast radius is still every target cluster:** whoever holds it can read each
@@ -459,6 +466,7 @@ Variables of the control-plane service. None is needed for the default behaviour
 | `CONTROL_PLANE_DASHBOARD_RESTART_DELAY` | `60` | Seconds before the first restart of a dashboard process that died, from 1 to 3600. The delay doubles while the process keeps dying within ten minutes of its start, capped at 3600. A restart happens on the supervisor's 5 s tick, so the effective delay is this value rounded up to the next tick, plus up to 5 s. |
 | `CONTROL_PLANE_DASHBOARD_BIN` | `${CONTROL_PLANE_BIN_DIR}/dashboard` | The server binary. |
 | `CONTROL_PLANE_DASHBOARD_SCRIPT` | `${CONTROL_PLANE_BIN_DIR}/admin-dashboard.sh` | The script. |
+| `CONTROL_PLANE_MANIFESTS_DIR` | `${CONTROL_PLANE_HOME}/manifests` | The supervisor's own manifests, `dashboard-reader.yaml` among them (the generator's ClusterRole and binding). Shared with [the one door](../getting-started/deploy-to-railway.md#the-one-door); unset and empty both mean the default. The native harness points it at the repository's `cluster/images/control-plane/manifests`. |
 
 `RAILWAY_PUBLIC_DOMAIN` is not set by hand: it is Railway's own variable for the service's public
 domain. When it is empty, or not a valid DNS name, and `CONTROL_PLANE_DASHBOARD_PUBLIC` is `true`, the

@@ -15,6 +15,17 @@ It is a namespaced composite resource in `platform.railway.crossplane.io/v1alpha
 directly (no claim). See the [Platform APIs overview](overview.md) for how it relates to the other
 kinds.
 
+**Which kubeconfig.** A `Workload` is created, changed and deleted with the plane's applier
+kubeconfig, `kubeconfig-applier`; the admin kubeconfig `kubeconfig-external` is refused by
+[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10, proven on
+the native harness only). The applier also creates the Secrets a `Workload` names, but it cannot
+read Secrets: create them with `kubectl create secret`, as below, and read them, or the composed
+`Object`s and `Release`s, with the admin kubeconfig
+([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
+The commands below assume both were downloaded to `.work/`. Commands against a target cluster use
+that cluster's own kubeconfig. The live runs of 2026-12-05 and 2026-12-06 predate the door and
+used the admin kubeconfig.
+
 **Proof status.** Two presets are proven live, once, on a DOKS cluster on 2026-12-05
 ([2026-12-05 report](../reports/2026-12-05.md)):
 
@@ -84,7 +95,7 @@ umask 077
 printf %s "$(cat ./downloaded-api-server-key)" > ./api-server-key
 printf %s "$(cat ./downloaded-anthropic-key)" > ./anthropic-key
 
-kubectl -n platform create secret generic hermes-dev-env \
+kubectl --kubeconfig .work/kubeconfig-applier -n platform create secret generic hermes-dev-env \
   --from-file=API_SERVER_KEY=./api-server-key \
   --from-file=ANTHROPIC_API_KEY=./anthropic-key
 
@@ -111,6 +122,10 @@ spec:
       name: hermes-dev-env
     host: hermes.example.com
     tlsSecretName: hermes-dev-tls
+```
+
+```console
+kubectl --kubeconfig .work/kubeconfig-applier apply -f workload.yaml
 ```
 
 With `host`, the cluster needs an ingress controller of class `nginx` (the [`helm`](#helm) example
@@ -151,7 +166,10 @@ cannot be scheduled there. The live proof set the values explicitly, with a 1Gi 
 That was enough for the agent to start and answer `/health` and `/v1/models`. No model call was
 made, so it says nothing about what real use needs. For the defaults, pick a larger `nodeSize`.
 
-**Changing the Secret.** The Composition copies your Secret into the cluster, and a change takes
+**Changing the Secret.** The applier cannot read the Secret, so `kubectl edit` and a plain
+`kubectl apply` of it are refused. Delete it with the applier and create it again as above (the
+delete needs no read), or overwrite it with `kubectl apply --server-side`; neither way has been run
+with the applier yet. The Composition copies your Secret into the cluster, and a change takes
 time to arrive: on 2026-12-05 a changed Secret reached the target cluster between 2 and 4.5 minutes
 after it changed on the plane (provider-kubernetes polls; it does not watch). The agent's pod does
 not restart by itself and keeps the old values until it does. After the copy has arrived, restart
@@ -195,7 +213,7 @@ umask 077
 printf %s "$(cat ./saved-gateway-token)" > ./gateway-token
 printf %s "$(cat ./downloaded-anthropic-key)" > ./anthropic-key
 
-kubectl -n platform create secret generic openclaw-dev-env \
+kubectl --kubeconfig .work/kubeconfig-applier -n platform create secret generic openclaw-dev-env \
   --from-file=OPENCLAW_GATEWAY_TOKEN=./gateway-token \
   --from-file=ANTHROPIC_API_KEY=./anthropic-key
 
@@ -403,8 +421,9 @@ kubeconfig.
 - **The pod runs but no client can connect.** Check that the Secret holds
   `OPENCLAW_GATEWAY_TOKEN`. Nothing checks the Secret's keys at admission, so a Workload whose
   Secret lacks the token is accepted, its pod is started, and the fault shows only at runtime; no
-  status field names it. `kubectl -n platform describe secret openclaw-dev-env`, on the plane,
-  lists the key names and sizes without printing the values. Add the missing key to the Secret,
+  status field names it. `kubectl -n platform describe secret openclaw-dev-env`, on the plane and
+  with the admin kubeconfig (the applier cannot read Secrets), lists the key names and sizes
+  without printing the values. Add the missing key to the Secret,
   wait for the copy to reach the cluster, and restart the pod as above. What the Gateway does
   without a token was not run.
 
@@ -617,7 +636,7 @@ at admission, an `openclaw` Workload included, although it has an endpoint. Exte
 ## Deleting
 
 ```console
-kubectl delete workload hermes-dev -n platform
+kubectl --kubeconfig .work/kubeconfig-applier delete workload hermes-dev -n platform
 ```
 
 Deletion is asynchronous. The command returns at once and the `Workload` object is gone within
@@ -633,10 +652,11 @@ for a leftover load balancer or volume.
 Delete in this order:
 
 1. The Workloads.
-2. Wait until their composed objects are gone. On the plane, this lists what is left:
+2. Wait until their composed objects are gone. On the plane, this lists what is left (with the
+   admin kubeconfig: the applier cannot read the composed objects):
 
    ```console
-   kubectl get object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io -n platform
+   kubectl --kubeconfig .work/kubeconfig-external get object.kubernetes.m.crossplane.io,release.helm.m.crossplane.io -n platform
    ```
 
    Then check on the target cluster, with its kubeconfig, that no Service of type `LoadBalancer`

@@ -77,6 +77,12 @@ flow with the components behind it.
    Railway service as a variable, the service redeploys, and the application reads the URL from its
    own environment.
 
+Steps 2, 3, 4 and 6 are done with the plane's applier kubeconfig, `kubeconfig-applier`: the admin
+kubeconfig is refused for `KubernetesCluster`s and `Workload`s
+([The one door](../getting-started/deploy-to-railway.md#the-one-door)). Step 5 is done with the
+admin kubeconfig, `kubeconfig-external`: the applier only reads `RailwayPublishTarget`s, since the
+publish allowlist is the operator's.
+
 Deletion runs the other way: remove the Workloads before their `KubernetesCluster`, because a
 Workload needs the cluster's `ProviderConfig`s to clean up what it applied. Deleting a Workload
 returns at once and the cleanup runs in the background (about 70 to 90 seconds on 2026-12-05), so

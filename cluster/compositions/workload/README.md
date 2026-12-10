@@ -858,13 +858,17 @@ spec:
         greeting: hi
 ```
 
+Workloads change only through the applier kubeconfig (the one door), so the `apply` and
+`delete` below name it; the reads use the admin kubeconfig, as the applier cannot read the
+composed Objects and Releases.
+
 ```sh
-kubectl apply -f workload.yaml
+kubectl --kubeconfig .work/kubeconfig-applier apply -f workload.yaml
 kubectl get workload -n platform                                     # SYNCED, READY
 kubectl get workload hermes-dev -n platform -o jsonpath='{.status}'  # targetNamespace, providerConfig, endpoint, publish, objects
 kubectl get object.kubernetes.m.crossplane.io -n platform -l crossplane.io/composite=hermes-dev
 kubectl get release.helm.m.crossplane.io -n platform -l crossplane.io/composite=ingress-nginx
-kubectl delete workload hermes-dev -n platform                       # returns at once; the Objects, then the Namespace Object, go in the background
+kubectl --kubeconfig .work/kubeconfig-applier delete workload hermes-dev -n platform   # returns at once; the Objects, then the Namespace Object, go in the background
 ```
 
 No `spec.crossplane.compositionRef` is needed: the XRD's `defaultCompositionRef` selects
