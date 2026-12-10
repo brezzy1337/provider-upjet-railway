@@ -363,8 +363,11 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     [The one door](architecture/control-plane.md#the-one-door), the runbook
     [The one door](getting-started/deploy-to-railway.md#the-one-door) and the
     [2026-12-10 report](reports/2026-12-10.md).
-  - **Step 2b, the applier checked against the publish allowlist at admission: PR #45, open;
-    built and harness-proven on 2026-12-10, nothing of it merged or live.** A third
+  - **Step 2b, the applier checked against the publish allowlist at admission: merged as
+    `a88c2d5` (PR #45) and deployed to Railway on 2026-12-10 (deployment `d3c005b0`: `control
+    plane UP` and `one door: enforced` in the boot log, with no publish allowlist note, so the
+    policy was applied at boot); built and harness-proven the same day; the policy not exercised
+    on the live plane.** A third
     ValidatingAdmissionPolicy, `control-plane-applier-publish`, refuses the applier's create of a
     publishing `Workload`, or its change of `spec.publish`, when the `RailwayPublishTarget` it
     names exists and does not list the Workload's namespace or variable. It is early feedback, a
@@ -373,10 +376,12 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     decision at the review (2026-12-10), a policy that does not apply no longer withholds the
     applier's RBAC: the supervisor applies it best effort, with a `WARNING` and a note on the
     banner's `one door:` line when it fails. Native harness 390 PASS, 0 FAIL, 2 SKIP after the
-    review fix round (348 before the branch). See [The applier](platform/applier.md) and the
-    2026-12-10 report,
-    [Session 3](reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist) and
-    [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
+    review fix round (348 before the branch). See [The applier](platform/applier.md), the concept
+    pages [State and guardrails](concepts/state-and-guardrails.md) and
+    [The publish allowlist](concepts/publish-allowlist.md), and the 2026-12-10 report,
+    [Session 3](reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist),
+    [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review) and
+    [Session 5](reports/2026-12-10.md#session-5-2026-12-10-pr-45-merged-concept-pages).
   - **The development pipeline's guard (not part of the plane): shipped on 2026-12-10 as
     `208f288` (PR #44).** Each agent's list of Bash commands is enforced by a hook, with its own
     tests and an `agent-guard` CI job. The record is in

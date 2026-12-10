@@ -3,8 +3,8 @@
 _Last updated 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
 what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`, merged
 as `7c0a52a` (PR #43) and deployed as `1a1d8df0`, the door not exercised on the live plane; then
-the applier's publish allowlist policy (PR #45, open), its banner note and refusals, proven on the
-native harness only); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
+the applier's publish allowlist policy (PR #45, merged as `a88c2d5` and deployed as `d3c005b0`),
+its banner note and refusals, proven on the native harness only); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
 and the old names no longer read; the GitHub App's repository access added to the connection step; Later deploys rewritten around the GitHub connection,
 Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
@@ -340,7 +340,9 @@ _Added 2026-12-10, step 2 of the plan to make the plane act like Terraform (see 
 to Railway (deployment `1a1d8df0`: every component READY and the applier kubeconfig line in the
 boot log). The door has not been exercised on the live plane: no refusal and no admission was run
 there, so the behaviour below is proven on the native harness only. The applier's publish
-allowlist policy is PR #45, open, harness-proven only. The recovery switch has been driven on the
+allowlist policy (PR #45) is merged as `a88c2d5` and deployed (deployment `d3c005b0`, whose
+banner read `one door: enforced`): applied at boot, not exercised on the live plane,
+harness-proven only. The recovery switch has been driven on the
 harness, not through a real restart and not on Railway. The design, the identities and the guard's
 rules are under [The one door](../architecture/control-plane.md#the-one-door) on the Architecture
 page._

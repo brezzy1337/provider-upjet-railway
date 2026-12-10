@@ -316,7 +316,10 @@ Step 2 of the plan to make the plane act like Terraform (decided 2026-12-09, see
 [roadmap](../roadmap.md)), built on 2026-12-10. The door and the applier (PR #43) are merged as
 `7c0a52a` and deployed to Railway (deployment `1a1d8df0`); the door has not been exercised on the
 live plane, so its behaviour is proven on the native harness only. The applier's publish
-allowlist policy (PR #45, open) is harness-proven only. This section is the design. The
+allowlist policy (PR #45) is merged as `a88c2d5` and deployed to Railway (deployment `d3c005b0`,
+whose banner read `one door: enforced`): applied at boot, not exercised on the live plane, so
+harness-proven only. This section is the design; the idea in brief is
+[State and guardrails](../concepts/state-and-guardrails.md) under Concepts. The
 operator's runbook, with the refusal message, the banner states and the recovery switch, is
 [The one door](../getting-started/deploy-to-railway.md#the-one-door); the owner's page for the
 applier credential, with every refusal and its fix, is [The applier](../platform/applier.md).
@@ -385,7 +388,8 @@ these namespaces. The list of namespaces is literal and names `crossplane-system
 the supervisor withholds the applier's RBAC when `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is anything
 else (below). `failurePolicy` is `Fail`.
 
-**The publish allowlist policy.** Added on 2026-12-10 (PR #45, open; not merged or live), at the
+**The publish allowlist policy.** Added on 2026-12-10 (PR #45, merged as `a88c2d5` and deployed
+as `d3c005b0`; not exercised on the live plane), at the
 owner's request that the applier be held to the `RailwayPublishTarget` lists at admission, as a
 second layer over the Composition's check. A third ValidatingAdmissionPolicy, `control-plane-applier-publish`, in its own file
 (`cluster/images/control-plane/manifests/applier-publish.yaml`), checks the applier's publishing
