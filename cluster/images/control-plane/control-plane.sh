@@ -7,6 +7,10 @@
 #
 #   1. etcd                        (then a maintenance pass: defrag, snapshot)
 #   2. kube-apiserver              (own end-to-end TLS on $CONTROL_PLANE_APISERVER_PORT)
+#  2a. the one door                (applier RBAC and a ValidatingAdmissionPolicy:
+#                                   KubernetesClusters and Workloads change only
+#                                   through kubeconfig-applier; before any
+#                                   controller; a failure warns, never fatal)
 #   3. kube-controller-manager     (optional; the node-independent controllers in CONTROL_PLANE_CONTROLLERS)
 #   4. CRDs                        (Crossplane core via `crossplane core init`,
 #                                   plus the four providers' package/crds, CONTROL_PLANE_CRD_DIRS)
@@ -270,8 +274,16 @@ CONTROL_PLANE_DASHBOARD_SCRIPT="${CONTROL_PLANE_DASHBOARD_SCRIPT:-${CONTROL_PLAN
 # (dashboard_rbac_apply). Not a setting, on purpose: the KubernetesCluster
 # Composition (cluster/compositions/kubernetescluster/composition-digitalocean.yaml)
 # repeats the name literally in its RoleBinding, so a change here must change
-# it there too.
+# it there too. So does the subject of the ClusterRoleBinding in
+# CONTROL_PLANE_MANIFESTS_DIR/dashboard-reader.yaml, which dashboard_rbac_apply
+# checks for this name before applying it.
 DASHBOARD_READER_GROUP="control-plane:dashboard-readers"
+# The Group (certificate O) of the applier identity, the one door for
+# KubernetesClusters and Workloads (one_door_apply). Not a setting, for the
+# same reason: CONTROL_PLANE_MANIFESTS_DIR/applier.yaml binds it and
+# one-door.yaml names it in its expression, and one_door_apply checks both
+# files for it before applying them.
+APPLIER_GROUP="control-plane:appliers"
 
 # Every port the plane itself listens on, by variable name: what the function
 # port range below and the dashboard port (dashboard_config_problem) must stay
@@ -310,6 +322,26 @@ CONTROL_PLANE_WEBHOOK_CONFIGS_DIR="${CONTROL_PLANE_WEBHOOK_CONFIGS_DIR:-${CONTRO
 # dashboard; a failure there warns and does not stop the boot). Same idiom as CONTROL_PLANE_FUNCTIONS: unset means the default, the empty string
 # disables the step.
 CONTROL_PLANE_COMPOSITIONS_DIR="${CONTROL_PLANE_COMPOSITIONS_DIR-${CONTROL_PLANE_HOME}/compositions}"
+# The supervisor's own manifests (cluster/images/control-plane/manifests in the
+# repository): the applier RBAC and the one-door admission policy (step 2a,
+# one_door_apply) and the dashboard reader's RBAC (step 12,
+# dashboard_rbac_apply). The image copies them here; the native harness points
+# this at the repository directory. Not optional, so unset and empty both mean
+# the default; a missing file costs the door or the dashboard, with a WARNING,
+# never the boot.
+CONTROL_PLANE_MANIFESTS_DIR="${CONTROL_PLANE_MANIFESTS_DIR:-${CONTROL_PLANE_HOME}/manifests}"
+# The one door (step 2a, one_door_apply): true applies a ValidatingAdmissionPolicy
+# that refuses CREATE, UPDATE and DELETE of KubernetesClusters and Workloads
+# except from the applier identity (kubeconfig-applier) and the plane's own
+# in-container controllers. false is the recovery switch: the supervisor
+# deletes the policy and its binding instead and says so in the UP banner.
+# Anything else is refused at boot: a typo on a guard must not silently turn
+# it off, nor silently leave it on for someone trying to recover.
+CONTROL_PLANE_ONE_DOOR="${CONTROL_PLANE_ONE_DOOR:-true}"
+case "${CONTROL_PLANE_ONE_DOOR}" in
+  true|false) ;;
+  *) printf '%s [control-plane] FATAL: CONTROL_PLANE_ONE_DOOR must be true or false (got "%s"); false removes the admission policy that guards KubernetesClusters and Workloads\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${CONTROL_PLANE_ONE_DOOR}" >&2; exit 1 ;;
+esac
 
 # Terraform wiring, mirroring cluster/images/provider-upjet-railway. One
 # Terraform binary and one CLI config (the mirror's include = ["*/*"] covers
@@ -347,6 +379,10 @@ CONTROL_PLANE_READY_TIMEOUT="${CONTROL_PLANE_READY_TIMEOUT:-180}"
 KUBECONFIG_INTERNAL="${CONTROL_PLANE_HOME}/kubeconfig"
 KUBECONFIG_EXTERNAL="${CONTROL_PLANE_HOME}/kubeconfig-external"
 KUBECONFIG_EXTERNAL_TOKEN="${CONTROL_PLANE_HOME}/kubeconfig-external-token"
+# The applier identity (step 2a): exported like kubeconfig-external, and the
+# only external credential the one door lets change KubernetesClusters and
+# Workloads.
+KUBECONFIG_APPLIER="${CONTROL_PLANE_HOME}/kubeconfig-applier"
 # The admin dashboard generator's read-only identity (step 12); never exported.
 KUBECONFIG_DASHBOARD="${CONTROL_PLANE_HOME}/kubeconfig-dashboard"
 
@@ -865,7 +901,13 @@ bootstrap_pki() {
   #   Role per KubernetesCluster that reads that cluster's kubeconfig Secret by
   #   name (the KubernetesCluster Composition); never to the provider token
   #   Secrets. Minted every boot and never exported, like admin-internal.
+  # applier: the owner's identity for declaring platform state, the one door
+  #   for KubernetesClusters and Workloads (one_door_apply). Not
+  #   system:masters: its group is bound to the control-plane-applier
+  #   ClusterRole. EXPORTED (kubeconfig-applier), so it follows the admin's
+  #   short lifetime and policy renewal.
   issue_client_cert admin              "control-plane-admin"            "system:masters" "${CONTROL_PLANE_CLIENT_CERT_DAYS}"
+  issue_client_cert applier            "control-plane-applier"          "${APPLIER_GROUP}" "${CONTROL_PLANE_CLIENT_CERT_DAYS}"
   issue_client_cert admin-internal     "control-plane-internal"         "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
   issue_client_cert controller-manager "system:kube-controller-manager" "system:masters" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
   issue_client_cert dashboard-reader   "control-plane-dashboard-reader" "${DASHBOARD_READER_GROUP}" "${CONTROL_PLANE_INTERNAL_CERT_DAYS}" always
@@ -1551,6 +1593,130 @@ start_apiserver() {
 }
 
 # ------------------------------------------------------------------------------
+# Step 2a: the one door
+#
+# The plane acts like Terraform: KubernetesClusters and Workloads change only
+# through declared state. A built-in ValidatingAdmissionPolicy
+# (CONTROL_PLANE_MANIFESTS_DIR/one-door.yaml) refuses CREATE, UPDATE and DELETE
+# of both kinds unless the request comes from
+#   * the applier identity (Group APPLIER_GROUP, kubeconfig-applier, RBAC in
+#     applier.yaml): the owner's door, until a plan/apply command exists;
+#   * control-plane-internal (admin-internal: this supervisor, Crossplane core
+#     and the providers), which writes finalizers and
+#     spec.crossplane.resourceRefs through the main resource;
+#   * system:kube-controller-manager: the garbage collector and the namespace
+#     controller delete XRs whose owner or namespace is gone.
+# The exported admin (CN control-plane-admin, certificate or bearer token) is
+# refused. Status writes are not matched: the rule names the bare resources,
+# and a rule on "workloads" does not match "workloads/status".
+#
+# Why here, right after the API server is ready and before
+# kube-controller-manager, Crossplane or any provider starts: no controller
+# writes an XR before the door is in place, and on every boot after the first
+# the policy is already in etcd from the boot before, so it holds from the
+# moment the API server serves. Policy enforcement follows the API server's
+# own informer, about a second after the apply; nothing that could write an
+# XR is running in that second. The XRDs are applied much later (step 11); a
+# policy on a resource that does not exist yet is accepted and simply matches
+# nothing until it does.
+#
+# What it is not: a defence against the plane's own superuser. The admin
+# kubeconfig is system:masters, which RBAC does not stop, so it can delete or
+# edit the policy, or impersonate the applier group. The door guards against
+# mistakes and stray writes. The supervisor re-asserts both objects on every
+# boot (server-side apply, --force-conflicts), so a hand edit lasts until the
+# next restart.
+#
+# Never fatal: a failed apply is a loud WARNING and "one door: NOT ENFORCED"
+# in the UP banner, because a plane without the guard is still a working
+# plane and the owner must be able to reach it to repair it.
+# CONTROL_PLANE_ONE_DOOR=false is the recovery switch: the policy and its
+# binding are deleted instead of applied. The applier RBAC is applied either
+# way, so kubeconfig-applier keeps working with the door off.
+# ------------------------------------------------------------------------------
+ONE_DOOR_STATUS="NOT ENFORCED (see log)"
+
+# kc_retry WHAT ARGS...: kc ARGS, tried 3 times 5 s apart with a 30 s request
+# timeout each, as dashboard_rbac_apply does, so an API server that is briefly
+# unready right after boot does not cost the step. kubectl's diagnostics go to
+# the log; stdout is dropped. Returns 1 after the last failure.
+kc_retry() {
+  local what="$1" attempt attempts=3 delay=5; shift
+  for attempt in $(seq 1 "${attempts}"); do
+    kc "$@" --request-timeout=30s >/dev/null && return 0
+    log "${what} failed (attempt ${attempt} of ${attempts}; kubectl's diagnostics above)"
+    [ "${attempt}" -lt "${attempts}" ] && sleep "${delay}"
+  done
+  return 1
+}
+
+one_door_apply() {
+  local applier="${CONTROL_PLANE_MANIFESTS_DIR}/applier.yaml" door="${CONTROL_PLANE_MANIFESTS_DIR}/one-door.yaml"
+  # The applier RBAC is applied first and in both modes: with the door on it
+  # must exist before the door shuts, or the owner's own kubeconfig would be
+  # refused by RBAC; with the door off it is still the owner's credential.
+  # A file that does not name APPLIER_GROUP (the O of the applier certificate)
+  # would bind or admit nobody, so it is refused before anything is applied.
+  local applier_ok=1
+  if [ ! -r "${applier}" ]; then
+    log "WARNING: one door: ${applier} is missing or unreadable, so kubeconfig-applier has no permissions; ship cluster/images/control-plane/manifests in the image or point CONTROL_PLANE_MANIFESTS_DIR at it"
+    applier_ok=0
+  elif ! grep -qxF "  name: ${APPLIER_GROUP}" "${applier}"; then
+    log "WARNING: one door: ${applier} does not bind Group ${APPLIER_GROUP} (APPLIER_GROUP, the O of the applier certificate); make the two match"
+    applier_ok=0
+  elif ! kc_retry "one door: applying ClusterRole/ClusterRoleBinding control-plane-applier" \
+         apply --server-side --force-conflicts -f "${applier}"; then
+    log "WARNING: one door: ClusterRole/ClusterRoleBinding control-plane-applier could not be applied after 3 attempts (kubectl's diagnostics above), so kubeconfig-applier may have no permissions"
+    applier_ok=0
+  fi
+
+  if [ "${CONTROL_PLANE_ONE_DOOR}" = "false" ]; then
+    # Binding first: without it the policy is inert, so a failure between the
+    # two deletes still leaves the door open, which is what was asked for.
+    if kc_retry "one door: deleting ValidatingAdmissionPolicyBinding control-plane-one-door" \
+         delete validatingadmissionpolicybinding control-plane-one-door --ignore-not-found \
+       && kc_retry "one door: deleting ValidatingAdmissionPolicy control-plane-one-door" \
+         delete validatingadmissionpolicy control-plane-one-door --ignore-not-found; then
+      ONE_DOOR_STATUS="off (CONTROL_PLANE_ONE_DOOR=false)"
+      log "WARNING: one door OFF (CONTROL_PLANE_ONE_DOOR=false): the admission policy control-plane-one-door was removed, so any admin can change KubernetesClusters and Workloads directly; set CONTROL_PLANE_ONE_DOOR=true (or unset it) and redeploy to restore it"
+    else
+      ONE_DOOR_STATUS="off requested (CONTROL_PLANE_ONE_DOOR=false) but the policy could not be removed, see log"
+      log "WARNING: one door: CONTROL_PLANE_ONE_DOOR=false but the policy control-plane-one-door or its binding could not be deleted after 3 attempts (kubectl's diagnostics above); the door may still be enforced. Delete them with the admin kubeconfig: kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy control-plane-one-door"
+    fi
+    return 0
+  fi
+
+  if [ ! -r "${door}" ]; then
+    log "WARNING: one door NOT ENFORCED: ${door} is missing or unreadable; ship cluster/images/control-plane/manifests in the image or point CONTROL_PLANE_MANIFESTS_DIR at it. A policy applied by an earlier boot, if any, is still in place"
+    ONE_DOOR_STATUS="NOT ENFORCED (one-door.yaml missing, see log)"
+    return 0
+  fi
+  if ! grep -qF "'${APPLIER_GROUP}'" "${door}"; then
+    log "WARNING: one door NOT ENFORCED: ${door} does not admit Group ${APPLIER_GROUP} (APPLIER_GROUP, the O of the applier certificate), so applying it would lock the owner out; make the two match. A policy applied by an earlier boot, if any, is still in place"
+    ONE_DOOR_STATUS="NOT ENFORCED (one-door.yaml does not name ${APPLIER_GROUP}, see log)"
+    return 0
+  fi
+  # Without the applier RBAC the door would still shut, on everyone but the
+  # in-container controllers: the owner would then need the admin kubeconfig
+  # to change anything, which the door refuses. Shutting it anyway is the
+  # declared-state choice; the banner says the applier is broken.
+  if ! kc_retry "one door: applying ValidatingAdmissionPolicy/Binding control-plane-one-door" \
+         apply --server-side --force-conflicts -f "${door}"; then
+    log "WARNING: one door NOT ENFORCED: ValidatingAdmissionPolicy/Binding control-plane-one-door could not be applied after 3 attempts (kubectl's diagnostics above). The plane boots without the guard; a policy applied by an earlier boot, if any, is still in place. Fix the cause and redeploy, or set CONTROL_PLANE_ONE_DOOR=false to run without it knowingly"
+    ONE_DOOR_STATUS="NOT ENFORCED (apply failed, see log)"
+    return 0
+  fi
+  if [ "${applier_ok}" -eq 1 ]; then
+    ONE_DOOR_STATUS="enforced"
+    log "one door enforced: KubernetesClusters and Workloads change only through ${KUBECONFIG_APPLIER} (Group ${APPLIER_GROUP})"
+  else
+    ONE_DOOR_STATUS="enforced, but the applier RBAC is missing (see log)"
+    log "WARNING: one door enforced, but the applier RBAC was not applied (see the WARNING above), so no external identity can change KubernetesClusters or Workloads; fix applier.yaml and redeploy, or set CONTROL_PLANE_ONE_DOOR=false"
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # Step 3: kube-controller-manager (garbage collector)
 #
 # Crossplane deletes composed resources by owner reference, and owner-reference
@@ -2132,7 +2298,8 @@ apply_compositions() {
 # dashboard-reader (CN control-plane-dashboard-reader, O
 # control-plane:dashboard-readers), never as the admin-internal superuser:
 #   * ClusterRole and ClusterRoleBinding control-plane-dashboard-reader, applied
-#     here before anything starts (dashboard_rbac_apply): get and list on
+#     here before anything starts (dashboard_rbac_apply, from
+#     CONTROL_PLANE_MANIFESTS_DIR/dashboard-reader.yaml): get and list on
 #     kubernetesclusters and workloads (platform.railway.crossplane.io), get on
 #     providerconfigs (kubernetes.m.crossplane.io), nothing on Secrets;
 #   * one Role and RoleBinding <xr-name>-dashboard-reader per KubernetesCluster,
@@ -2593,9 +2760,12 @@ dashboard_public_host_valid() {
 # server-side apply the cluster-wide half of its permissions (see the step 12
 # comment). Returns 1 on any failure, and the caller reports the dashboard
 # unavailable: running the generator as admin-internal instead would undo the
-# point of the identity. The manifest is inline, not under
+# point of the identity. The manifest is
+# CONTROL_PLANE_MANIFESTS_DIR/dashboard-reader.yaml, not under
 # CONTROL_PLANE_COMPOSITIONS_DIR, so the dashboard does not depend on that
-# directory being set. Applied by the supervisor (admin-internal) on every
+# directory being set. Its Group subject must be DASHBOARD_READER_GROUP, the O
+# of the certificate: a file that does not name it would bind nobody, so it
+# is refused before the apply. Applied by the supervisor (admin-internal) on every
 # boot with --force-conflicts, so a rule added by hand is overwritten (rules
 # is an atomic list) and the role is exactly this one. Nothing here grants
 # Secrets: the per-cluster Roles of the KubernetesCluster Composition do that,
@@ -2604,10 +2774,9 @@ dashboard_public_host_valid() {
 # transient refusal) does not cost the dashboard for the container's lifetime;
 # each attempt keeps the 30 s request timeout, so a stuck API server holds up
 # the UP banner by at most about 100 s. kubectl's diagnostics go to the log;
-# the manifest holds no secret. The heredoc is unquoted for
-# DASHBOARD_READER_GROUP alone: nothing else in it contains $, ` or \.
+# the manifest holds no secret.
 dashboard_rbac_apply() {
-  local manifest attempt attempts=3 delay=5
+  local manifest="${CONTROL_PLANE_MANIFESTS_DIR}/dashboard-reader.yaml" attempt attempts=3 delay=5
   rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
   # The KubernetesCluster Composition withholds the per-cluster Secret grant
   # in the literal namespace crossplane-system, where the provider tokens are.
@@ -2617,45 +2786,22 @@ dashboard_rbac_apply() {
     log "WARNING: admin dashboard: CONTROL_PLANE_CROSSPLANE_NAMESPACE is ${CONTROL_PLANE_CROSSPLANE_NAMESPACE}, not crossplane-system, which the KubernetesCluster Composition's Secret-grant guard names; the read-only identity is not set up"
     return 1
   fi
+  if [ ! -r "${manifest}" ]; then
+    log "WARNING: admin dashboard: ${manifest} is missing or unreadable, so the read-only identity is not set up; ship cluster/images/control-plane/manifests in the image or point CONTROL_PLANE_MANIFESTS_DIR at it"
+    return 1
+  fi
+  if ! grep -qxF "  name: ${DASHBOARD_READER_GROUP}" "${manifest}"; then
+    log "WARNING: admin dashboard: ${manifest} does not bind Group ${DASHBOARD_READER_GROUP} (DASHBOARD_READER_GROUP, the O of the dashboard-reader certificate), so the read-only identity is not set up; make the file's subject and DASHBOARD_READER_GROUP match (and the KubernetesCluster Composition's RoleBinding)"
+    return 1
+  fi
   if ! { write_kubeconfig "${KUBECONFIG_DASHBOARD}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" dashboard-reader \
          && [ -s "${KUBECONFIG_DASHBOARD}" ]; } 2>/dev/null; then
     rm -f -- "${KUBECONFIG_DASHBOARD}" 2>/dev/null || true
     log "WARNING: admin dashboard: the read-only kubeconfig ${KUBECONFIG_DASHBOARD} could not be written from ${CONTROL_PLANE_PKI_DIR}/dashboard-reader.{crt,key} by uid $(id -u); check CONTROL_PLANE_HOME and the PKI dir"
     return 1
   fi
-  manifest="$(cat <<EOF
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: control-plane-dashboard-reader
-  labels:
-    app.kubernetes.io/managed-by: control-plane-supervisor
-rules:
-- apiGroups: ["platform.railway.crossplane.io"]
-  resources: ["kubernetesclusters", "workloads"]
-  verbs: ["get", "list"]
-- apiGroups: ["kubernetes.m.crossplane.io"]
-  resources: ["providerconfigs"]
-  verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: control-plane-dashboard-reader
-  labels:
-    app.kubernetes.io/managed-by: control-plane-supervisor
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: control-plane-dashboard-reader
-subjects:
-- apiGroup: rbac.authorization.k8s.io
-  kind: Group
-  name: ${DASHBOARD_READER_GROUP}
-EOF
-)"
   for attempt in $(seq 1 "${attempts}"); do
-    if kc apply --server-side --force-conflicts --request-timeout=30s -f - >/dev/null <<<"${manifest}"; then
+    if kc apply --server-side --force-conflicts --request-timeout=30s -f "${manifest}" >/dev/null; then
       return 0
     fi
     log "admin dashboard: applying ClusterRole/ClusterRoleBinding control-plane-dashboard-reader failed (attempt ${attempt} of ${attempts}; kubectl's diagnostics above)"
@@ -3223,6 +3369,7 @@ main() {
 
   write_kubeconfig "${KUBECONFIG_INTERNAL}" "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}" admin-internal
   write_kubeconfig "${KUBECONFIG_EXTERNAL}" "${external}" admin
+  write_kubeconfig "${KUBECONFIG_APPLIER}" "${external}" applier
   if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ]; then
     write_kubeconfig_token "${KUBECONFIG_EXTERNAL_TOKEN}" "${external}"
   else
@@ -3232,6 +3379,9 @@ main() {
 
   start_etcd
   start_apiserver
+  # Before any controller: see the step 2a comment. Never fatal; the `||`
+  # also turns errexit off inside it.
+  one_door_apply || log "WARNING: one door: the step failed unexpectedly; see the log above"
   start_controller_manager
   apply_crds
   start_crossplane
@@ -3258,6 +3408,7 @@ main() {
   log "control plane UP"
   log "  api server (external): ${external}"
   log "  kubeconfig (external): ${KUBECONFIG_EXTERNAL}      (client cert)"
+  log "  kubeconfig (applier):  ${KUBECONFIG_APPLIER}       (client cert; the one identity that may change KubernetesClusters and Workloads)"
   if [ "${CONTROL_PLANE_ADMIN_TOKEN_ENABLED}" = "true" ]; then
     log "  kubeconfig (external): ${KUBECONFIG_EXTERNAL_TOKEN} (bearer token)"
   else
@@ -3274,6 +3425,9 @@ main() {
   log "  providers:             provider-upjet-railway metrics :${CONTROL_PLANE_PROVIDER_METRICS_PORT}; provider-upjet-digitalocean metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_DIGITALOCEAN_METRICS_PORT}; provider-kubernetes metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_METRICS_PORT} health 127.0.0.1:${CONTROL_PLANE_PROVIDER_KUBERNETES_HEALTH_PORT}; provider-helm metrics 127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_METRICS_PORT} health 127.0.0.1:${CONTROL_PLANE_PROVIDER_HELM_HEALTH_PORT} webhook :${CONTROL_PLANE_PROVIDER_HELM_WEBHOOK_PORT} (unused)"
   log "  compositions:          ${COMPOSITIONS_STATUS}"
   log "  dashboard:             ${DASHBOARD_STATUS}"
+  # Literal "one door: <status>" (no column padding) so it is greppable as
+  # "one door: enforced", "one door: NOT ENFORCED" or "one door: off".
+  log "  one door: ${ONE_DOOR_STATUS}"
   # The token is a cluster-admin credential and this log stream is usually the
   # platform's deploy log, so print it only when explicitly asked. It is always
   # in the token kubeconfig above and in ${CONTROL_PLANE_PKI_DIR}/tokens.csv.

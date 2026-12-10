@@ -9,6 +9,15 @@ It is a namespaced composite resource in `platform.railway.crossplane.io/v1alpha
 directly (no claim). See the [Platform APIs overview](overview.md) for how it relates to the other
 kinds.
 
+**Which kubeconfig.** A `KubernetesCluster` is created, changed and deleted with the plane's
+applier kubeconfig, `kubeconfig-applier`; the admin kubeconfig `kubeconfig-external` is refused by
+[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10, proven on
+the native harness only). The applier cannot read Secrets, so the cluster's kubeconfig Secret is
+read with the admin kubeconfig
+([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
+The commands below assume both were downloaded to `.work/`. The live runs of 2026-12-05 and
+2026-12-06 predate the door and used the admin kubeconfig.
+
 **Proof status.** Proven live on 2026-12-05, once, from the Railway-hosted plane
 ([2026-12-05 report](../reports/2026-12-05.md)): the example below (`sfo3`, `s-1vcpu-2gb`, one
 node, default version) was `Ready=True` about 7 minutes after DigitalOcean accepted the create, the
@@ -36,7 +45,7 @@ it. This page describes the fixed behaviour.
 > cluster. Delete the object when you are done.
 
 The examples on these pages use the namespace `platform`; create it first with
-`kubectl create namespace platform`.
+`kubectl --kubeconfig .work/kubeconfig-applier create namespace platform`.
 
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
@@ -52,12 +61,14 @@ spec:
 ```
 
 ```console
-kubectl apply -f kubernetescluster.yaml
-kubectl get kubernetescluster hermes-dev -n platform
+kubectl --kubeconfig .work/kubeconfig-applier apply -f kubernetescluster.yaml
+kubectl --kubeconfig .work/kubeconfig-applier get kubernetescluster hermes-dev -n platform
 ```
 
 Put the object in a namespace that platform admins own, never `crossplane-system`: the kubeconfig
-Secret lands in the same namespace (see [Credentials](#credentials)).
+Secret lands in the same namespace (see [Credentials](#credentials)). The applier cannot write
+Secrets in, or change, `crossplane-system`, `kube-system`, `kube-public`, `kube-node-lease` or
+`default`, so the `Workload` Secrets that go beside the cluster could not be created there either.
 
 ## Fields
 
@@ -170,7 +181,8 @@ that stays empty on a real cluster (before the cloud reports a version) was not 
   at cluster create). The object carries no credentials.
 - **The kubeconfig Secret is cluster-admin.** The DigitalOcean provider writes the cluster's
   kubeconfig and connection details to the Secret named by `status.kubeconfigSecretName`. Anyone
-  who can read Secrets in that namespace holds cluster-admin on the cluster. Two
+  who can read Secrets in that namespace holds cluster-admin on the cluster. The applier
+  kubeconfig cannot read it; the admin kubeconfig can. Two
   `KubernetesCluster`s in one namespace with the same `connectionSecretName` would fight over the
   Secret; the default name avoids that.
 - **What the Secret holds.** Seven keys, read off the live cluster on 2026-12-05:
@@ -196,7 +208,7 @@ was not read from the bill.
 ## Deleting
 
 ```console
-kubectl delete kubernetescluster hermes-dev -n platform
+kubectl --kubeconfig .work/kubeconfig-applier delete kubernetescluster hermes-dev -n platform
 ```
 
 - **Delete the namespace's Workloads first, and wait for them to finish.** The two

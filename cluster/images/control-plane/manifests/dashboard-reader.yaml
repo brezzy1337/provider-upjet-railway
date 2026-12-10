@@ -1,0 +1,44 @@
+# The admin dashboard generator's read-only identity, cluster-wide half
+# (control-plane.sh, step 12, dashboard_rbac_apply). The supervisor applies
+# this file with server-side apply and --force-conflicts on every boot, so a
+# rule added by hand is overwritten (rules is an atomic list).
+#
+# Nothing here grants Secrets: the per-cluster Roles of the KubernetesCluster
+# Composition do that, by name (a cluster-wide read of Secrets would include
+# the Railway and DigitalOcean provider tokens).
+#
+# The Group name below is a contract with two other places, and all three
+# must change together:
+#   * DASHBOARD_READER_GROUP in control-plane.sh (the O of the dashboard-reader
+#     client certificate; dashboard_rbac_apply refuses to apply this file when
+#     the line "  name: <that group>" is missing from it);
+#   * the RoleBinding in
+#     cluster/compositions/kubernetescluster/composition-digitalocean.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: control-plane-dashboard-reader
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+rules:
+- apiGroups: ["platform.railway.crossplane.io"]
+  resources: ["kubernetesclusters", "workloads"]
+  verbs: ["get", "list"]
+- apiGroups: ["kubernetes.m.crossplane.io"]
+  resources: ["providerconfigs"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: control-plane-dashboard-reader
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: control-plane-dashboard-reader
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: control-plane:dashboard-readers

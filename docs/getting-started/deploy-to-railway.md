@@ -1,6 +1,8 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
+_Last updated 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
+what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`; proven on
+the native harness, not yet on Railway); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
 and the old names no longer read; the GitHub App's repository access added to the connection step; Later deploys rewritten around the GitHub connection,
 Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
@@ -45,6 +47,7 @@ different value is not a rename but a new key, which leaves every Secret in etcd
 | `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes (listed under [The DigitalOcean token's scopes](#the-digitalocean-tokens-scopes)), 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not Full Access and not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CONTROL_PLANE_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CONTROL_PLANE_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
 | `CONTROL_PLANE_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
+| `CONTROL_PLANE_ONE_DOOR` | not needed (default `true`) | `true` keeps [the one door](#the-one-door) shut: only `kubeconfig-applier` changes `KubernetesCluster`s and `Workload`s. `false` is the recovery switch, which removes the admission policy at the next boot. Any other value fails the boot with a `FATAL` line that names the variable |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
 hostname into the API server's serving certificate and `domain:port` into the exported kubeconfig.
@@ -142,19 +145,53 @@ railway up --service control-plane --detach
 railway logs --service control-plane
 ```
 
-The boot log ends with `control plane UP` and the external URL. Pull the exported kubeconfig out of
-the container into the gitignored `.work/` directory and use it:
+The boot log ends with `control plane UP` and the external URL. Pull the two exported kubeconfigs
+out of the container into the gitignored `.work/` directory and use them:
 
 ```bash
 railway service files download /var/lib/control-plane/kubeconfig-external .work/kubeconfig-external \
   --service control-plane
+railway service files download /var/lib/control-plane/kubeconfig-applier .work/kubeconfig-applier \
+  --service control-plane
 kubectl --kubeconfig .work/kubeconfig-external get --raw=/version
 ```
 
-The kubeconfig is a 90-day cluster-admin credential (B3). `.gitignore` and `.dockerignore` exclude
-`kubeconfig-external*`, `*.kubeconfig`, `*.key`, `*.pem` and `.env*`, so neither git nor a build
-context picks it up; `railway ssh -- cat /var/lib/control-plane/kubeconfig-external` is the fallback
-if the file download is not available.
+`kubeconfig-external` is a 90-day cluster-admin credential (B3). `kubeconfig-applier` is a client
+certificate with the same lifetime and renewal (`CONTROL_PLANE_CLIENT_CERT_DAYS`, reissued at boot
+past the midpoint), for the same external URL, but it is not cluster-admin (see
+[Which kubeconfig for what](#which-kubeconfig-for-what)). Download both again after a boot that
+renewed them. `.gitignore` and `.dockerignore` exclude `kubeconfig-external*`,
+`kubeconfig-applier*`, `*.kubeconfig`, `*.key`, `*.pem` and `.env*`, so neither git nor a build
+context picks them up; `railway ssh -- cat /var/lib/control-plane/kubeconfig-external` (and the
+same for `kubeconfig-applier`) is the fallback if the file download is not available. The
+download of `kubeconfig-applier` has not been run on Railway yet: the file first exists in the
+image of the one-door change.
+
+### Which kubeconfig for what
+
+| Kubeconfig | Identity | Use it for |
+|------------|----------|------------|
+| `kubeconfig-applier` | `control-plane-applier`, group `control-plane:appliers` | Creating, changing and deleting `KubernetesCluster`s and `Workload`s, the only external identity [the one door](#the-one-door) lets through; `RailwayPublishTarget`s; the namespaces they live in; creating the Secrets a `Workload` names. It can read `ProviderConfig`s (`kubernetes.m.crossplane.io`, `helm.m.crossplane.io`) and Events (`kubectl describe`) as well |
+| `kubeconfig-external` | `control-plane-admin`, group `system:masters` | Everything else: reading Secrets (a cluster's kubeconfig Secret, a `Workload`'s env Secret), the composed managed resources (`Object`, `Release`, `Variable`, `Cluster`), Crossplane's own objects, the [admin dashboard script](../platform/admin-dashboard.md), the [smoke test](#the-smoke-test-over-the-internet), and repairing plane internals. It is refused by the door for `KubernetesCluster`s and `Workload`s |
+
+What `kubeconfig-applier` cannot do:
+
+- **Read Secrets.** Secrets are write-only for it: create, update, patch and delete, never get,
+  list or watch, so it cannot read the provider tokens or any kubeconfig Secret. Create a Secret
+  with `kubectl create secret`, which needs no read. Plain `kubectl apply` of a Secret does not
+  work, because client-side apply reads the object first; `kubectl apply --server-side` needs no
+  read (from the RBAC; not run on the harness).
+- **Write in the plane's own or the Kubernetes system namespaces.** The admission policy
+  `control-plane-applier-guard` refuses its writes to Secrets in, and to the Namespace objects of,
+  `crossplane-system`, `kube-system`, `kube-public`, `kube-node-lease` and `default`, with the
+  message `the applier may not write Secrets in, or change, the plane's own and the Kubernetes
+  system namespaces`. So it can neither overwrite a provider token nor delete `crossplane-system`.
+  Use a namespace of your own, such as the `platform` of the examples.
+- **Change RBAC, the admission policies, CRDs, Compositions or the providers.**
+
+The applier's permissions are the ClusterRole `control-plane-applier` in
+`cluster/images/control-plane/manifests/applier.yaml`; the supervisor re-applies it on every boot
+with server-side apply and `--force-conflicts`, so a rule added by hand is overwritten.
 
 ## The smoke test over the internet
 
@@ -275,6 +312,73 @@ port the service is told about. The serving certificate carries the new hostname
 boot, which reissues it because the SAN set changed; until then clients through the new proxy see a
 certificate name mismatch. Redeploy, then download the kubeconfig again: the CA is unchanged, so an
 existing kubeconfig only needs its server URL updated.
+
+## The one door
+
+_Added 2026-12-10, step 2 of the plan to make the plane act like Terraform (see the
+[roadmap](../roadmap.md)). Proven on the native harness only; not yet merged or deployed to Railway
+when this was written. The recovery switch has not been run anywhere._
+
+`KubernetesCluster`s and `Workload`s change only through `kubeconfig-applier`. A built-in
+ValidatingAdmissionPolicy, `control-plane-one-door`, evaluated inside the API server, refuses every
+CREATE, UPDATE and DELETE of the two kinds unless the request comes from:
+
+- the group `control-plane:appliers`, which is `kubeconfig-applier`;
+- the user `control-plane-internal`, the in-container identity of the supervisor, Crossplane and
+  the providers (Crossplane writes finalizers and resource references through the main resource);
+- the user `system:kube-controller-manager`, whose garbage collector and namespace controller
+  delete objects whose owner or namespace is gone.
+
+Everyone else is refused, the admin kubeconfig `kubeconfig-external` and its token variant
+`kubeconfig-external-token` included, with this message:
+
+```
+changes to KubernetesClusters and Workloads go through the applier identity (kubeconfig-applier); see docs/getting-started/deploy-to-railway.md
+```
+
+The door covers no other kind, `RailwayPublishTarget` included, and does not match status writes.
+Reading is not affected: the admin can still `get` and `describe` everything. A Workload or
+cluster stuck on a finalizer is patched with `kubeconfig-applier`, not with the admin.
+
+**When it is applied.** At every boot, right after the API server is ready and before
+kube-controller-manager, Crossplane or any provider starts, with server-side apply and
+`--force-conflicts`, together with the applier's ClusterRole and the guard policy described under
+[Which kubeconfig for what](#which-kubeconfig-for-what). A hand edit of the policy therefore lasts
+until the next boot. A failure never stops the boot: it is a `WARNING` in the log that names the
+cause. The policy files come from the image (`CONTROL_PLANE_MANIFESTS_DIR`, default
+`/var/lib/control-plane/manifests`).
+
+**The banner line to look for.** The `control plane UP` banner names the applier kubeconfig and,
+after the `dashboard:` line, the door's state:
+
+```
+  kubeconfig (applier):  /var/lib/control-plane/kubeconfig-applier       (client cert; the one identity that may change KubernetesClusters and Workloads)
+  one door: enforced
+```
+
+| Banner | Meaning |
+|--------|---------|
+| `one door: enforced` | The policy and the applier's permissions were applied. |
+| `one door: enforced, but the applier RBAC is missing (see log)` | The door is shut but `kubeconfig-applier` has no permissions, so no external identity can change the two kinds. Fix the cause the log names and redeploy, or use the recovery switch. |
+| `one door: NOT ENFORCED (...)` | The policy could not be applied this boot (the reason is in the brackets and the log). A policy applied by an earlier boot, if any, is still in place. |
+| `one door: off (CONTROL_PLANE_ONE_DOOR=false)` | The recovery switch is on and the policy was removed. |
+| `one door: off requested (CONTROL_PLANE_ONE_DOOR=false) but the policy could not be removed, see log` | The switch is on but the delete failed; the log gives the admin command that removes the policy by hand. |
+
+**The recovery switch.** Set the service variable `CONTROL_PLANE_ONE_DOOR` to `false` (service,
+Variables) and make sure a deployment follows: `railway variable set` redeploys by itself (seen on
+2026-12-09), and a variable edited in the dashboard may need a redeploy. At boot the supervisor
+then deletes the policy and its binding instead of applying them, logs a `WARNING`, and the banner
+reads `one door: off (CONTROL_PLANE_ONE_DOOR=false)`; the admin kubeconfig can then change the two
+kinds directly. The applier's permissions and the guard stay in place either way, so
+`kubeconfig-applier` keeps working. To shut the door again, set the variable to `true` or delete
+it, and redeploy. Any value other than `true` or `false` fails the boot with a `FATAL` line, so a
+typo neither turns the door off nor leaves it on unnoticed. The switch has not been exercised:
+the harness's `verify` never restarts the supervisor.
+
+**The limit.** The admin kubeconfig is `system:masters`, which RBAC does not stop: it can delete
+or edit the policy, or impersonate the applier group (`kubectl --as-group`, not tested). The door
+guards against mistakes and stray writes, not against the plane's own superuser, and it is
+re-asserted on every boot.
 
 ## Reaching the admin dashboard over SSH
 

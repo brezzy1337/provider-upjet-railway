@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-09._
+_Last updated 2026-12-10._
 
 ## End goal
 
@@ -348,6 +348,16 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     applier identity changes clusters and Workloads) and an off-volume snapshot backup. Order:
     identity, one door, plan/apply, the UI. A live check of the in-plane dashboard with one real
     cluster in `sfo3` still waits for the owner.
+  - **Step 1, the read-only identity:** merged as `6cc60ea` (PR #42) and deployed on 2026-12-10
+    (deployment `5a58f01e`).
+  - **Step 2, the one door: built and harness-proven on 2026-12-10, not yet merged or live.** A
+    ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and the
+    plane's own controllers) change `KubernetesCluster`s and `Workload`s; the applier is not
+    cluster-admin, its Secrets are write-only and a guard keeps it out of the system namespaces;
+    `CONTROL_PLANE_ONE_DOOR=false` is the recovery switch (not exercised). Native harness 315 PASS,
+    0 FAIL, 2 SKIP with 26 new checks. See [The one door](getting-started/deploy-to-railway.md#the-one-door)
+    and the [2026-12-10 report](reports/2026-12-10.md). The off-volume snapshot backup, planned
+    beside step 2 or 3, is not in this change and moves to step 3.
 
 ### Phase 4: more clouds
 

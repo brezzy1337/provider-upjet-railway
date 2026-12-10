@@ -1,0 +1,73 @@
+# The one door: every change to a KubernetesCluster or a Workload goes through
+# the applier identity (applier.yaml), so the plane's product state changes
+# only by declaration, never by a stray write with the admin kubeconfig.
+#
+# A built-in ValidatingAdmissionPolicy, evaluated inside kube-apiserver: no
+# webhook, which this plane cannot serve (CONTROL_PLANE_ENABLE_WEBHOOKS is off,
+# there are no Pods behind a webhook Service).
+#
+# Who passes:
+#   * Group control-plane:appliers: the applier kubeconfig
+#     (CONTROL_PLANE_HOME/kubeconfig-applier). The name is a contract with
+#     APPLIER_GROUP in control-plane.sh and with applier.yaml.
+#   * Username control-plane-internal: the admin-internal certificate that the
+#     supervisor, Crossplane core and the providers use. Crossplane writes the
+#     XR's finalizers, metadata and spec.crossplane.resourceRefs through the
+#     main resource, not the status subresource; refusing it would wedge every
+#     XR. It never leaves the container.
+#   * Username system:kube-controller-manager: the garbage collector (owner
+#     references) and the namespace controller (deleting a namespace deletes
+#     its XRs). kube-controller-manager runs with
+#     --use-service-account-credentials=false, so every controller in it
+#     authenticates under this one name.
+# Who is refused: everyone else, notably the exported admin identity
+# (CN control-plane-admin, O system:masters, in kubeconfig-external, and the
+# bearer-token user control-plane-admin in kubeconfig-external-token).
+#
+# Status is not matched: a resourceRule on "workloads" does not match the
+# subresource "workloads/status" (that would need "workloads/status" or
+# "workloads/*"), so Crossplane's status writes never meet this policy. Keep
+# the rule on the bare resources.
+#
+# What it does not do: stop a malicious admin. system:masters bypasses RBAC,
+# so the admin kubeconfig can delete or edit this policy and its binding, or
+# impersonate the applier group (kubectl --as-group). The door guards against
+# mistakes and stray writes, not against the plane's own superuser. The
+# supervisor re-applies both objects on every boot (one_door_apply), so an
+# edit by hand lasts until the next restart; CONTROL_PLANE_ONE_DOOR=false is
+# the recovery switch that removes them instead.
+#
+# failurePolicy Fail: a policy that cannot be evaluated refuses the write
+# rather than letting it through.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: control-plane-one-door
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["platform.railway.crossplane.io"]
+      # Every version the XRDs serve (v1alpha1 today), so a new version does
+      # not open a side door.
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["kubernetesclusters", "workloads"]
+  validations:
+  - expression: >-
+      request.userInfo.username in ['control-plane-internal', 'system:kube-controller-manager']
+      || (has(request.userInfo.groups) && 'control-plane:appliers' in request.userInfo.groups)
+    message: "changes to KubernetesClusters and Workloads go through the applier identity (kubeconfig-applier); see docs/getting-started/deploy-to-railway.md"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: control-plane-one-door
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  policyName: control-plane-one-door
+  validationActions: [Deny]

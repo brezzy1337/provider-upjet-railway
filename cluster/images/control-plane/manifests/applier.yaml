@@ -1,0 +1,116 @@
+# The applier identity: the one door through which KubernetesClusters and
+# Workloads change (one-door.yaml beside this file). The supervisor issues a
+# client certificate CN control-plane-applier, O control-plane:appliers, and
+# exports it as CONTROL_PLANE_HOME/kubeconfig-applier, next to the admin
+# kubeconfig-external (control-plane.sh, one_door_apply).
+#
+# This is NOT cluster-admin. It grants what an owner needs to declare platform
+# state and nothing more:
+#   * the product API: KubernetesClusters and Workloads, and the operator-owned
+#     RailwayPublishTarget allowlist they name;
+#   * Namespaces to put them in, and Secrets they read (a Workload's env
+#     Secret). Secrets are write-only for the applier: create, update, patch
+#     and delete, never get, list or watch, so the applier cannot read the
+#     provider tokens or any kubeconfig Secret (use `kubectl create secret` or
+#     `kubectl apply --server-side`, which need no read). The policy
+#     control-plane-applier-guard (below, applied with this file whether or
+#     not the door is on) refuses the applier's writes
+#     to Secrets and Namespaces in the plane's own and the Kubernetes system
+#     namespaces (crossplane-system, kube-system, kube-public,
+#     kube-node-lease, default), so it can neither overwrite a provider token
+#     nor delete crossplane-system. It cannot change RBAC, the admission
+#     policies, CRDs, Compositions or the providers;
+#   * read access to the composed ProviderConfigs and to Events (kubectl
+#     describe), so the owner can see what was declared without switching to
+#     the admin kubeconfig.
+# Anything else (composed managed resources, Crossplane's own objects) is read
+# or repaired with the admin kubeconfig, which the door refuses for the two
+# product kinds only.
+#
+# The supervisor applies this file with server-side apply and
+# --force-conflicts on every boot, so a rule added by hand is overwritten.
+# The Group name is a contract with APPLIER_GROUP in control-plane.sh (the O of
+# the applier certificate) and with the expression in one-door.yaml; the
+# supervisor refuses to apply either file when the name is missing from it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: control-plane-applier
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+rules:
+- apiGroups: ["platform.railway.crossplane.io"]
+  resources: ["kubernetesclusters", "workloads", "railwaypublishtargets"]
+  verbs: ["*"]
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "update", "patch", "delete"]
+- apiGroups: ["kubernetes.m.crossplane.io", "helm.m.crossplane.io"]
+  resources: ["providerconfigs"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: control-plane-applier
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: control-plane-applier
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: control-plane:appliers
+---
+# The applier's guard. The applier may write Secrets and Namespaces (above,
+# above), which RBAC can only grant cluster-wide. This policy narrows
+# that for the applier alone (matchConditions): no create, update or delete
+# of a Secret in, or of the Namespace itself, for the plane's own namespace
+# (crossplane-system, where the provider tokens are) and the Kubernetes
+# system namespaces. Other identities are not matched, so Crossplane and the
+# supervisor keep writing their Secrets there.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: control-plane-applier-guard
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["secrets", "namespaces"]
+  matchConditions:
+  - name: applier-only
+    expression: "has(request.userInfo.groups) && 'control-plane:appliers' in request.userInfo.groups"
+  variables:
+  - name: protected
+    expression: "['crossplane-system', 'kube-system', 'kube-public', 'kube-node-lease', 'default']"
+  validations:
+  - expression: >-
+      !(request.namespace in variables.protected)
+      && !(request.resource.resource == 'namespaces' && request.name in variables.protected)
+    message: "the applier may not write Secrets in, or change, the plane's own and the Kubernetes system namespaces"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: control-plane-applier-guard
+  labels:
+    app.kubernetes.io/managed-by: control-plane-supervisor
+spec:
+  policyName: control-plane-applier-guard
+  validationActions: [Deny]
+

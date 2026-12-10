@@ -12,6 +12,7 @@ cover.out
 
 # Credentials that the Railway runbook or local runs may leave in the tree
 kubeconfig-external*
+kubeconfig-applier*
 *.kubeconfig
 *.key
 *.pem
