@@ -314,10 +314,13 @@ identity for the provider in place of `system:masters`.
 
 Step 2 of the plan to make the plane act like Terraform (decided 2026-12-09, see the
 [roadmap](../roadmap.md)), built on 2026-12-10. The door and the applier (PR #43) are merged as
-`7c0a52a` and deployed to Railway (deployment `1a1d8df0`); the door has not been exercised on the
-live plane, so its behaviour is proven on the native harness only. The applier's publish
+`7c0a52a` and deployed to Railway (deployment `1a1d8df0`). The door, the applier's rights and
+its guard were exercised on the live plane on 2026-12-10 (dry-run refusals and an admission,
+then real writes through the applier;
+[Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard));
+the full set of cases is proven on the native harness. The applier's publish
 allowlist policy (PR #45) is merged as `a88c2d5` and deployed to Railway (deployment `d3c005b0`,
-whose banner read `one door: enforced`): applied at boot, not exercised on the live plane, so
+whose banner read `one door: enforced`): applied at boot, with no refusal on the live plane, so
 harness-proven only. This section is the design; the idea in brief is
 [State and guardrails](../concepts/state-and-guardrails.md) under Concepts. The
 operator's runbook, with the refusal message, the banner states and the recovery switch, is
@@ -492,8 +495,9 @@ and the supervisor re-asserts every object on every boot. What the admin can sti
 policies, `kubectl --as-group`, the recovery switch) is stated once, under
 [Limits](../platform/applier.md#limits) on the applier's page.
 
-**What the harness proves.** The door's behaviour is proven on the native harness only, by three
-probes in `hack/native-cluster.sh`: `one_door_probe` (the door, the guard and the applier's RBAC
+**What the harness proves.** The door's behaviour is proven case by case on the native harness
+(the live test of 2026-12-10 ran a few of the cases on Railway, see the top of this section), by
+three probes in `hack/native-cluster.sh`: `one_door_probe` (the door, the guard and the applier's RBAC
 as booted), `one_door_states_probe` (it sources the supervisor and drives `one_door_apply` through
 its degraded states and back against the running plane, without a restart) and
 `one_door_publish_probe` (the publish allowlist policy, with fake-ID targets and server-side dry
@@ -1315,7 +1319,17 @@ own `--auto-compaction-retention 1` would compact within the hour; the pass does
 **Restore.** The image ships `etcdutl`. Snapshots live on the same volume as the database, so they
 are a rollback aid, not a backup: anything that takes the volume takes them, and any volume backup
 or export includes them (Secrets inside are secretbox ciphertext, everything else is plaintext).
-Copy them off the volume for a real backup. To restore: stop the service, move `state/etcd` aside,
+Copy them off the volume for a real backup. Since 2026-12-10 Railway's built-in volume backup
+schedule is on for the volume, the owner's choice after a comparison of off-volume options (a
+second volume is not possible: Railway allows one volume per service). This is owner-reported:
+Railway CLI 5.75.0 has no backup command, so it was not verified from a session. Its limits, from
+[Railway's documentation](https://docs.railway.com/volumes/backups) read on 2026-12-10: daily
+backups are kept 6 days, weekly 27, monthly 89; a restore goes into the same project and
+environment; and wiping the volume deletes all backups. So it covers corruption and a bad deploy,
+not a wiped volume or a lost project or account. Still not built: a copy outside Railway, and a
+backup of `state/pki/` for a restore onto a new volume
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+To restore from a snapshot: stop the service, move `state/etcd` aside,
 run, as the service user or followed by `chown -R` to `CONTROL_PLANE_RUN_UID` and `chmod 700`,
 
 ```

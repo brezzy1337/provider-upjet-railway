@@ -17,8 +17,10 @@ kinds.
 
 **Which kubeconfig.** A `Workload` is created, changed and deleted with the plane's applier
 kubeconfig, `kubeconfig-applier`; the admin kubeconfig `kubeconfig-external` is refused by
-[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10, proven on
-the native harness only). The applier also creates the Secrets a `Workload` names, but it cannot
+[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10 and
+exercised on the live plane that day,
+[Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The applier also creates the Secrets a `Workload` names, but it cannot
 read Secrets: create them with `kubectl create secret`, as below, and read them, or the composed
 `Object`s and `Release`s, with the admin kubeconfig
 ([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
@@ -36,9 +38,12 @@ used the admin kubeconfig.
   key and 200 with it, and plain HTTP was redirected (308) to HTTPS. This needed a fix to the
   container's capabilities, found on that run (see [Security notes](#security-notes-for-hermes)).
   The fix was applied to the live plane by hand for the proof. It was then merged as `9153a8d`
-  (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`); no hermes Workload has
-  been created since that deploy. The `helm` and `openclaw` Workloads of the openclaw run that
-  day used the PR #30 branch's Composition, loaded by hand.
+  (PR #28) and deployed to Railway on 2026-12-05 (deployment `b90be3d3`); the next hermes
+  Workload was created on 2026-12-10, without `host`, and reached `Ready=True` with its pod
+  `1/1 Running`
+  ([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+  The `helm` and `openclaw` Workloads of the openclaw run of 2026-12-05 used the PR #30 branch's
+  Composition, loaded by hand.
 - **Deleting** both Workloads: their composed objects were gone from the plane, the target
   namespaces and the PersistentVolume were gone from the cluster, and the load balancer's IP
   stopped answering. DigitalOcean's side was not checked by the session.
@@ -153,7 +158,11 @@ The agent's API authenticates with a bearer token (`API_SERVER_KEY`). With `host
 [`KubernetesCluster` example](kubernetescluster.md#example). An `s-1vcpu-2gb` node has 920m CPU and
 about 1.5 GB of memory allocatable (what Kubernetes leaves for pods), and on 2026-12-05 the system
 pods plus ingress-nginx had already requested 612m of that CPU. A pod asking for 2 CPUs and 4Gi
-cannot be scheduled there. The live proof set the values explicitly, with a 1Gi volume:
+cannot be scheduled there. The default does not fit one `s-2vcpu-4gb` node either: on 2026-12-10
+such a node had 1900m CPU and about 2.9 GiB of memory allocatable, and the pod stayed unscheduled
+until `resources` were set
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The live proof of 2026-12-05 set the values explicitly, with a 1Gi volume:
 
 ```yaml
   hermes:
@@ -776,7 +785,7 @@ the Composition README has the contract.
 - **`hermes` runs one replica.** Its container starts as root and drops to uid 10000, so
   `runAsNonRoot` cannot be set, and `readOnlyRootFilesystem` is untested and not set (see
   [Security notes](#security-notes-for-hermes)).
-- **The `hermes` default `resources` need a node larger than `s-1vcpu-2gb`.** See the sizing note
+- **The `hermes` default `resources` need a node larger than `s-2vcpu-4gb`.** See the sizing note
   under [hermes](#hermes).
 
 The full contract, including what each preset renders object by object, the guardrails and what

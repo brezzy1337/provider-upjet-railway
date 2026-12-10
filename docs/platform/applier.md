@@ -10,12 +10,17 @@ admin kubeconfig `kubeconfig-external` is refused for those two kinds by
 the other checks.
 
 **Proof status.** Built on 2026-12-10. The one door and the applier (PR #43) are merged as
-`7c0a52a` and deployed to Railway (deployment `1a1d8df0`); the door has not been exercised on the
-live plane, so what this page says about refusals comes from the native harness. The publish
-allowlist policy below (PR #45) is merged as `a88c2d5` and deployed to Railway (deployment
-`d3c005b0`): the policy was applied at boot (the banner read `one door: enforced`, with no
-publish allowlist note), and it has not been exercised on the live plane either, so it too is
-proven on the native harness only. The
+`7c0a52a` and deployed to Railway (deployment `1a1d8df0`). They were exercised on the live plane
+on 2026-12-10: in server-side dry runs the door refused the admin, the guard refused the applier
+in `default` and `crossplane-system`, RBAC forbade the applier's list of Secrets, and
+`kubectl auth can-i create railwaypublishtargets` answered no for it; then a namespace, a
+`KubernetesCluster`, a Secret and a `hermes` `Workload` were declared with the applier
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The other refusals on this page come from the native harness. The publish allowlist policy below
+(PR #45) is merged as `a88c2d5` and deployed to Railway (deployment `d3c005b0`): the policy was
+applied at boot (the banner read `one door: enforced`, with no publish allowlist note), but it
+has refused nothing on the live plane, where no `RailwayPublishTarget` exists, so it is proven on
+the native harness only. The
 [roadmap](../roadmap.md) has the current state. The design, and why each rule is there, is
 [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page; this page
 is what the owner needs to use the credential.

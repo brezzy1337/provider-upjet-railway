@@ -53,9 +53,11 @@ Workloads are declared with, can read targets but not change them.
 
 - **By the Workload Composition, which enforces.** The Composition is the template Crossplane
   runs to turn a `Workload` into resources. On every reconcile it reads the named target and
-  renders the Railway variable only when the target exists and lists the Workload's namespace and
-  the variable name. It sees every Workload, whoever wrote it, and every later change to a
-  target. Its verdict is in the Workload's status, a reconcile after the write
+  renders the Railway variable only when the target exists, lists the Workload's namespace and
+  the variable name, and the composed Ingress `Object` is Ready, which means the Ingress was
+  applied to the cluster, not that the endpoint answers. It sees every Workload, whoever wrote
+  it, and every later change to a target. Its verdict is in the Workload's status, a reconcile
+  after the write
   ([Reading the result](../platform/publish-to-railway.md#reading-the-result)).
 - **At admission, for the applier, which advises.** An admission policy makes the same comparison
   when the applier creates a publishing `Workload` or changes its `spec.publish`, and refuses the

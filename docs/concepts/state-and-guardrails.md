@@ -15,16 +15,20 @@ certificates. Each `KubernetesCluster`, `Workload` and Railway object is one Kub
 there, and that object is both the desired state (`spec`) and the record of what exists (`status`
 and the external name). `Secret` objects are encrypted at rest; everything else in etcd is not.
 
-There is no state file to keep and no Git repository the plane syncs from. The owner decided on
-2026-12-09 that the plane acts like Terraform inside Railway, with etcd on the volume as the state
-(no GitOps, no external repository).
+There is no state file you keep or back up and no Git repository the plane syncs from. The owner
+decided on 2026-12-09 that the plane acts like Terraform inside Railway, with etcd on the volume
+as the state (no GitOps, no external repository).
 
-Compared with Terraform: the providers still run the Terraform CLI underneath, but its state file
-is only a per-resource cache, rebuilt from the Kubernetes object whenever it is missing. There is
-no `plan` that a person approves before `apply`; the difference is computed and applied on every
-reconcile, which also means drift is corrected rather than reported. And there is no remote
-backend: the supervisor keeps etcd snapshots on the same volume, which are a rollback aid, not a
-backup ([Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory)).
+Compared with Terraform: the two Upjet providers (Railway and DigitalOcean) still run the
+Terraform CLI underneath, but its state file is only a per-resource cache, rebuilt from the
+Kubernetes object whenever it is missing (read in Upjet's source, not run here). There is no
+`plan` that a person approves before `apply`; the difference is computed and applied on every
+reconcile, which also means drift is corrected rather than reported (read in Upjet's source, not
+run here). And there is no remote backend: the supervisor keeps etcd snapshots on the same
+volume, which are a rollback aid, not a backup. Since 2026-12-10 Railway's own backup schedule is
+on for that volume (owner-reported, not verified from a session): it covers corruption and a bad
+deploy, not a wiped volume or a lost project or account, and no copy outside Railway exists
+([Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory)).
 [Terraform concepts and how they map here](../architecture/terraform-concepts.md) goes through
 each idea (state, plan, apply, locking, backup) with what was read in source and what was run.
 
@@ -32,8 +36,10 @@ each idea (state, plan, apply, locking, backup) with what was read in source and
 
 Because nothing reviews a change after it is stored, the checks are at the API server, before the
 object is stored, and in the Composition, before anything is sent to a cloud. The first three
-checks concern the two product kinds, `KubernetesCluster` and `Workload`; the last two concern
-only a `Workload` that asks to publish its endpoint to Railway.
+checks concern writes by the applier and the two product kinds, `KubernetesCluster` and
+`Workload` (the door covers only the two kinds; the applier's RBAC and its guard also cover
+Namespaces and Secrets); the last two concern only a `Workload` that asks to publish its endpoint
+to Railway.
 
 ```mermaid
 flowchart LR
@@ -55,6 +61,9 @@ flowchart LR
     etcd -- "every reconcile" --> comp
     comp -- "only when the target allows it" --> rw
 ```
+
+A write is stored only when every check that applies to it admits it; RBAC authorizes before
+admission, and the door, the guard and the publish check each match by identity and kind.
 
 | Layer | What it decides | If it cannot decide |
 |-------|-----------------|---------------------|
@@ -122,9 +131,17 @@ As of 2026-12-10, of the order the owner set (identity, one door, plan/apply, th
 - **Built, merged and deployed to Railway:** the dashboard generator's read-only identity
   (PR #42), the one door with the applier and its guard (PR #43), and the publish allowlist check
   at admission (PR #45).
-- **Proven on the native harness only:** the door, the applier, the guard and the admission
-  check. On the live plane the policies are applied at boot, but no refusal and no admission has
-  been run there.
+- **Exercised on the live plane on 2026-12-10:** the door, the applier's rights and its guard.
+  The door refused the admin, the guard refused the applier in `default` and
+  `crossplane-system`, RBAC kept the applier from reading Secrets, and a cluster and a `hermes`
+  `Workload` were declared through the applier
+  ([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)
+  lists what was run). The full set of cases is proven on the native harness only.
+- **Proven on the native harness only:** the publish allowlist check at admission. On the live
+  plane the policy is applied at boot, but it has refused nothing there: no
+  `RailwayPublishTarget` exists on that plane and nothing has been published.
+- **Backup:** Railway's volume backup schedule is on since 2026-12-10 (owner-reported). A copy
+  outside Railway and a proven restore are not built.
 - **Planned, not built:** a `plan`/`apply` command over manifest files, the off-volume snapshot
   backup that goes with it, and the new dashboard UI.
 
