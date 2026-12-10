@@ -23,12 +23,13 @@ fix delta) -> merge -> notify and settle. The central thread owns the chain (sub
 spawn sub-agents); it runs each stage and passes output to the next.
 
 Stages and ownership:
-- **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when
-  the linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or
-  the Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must
-  return GO. If `.claude/` changed, the central thread also runs
+- **Preflight**: `go build ./...`, `go test ./...`, `golangci-lint run ./...` (or `go vet` when the
+  linter is absent), and `make generate` + clean `git status` whenever `config/`, `go.mod` or the
+  Terraform provider version changed. If `go.mod`/`go.sum` changed, `dependency-auditor` must return
+  GO. If `.claude/` changed, the central thread also runs
   `bash .claude/hooks/test-agent-bash-guard.sh` by hand (it is not a step of the `/ship` command
-  yet; CI runs it on every push and PR). A red preflight stops the pipeline.
+  yet; CI runs it on every pull request and on pushes to `main` and `release-*`). A red preflight
+  stops the pipeline.
 - **Open PR**: `pr-author` drafts the title and body; **opening requires human approval** (`git
   push` and `gh pr create` are not pre-authorized, so they prompt; `.claude/settings.json` also
   lists them under `permissions.ask` so the gate holds in auto mode).
@@ -179,11 +180,10 @@ with `--slack-thread <ts>`, so `/ship` opens the PR (its own gate), runs the rev
 merge and notifies, all in that same thread.
 
 Boundaries that keep the halves clean: `/code-todo` has no `git push`, `gh pr create` or `gh pr
-merge` in its tools; only the central thread commits, staging explicit paths and checking the
-staged diff for secrets first; implementers edit and verify inside their globs, cannot push,
-commit, stash or call `gh` (their Bash calls are checked by the hook described under Guardrails),
-and report a cross-domain need instead of reaching across; pipeline configuration is never an
-implementer's slice; a new or bumped dependency goes through `dependency-auditor` first. State
-lives on the branch and in the Slack thread (its `ts` travels
-to `/ship` on the command line and then into the PR body), so an interrupted run resumes from the
-branch.
+merge` in its tools; only the central thread commits, staging explicit paths and checking the staged
+diff for secrets first; implementers edit and verify inside their globs, cannot push, commit, stash
+or call `gh` (their Bash calls are checked by the hook described under Guardrails), and report a
+cross-domain need instead of reaching across; pipeline configuration is never an implementer's
+slice; a new or bumped dependency goes through `dependency-auditor` first. State lives on the branch
+and in the Slack thread (its `ts` travels to `/ship` on the command line and then into the PR body),
+so an interrupted run resumes from the branch.

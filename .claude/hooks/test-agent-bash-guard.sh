@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for agent-bash-guard.sh: feeds the hook the JSON a PreToolUse Bash call would send, per
 # agent, and asserts the exit code (0 = allowed, 2 = refused). It also asserts the wiring of every
-# agent file (see the last section). CI runs it (the agent-guard job in .github/workflows/ci.yml). Run from anywhere:
+# agent file (see the last section). CI runs it (the agent-guard job in
+# .github/workflows/ci.yml). Run from anywhere:
 #   bash .claude/hooks/test-agent-bash-guard.sh
 # Prints one line per failure and a PASS/FAIL count; exits 1 when anything failed.
 set -uo pipefail

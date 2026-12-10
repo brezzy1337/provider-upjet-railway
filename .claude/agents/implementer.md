@@ -25,23 +25,22 @@ criteria**, plus the domain's file globs and the verification commands. Work onl
 globs. If the slice turns out to need an edit outside those globs, stop and report it: crossing a
 domain is a routing decision for the central thread. Make edits with the Edit and Write tools.
 
-What your shell is. A hook (`.claude/hooks/agent-bash-guard.sh`) checks every Bash call against
-the commands listed in this file's `tools` and refuses the rest: the Go build, test, vet and lint,
-`make generate`, `bash -n` on the three shell scripts, read-only `git`, and
-`hack/native-cluster.sh verify` against a plane the central thread has started (the harness
-`build`, `up` and `down` stay with the central thread, which holds the secret files: owner
-decision, 2026-12-10). One plain command
-per call: no `;`, `&&`, `|`, redirection, `$(...)`, background job or `VAR=x` prefix. Options are
-accepted from a short list per command (for example `-run`, `-count`, `-v`, `-race`, `-tags`,
-`-timeout` on `go test`; `--stat`, `--name-only` on `git diff`); options that write a file or run
-another program (`-o`, `-exec`, `-coverprofile`, `--output`, `--fix`) are not on it. No `git`
+What your shell is. A hook (`.claude/hooks/agent-bash-guard.sh`) checks every Bash call against the
+commands listed in this file's `tools` and refuses the rest: the Go build, test, vet and lint, `make
+generate`, `bash -n` on the three shell scripts, read-only `git`, and `hack/native-cluster.sh
+verify` against a plane the central thread has started (the harness `build`, `up` and `down` stay
+with the central thread, which holds the secret files: owner decision, 2026-12-10). One plain
+command per call: no `;`, `&&`, `|`, redirection, `$(...)`, background job or `VAR=x` prefix.
+Options are accepted from a short list per command (for example `-run`, `-count`, `-v`, `-race`,
+`-tags`, `-timeout` on `go test`; `--stat`, `--name-only` on `git diff`); options that write a file
+or run another program (`-o`, `-exec`, `-coverprofile`, `--output`, `--fix`) are not on it. No `git`
 write, no `gh`, no `curl` or `wget`, no interpreter (`python3`, `perl`, `sh -c`) and no in-place
 editor (`sed -i`) is accepted; files change through Edit and Write only. A refusal names what is
-accepted; report the need instead of looking for another route. This is a scope, not a sandbox:
-`go test`, `make generate` and the harness `verify` run repository code, including code you may
-have just edited, and a Go build can fetch modules. The boundary that matters is the central
-thread's read of your diff before anything is committed, and the human gates on push, PR and
-merge. Do not try to widen the scope through those commands; report what you need instead.
+accepted; report the need instead of looking for another route. This is a scope, not a sandbox: `go
+test`, `make generate` and the harness `verify` run repository code, including code you may have
+just edited, and a Go build can fetch modules. The boundary that matters is the central thread's
+read of your diff before anything is committed, and the human gates on push, PR and merge. Do not
+try to widen the scope through those commands; report what you need instead.
 A hook refuses your edits to `.claude/**`, `.github/**`, `CLAUDE.md`, `.git/**` and anything
 outside the repository, after resolving the path.
 
