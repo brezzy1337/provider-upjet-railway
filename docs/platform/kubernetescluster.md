@@ -11,8 +11,10 @@ kinds.
 
 **Which kubeconfig.** A `KubernetesCluster` is created, changed and deleted with the plane's
 applier kubeconfig, `kubeconfig-applier`; the admin kubeconfig `kubeconfig-external` is refused by
-[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10, proven on
-the native harness only). The applier cannot read Secrets, so the cluster's kubeconfig Secret is
+[the one door](../getting-started/deploy-to-railway.md#the-one-door) (added 2026-12-10 and
+exercised on the live plane that day,
+[Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The applier cannot read Secrets, so the cluster's kubeconfig Secret is
 read with the admin kubeconfig
 ([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
 The commands below assume both were downloaded to `.work/`. The live runs of 2026-12-05 and
@@ -64,6 +66,13 @@ spec:
 kubectl --kubeconfig .work/kubeconfig-applier apply -f kubernetescluster.yaml
 kubectl --kubeconfig .work/kubeconfig-applier get kubernetescluster hermes-dev -n platform
 ```
+
+A region can be out of capacity. On 2026-12-10 DigitalOcean refused the create in `sfo3` for both
+`s-1vcpu-2gb` and `s-2vcpu-4gb` (HTTP 422, "region has insufficient capacity for requested
+cluster"), and `nyc3` accepted `s-2vcpu-4gb`. The refusal shows on the composed `Cluster` managed
+resource (`Synced=False`, `ReconcileError`), not on the `KubernetesCluster`, which read
+`Synced=True`, `Ready=False`, reason `Creating`
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
 
 Put the object in a namespace that platform admins own, never `crossplane-system`: the kubeconfig
 Secret lands in the same namespace (see [Credentials](#credentials)). The applier cannot write

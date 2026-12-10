@@ -2,9 +2,10 @@
 
 _Last updated 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
 what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`, merged
-as `7c0a52a` (PR #43) and deployed as `1a1d8df0`, the door not exercised on the live plane; then
-the applier's publish allowlist policy (PR #45, open), its banner note and refusals, proven on the
-native harness only); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
+as `7c0a52a` (PR #43) and deployed as `1a1d8df0`; then
+the applier's publish allowlist policy (PR #45, merged as `a88c2d5` and deployed as `d3c005b0`),
+its banner note and refusals, proven on the native harness only; then the live test of the door
+and the applier that day, and how `kubeconfig-applier` was downloaded in it); before that 2026-12-09 (every `CP_` setting renamed `CONTROL_PLANE_`, the live service renamed
 and the old names no longer read; the GitHub App's repository access added to the connection step; Later deploys rewritten around the GitHub connection,
 Wait for CI and watch paths); before that 2026-12-08 (the public URL runbook: seal `CONTROL_PLANE_DASHBOARD_PASSWORD`, the fourth and
 optional secret, and the public listener's failure isolation, from the PR #38 fix round); before
@@ -166,10 +167,14 @@ past the midpoint), for the same external URL, but it is not cluster-admin (see
 renewed them. `.gitignore` and `.dockerignore` exclude `kubeconfig-external*`,
 `kubeconfig-applier*`, `*.kubeconfig`, `*.key`, `*.pem` and `.env*`, so neither git nor a build
 context picks them up; `railway ssh -- cat /var/lib/control-plane/kubeconfig-external` (and the
-same for `kubeconfig-applier`) is the fallback if the file download is not available. The
-download of `kubeconfig-applier` is not recorded as run on Railway yet: the file first exists in
-the image of the one-door change, deployed on 2026-12-10 (deployment `1a1d8df0`, whose boot log
-printed the applier kubeconfig line).
+same for `kubeconfig-applier`) is the fallback if the file download is not available. On
+2026-12-10, with Railway CLI 5.75.0, `railway service files download
+/var/lib/control-plane/kubeconfig-applier ...` failed with a CLI usage error (the exact text was
+not kept), and the SSH form is the one that worked:
+`railway ssh --service control-plane -- cat /var/lib/control-plane/kubeconfig-applier`, with its
+output redirected to a file (keep it in the gitignored `.work/`). Whether the `files download` of
+`kubeconfig-external` still works with that CLI was not established
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
 
 ### Which kubeconfig for what
 
@@ -338,9 +343,14 @@ existing kubeconfig only needs its server URL updated.
 _Added 2026-12-10, step 2 of the plan to make the plane act like Terraform (see the
 [roadmap](../roadmap.md)). The door and the applier (PR #43) are merged as `7c0a52a` and deployed
 to Railway (deployment `1a1d8df0`: every component READY and the applier kubeconfig line in the
-boot log). The door has not been exercised on the live plane: no refusal and no admission was run
-there, so the behaviour below is proven on the native harness only. The applier's publish
-allowlist policy is PR #45, open, harness-proven only. The recovery switch has been driven on the
+boot log). The door, the applier and its guard were exercised on the live plane on 2026-12-10:
+the admin was refused, the applier was refused in `default` and `crossplane-system` and admitted
+in a namespace of its own, and a cluster and a `Workload` were declared through it
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard));
+the other cases below are proven on the native harness only. The applier's publish
+allowlist policy (PR #45) is merged as `a88c2d5` and deployed (deployment `d3c005b0`, whose
+banner read `one door: enforced`): applied at boot, with no refusal on the live plane,
+harness-proven only. The recovery switch has been driven on the
 harness, not through a real restart and not on Railway. The design, the identities and the guard's
 rules are under [The one door](../architecture/control-plane.md#the-one-door) on the Architecture
 page._

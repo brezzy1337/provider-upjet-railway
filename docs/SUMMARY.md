@@ -14,6 +14,8 @@
 * [API groups and kinds](concepts/api-groups-and-kinds.md)
 * [Cross-resource references](concepts/references.md)
 * [External names and import](concepts/external-names.md)
+* [State and guardrails](concepts/state-and-guardrails.md)
+* [The publish allowlist](concepts/publish-allowlist.md)
 
 ## Resources
 

@@ -32,11 +32,18 @@ mirror those columns.
 native harness and by its own self-test against a stub kubectl. It was run twice against the
 Railway-hosted plane on 2026-12-06: once when that plane held no cluster and no Workload (the
 empty page), and once with one real DOKS cluster in `sfo3` and one Workload on it (one cluster
-row, one Workload card, two `Running` pod rows). No failure reason has been seen against a real
-failing cluster. The endpoint inside the control plane is proven on the native harness, and on
+row, one Workload card, two `Running` pod rows). On 2026-12-10 the in-plane page showed a cluster
+DigitalOcean had refused as "Ready False, Synced True" with no reason, and a not-yet-Ready
+Workload with the message "Unready resources: deployment"; the reason for a failed create or an
+unschedulable pod is not on the page
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The endpoint inside the control plane is proven on the native harness, and on
 2026-12-07 its page was fetched from the Railway-hosted plane through the SSH port forward. That
-plane held no cluster and no Workload then, so the page was the empty one: the endpoint has not
-been shown with a real target cluster. The public listener, new on 2026-12-07, was proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway; the rest is asserted by the harness checks and
+plane held no cluster and no Workload then, so the page was the empty one; on 2026-12-10 the
+endpoint's page, read from the loopback listener over `railway ssh`, showed one real DOKS cluster
+in `nyc3`, a `hermes` Workload and its pod (`1/1 Running`)
+([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+The public listener, new on 2026-12-07, was proven live on 2026-12-09 (deployment `8347d055`: `/healthz` 200 and `/` 401 from outside, and a browser sign-in by the owner); the lockout has not been exercised on Railway; the rest is asserted by the harness checks and
 the unit tests of `cmd/dashboard`. See
 [What is proven](#what-is-proven) and
 [What is proven for the endpoint](#what-is-proven-for-the-endpoint).
@@ -711,11 +718,24 @@ the boot logged no `WARNING` and its banner named the public URL. From outside, 
 credentials, `/healthz` answered 200 and `/` answered 401. The owner then signed in from a browser
 as `admin` and saw the page. The lockout has not been exercised on Railway. Record: [2026-12-09 report](../reports/2026-12-09.md).
 
+**On Railway, 2026-12-10** (deployment `d3c005b0`). The page was read from the loopback listener
+over `railway ssh` (`127.0.0.1:8098` on that deployment) at each stage of a live test with one
+real DOKS cluster in `nyc3` and one `hermes` Workload. Times are UTC. The stages seen:
+
+- the empty plane: "0 namespaces, 0 clusters, 0 workloads, 0 pods";
+- the cluster row while DigitalOcean refused the create: "Ready False, Synced True", with no
+  reason;
+- the Workload row while its pod was unready, with the message "Unready resources: deployment";
+- at 22:00:27Z: "1 namespace, 1 cluster, 1 workload, 1 pod", the pod row `1/1 Running`;
+- empty again after the teardown.
+
+The generator's read of a real target cluster from inside the plane is thereby shown, for one
+healthy cluster. It is still not seen against a real failing target API (credentials, TLS,
+timeout). The record is
+[Session 6 of the 2026-12-10 report](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard).
+
 **Not proven:**
 
-- **The generator against a real target cluster inside the plane.** On the harness the only
-  target is the plane itself, and the Railway-hosted plane was empty on 2026-12-07. The page has
-  not been shown from inside the plane with a real target cluster.
 - **The page in a browser through the SSH forward.** Through the forward it was fetched with curl
   only; through the public URL the owner opened it in a browser on 2026-12-09.
 - **The run timeout firing.** No harness check makes a run of the script exceed
@@ -739,9 +759,8 @@ as `admin` and saw the page. The lockout has not been exercised on Railway. Reco
 - **How fast the two processes stop at shutdown.** They are stopped with the other processes, and
   are expected to stop at once; this was not measured, and they are not counted in the recommended
   drain window.
-- **The public listener, live.** Nothing of it has been built into an image, deployed or opened in
-  a browser. Its behaviours are asserted by the harness checks of this change and by the unit tests,
-  not seen on Railway.
+- **The public listener's lockout, and its behaviour under a failing generator, have not been
+  exercised on Railway.**
 
 ## Public URL
 
@@ -1095,7 +1114,8 @@ This is one run against one healthy cluster. The run is recorded in the
   data only.
 - **The failure reasons against real failures.** The self-test feeds the script the text a stub
   prints. A real expired credential, a real timeout and a real TLS error have not been seen, and
-  the live run of 2026-12-06 had no failing cluster.
+  the live run of 2026-12-06 had no failing cluster; the 2026-12-10 run showed a cluster that was
+  still being created, not a failing target API.
 - **The line for pods beyond the 500-pod cap.** No test produces it.
 - **Any jq other than 1.8.2.**
 

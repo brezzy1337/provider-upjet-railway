@@ -3,6 +3,8 @@
 A [`Workload`](workload.md) that serves a Hermes agent on an HTTPS host can write that URL to an
 existing Railway service as a variable. The application on Railway that calls the agent then reads
 the endpoint from its own environment, after its redeploy, instead of a person copying it.
+[The publish allowlist](../concepts/publish-allowlist.md) explains the idea; this page is how to
+use it.
 
 Use it when the caller is a Railway service and the agent's host may change with the Workload. It
 is optional, and it only applies to the `hermes` preset with both `spec.hermes.host` and
@@ -47,8 +49,9 @@ is refused before the `Workload` is stored. The check is early feedback, also fo
 dry run (`kubectl apply --dry-run=server`). It is a second layer, not the enforcing one: the
 Composition's check below still decides what is published, for every writer and after every later
 change to a target. The messages and their fixes are on
-[The applier](applier.md#when-you-are-refused) (built on 2026-12-10, PR #45; proven on the native
-harness only, not merged or live).
+[The applier](applier.md#when-you-are-refused) (built on 2026-12-10, PR #45, merged as `a88c2d5`
+and deployed to Railway as deployment `d3c005b0`, where the policy was applied at boot; proven on
+the native harness only, not exercised on the live plane).
 
 What the admission check does not cover, and the Composition does:
 
