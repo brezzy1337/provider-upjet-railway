@@ -38,14 +38,33 @@ cover the kind, so the admin can. The applier cannot read the composed Secret an
 either; read them with `kubeconfig-external`
 ([Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what)).
 
-**The applier is checked at admission too.** When the applier creates a `Workload` with
-`spec.publish`, or changes its `spec.publish`, the ValidatingAdmissionPolicy
-`control-plane-applier-publish` checks the target it names against the same two lists and refuses
-the write when the namespace or the variable is not listed, before the `Workload` is stored. It is
-a second layer: the Composition's check below still decides what is published, covers every
-writer and every later change to a target, and alone refuses a `targetRef` that names no target.
-The messages and their fixes are on [The applier](applier.md#when-you-are-refused) (built on
-2026-12-10, proven on the native harness only).
+### The applier is checked at admission too
+
+When the applier creates a `Workload` with `spec.publish`, or changes its `spec.publish`, the
+ValidatingAdmissionPolicy `control-plane-applier-publish` checks the target it names against the
+same two lists. When that target exists and does not list the namespace or the variable, the write
+is refused before the `Workload` is stored. The check is early feedback, also for a server-side
+dry run (`kubectl apply --dry-run=server`). It is a second layer, not the enforcing one: the
+Composition's check below still decides what is published, for every writer and after every later
+change to a target. The messages and their fixes are on
+[The applier](applier.md#when-you-are-refused) (built on 2026-12-10, PR #45; proven on the native
+harness only, not merged or live).
+
+What the admission check does not cover, and the Composition does:
+
+- **A `targetRef` that names no existing target**, and any publishing `Workload` while no
+  `RailwayPublishTarget` exists at all. The policy admits both, and the Composition refuses them
+  with `refused: no RailwayPublishTarget named <ref>`.
+- **An update that leaves `spec.publish` unchanged** (a label, another field), the removal of
+  `spec.publish`, and the delete of a `Workload`. So after the operator narrows a target, the
+  owner can still edit, unpublish or delete an existing `Workload`; the Composition freezes the
+  variable ([Revoking a grant](#revoking-a-grant)).
+- **Any identity other than the applier.**
+- **A boot on which the policy did not apply.** The supervisor applies it best effort and says so
+  in the `one door:` line of its banner
+  ([the banner table](../getting-started/deploy-to-railway.md#the-one-door)).
+
+A new or changed target reaches the policy within seconds (the harness waits up to 15 s).
 
 ## Step 1: the operator creates the target
 

@@ -313,8 +313,10 @@ identity for the provider in place of `system:masters`.
 ## The one door
 
 Step 2 of the plan to make the plane act like Terraform (decided 2026-12-09, see the
-[roadmap](../roadmap.md)), built on 2026-12-10 and proven on the native harness only
-(PR #43); not merged or run on Railway when this was written. This section is the design. The
+[roadmap](../roadmap.md)), built on 2026-12-10. The door and the applier (PR #43) are merged as
+`7c0a52a` and deployed to Railway (deployment `1a1d8df0`); the door has not been exercised on the
+live plane, so its behaviour is proven on the native harness only. The applier's publish
+allowlist policy (PR #45, open) is harness-proven only. This section is the design. The
 operator's runbook, with the refusal message, the banner states and the recovery switch, is
 [The one door](../getting-started/deploy-to-railway.md#the-one-door); the owner's page for the
 applier credential, with every refusal and its fix, is [The applier](../platform/applier.md).
@@ -366,14 +368,14 @@ group alone. It protects the plane's own namespace and the Kubernetes system nam
 applier it refuses:
 
 - CREATE, UPDATE and DELETE of a Secret in a protected namespace, and of a protected Namespace
-  object itself, with the message `the applier may not write Secrets in, or change, the plane's
-  own and the Kubernetes system namespaces`;
-- CREATE and UPDATE of a `KubernetesCluster` or a `Workload` in a protected namespace, with the
-  message `the applier may not create or change KubernetesClusters or Workloads in the plane's own
-  and the Kubernetes system namespaces`. A product object's Composition reads Secrets by name in
-  the object's own namespace (a `Workload`'s `secretRef`, a `KubernetesCluster`'s
-  `connectionSecretName`), so a product object belongs in a namespace that holds the owner's own
-  Secrets, never in one that holds the plane's.
+  object itself;
+- CREATE and UPDATE of a `KubernetesCluster` or a `Workload` in a protected namespace. A product
+  object's Composition reads Secrets by name in the object's own namespace (a `Workload`'s
+  `secretRef`, a `KubernetesCluster`'s `connectionSecretName`), so a product object belongs in a
+  namespace that holds the owner's own Secrets, never in one that holds the plane's.
+
+Each rule has its own message; the texts and their fixes are in the table
+[When you are refused](../platform/applier.md#when-you-are-refused).
 
 DELETE of a product object is not matched on purpose: a delete reads no Secret, and an object left
 in a protected namespace (from before the guard, or created while the door was off) must stay
@@ -383,9 +385,9 @@ these namespaces. The list of namespaces is literal and names `crossplane-system
 the supervisor withholds the applier's RBAC when `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is anything
 else (below). `failurePolicy` is `Fail`.
 
-**The publish allowlist policy.** Added on 2026-12-10 on a branch stacked on PR #43, at the
-owner's request that the applier extend off the publish allowlist as a layer of redundancy. A
-third ValidatingAdmissionPolicy, `control-plane-applier-publish`, in its own file
+**The publish allowlist policy.** Added on 2026-12-10 (PR #45, open; not merged or live), at the
+owner's request that the applier be held to the `RailwayPublishTarget` lists at admission, as a
+second layer over the Composition's check. A third ValidatingAdmissionPolicy, `control-plane-applier-publish`, in its own file
 (`cluster/images/control-plane/manifests/applier-publish.yaml`), checks the applier's publishing
 `Workload`s against the `RailwayPublishTarget` they name, at admission. Its `paramKind` is
 `RailwayPublishTarget` and its binding's `paramRef.selector` is `{}`, so it is evaluated once per
@@ -395,21 +397,30 @@ names, or it allows the namespace and the variable". It matches only the group
 `spec.publish` differs from the stored object; DELETE is not in its rules. For the target named
 by `spec.publish.railway.targetRef.name` it refuses, with `reason: Forbidden`:
 
-- a namespace not in the target's `spec.allowedNamespaces`, with the message `the applier may not
-  publish to RailwayPublishTarget <target> from namespace <namespace>; see the target's
-  spec.allowedNamespaces`;
-- a variable not in `spec.variableNames`, with the message `the applier may not publish variable
-  <VARIABLE> to RailwayPublishTarget <target>; see the target's spec.variableNames`. The variable is
-  `spec.publish.railway.variableName`, or `metadata.name` upper-cased with dashes replaced by
-  underscores plus `_ENDPOINT`, the Composition's derivation.
+- a namespace not in the target's `spec.allowedNamespaces`;
+- a variable not in `spec.variableNames`. The variable is `spec.publish.railway.variableName`, or
+  `metadata.name` upper-cased with dashes replaced by underscores plus `_ENDPOINT`, the
+  Composition's derivation.
 
-A target without either list allows nothing, as in the Composition. The messages name only what
-the writer already knows; no service or environment ID is read into them. The Workload
-Composition's check stays as the layer that covers every writer and every later change to a
-target (the freeze on revoke); the policy refuses the applier's write before it is stored. The
-admin is not matched, since the door already refuses it. Before step 11 creates the
-`RailwayPublishTarget` CRD the `paramKind` does not resolve and, with `failurePolicy: Fail`, the
-policy refuses the writes it matches; no `Workload` exists before step 11 either.
+A target without either list allows nothing, as in the Composition. Each refusal names the target
+and the namespace or the variable through a `messageExpression`, all of which the writer already
+knows; no service or environment ID is read into it. The texts and their fixes are in the table
+[When you are refused](../platform/applier.md#when-you-are-refused). The admin is not matched,
+since the door already refuses it.
+
+The policy is early feedback, not the enforcing control. It refuses the applier's write before it
+is stored, and answers a server-side dry run, where the Composition would store the `Workload` and
+mark it refused a reconcile later. The Workload Composition remains the enforcing layer: it covers
+every writer and every later change to a target (the freeze on revoke). That is why the policy
+gates nothing at boot (step 2a, below). What it does not check is listed under
+[The applier is checked at admission too](../platform/publish-to-railway.md#the-applier-is-checked-at-admission-too).
+
+A hazard comes with `failurePolicy: Fail` and a `paramKind`: while the `RailwayPublishTarget` CRD
+is missing or not established, the `paramKind` does not resolve and the API server refuses
+`Workload` creates and updates. At boot that is the time before step 11 creates the CRD, when no
+`Workload` exists either; afterwards it takes a deleted CRD. This is the API server's documented
+behaviour, stated in the manifest's header; it was not run on the harness. The repair is in the
+runbook, under [The one door](../getting-started/deploy-to-railway.md#the-one-door).
 
 Design note, `parameterNotFoundAction: Allow`. With no target at all, the policy admits, and a
 `targetRef` that names no existing target is admitted too, since no single per-target evaluation
@@ -425,13 +436,19 @@ unknown-name case anyway.
 kube-controller-manager (step 3), Crossplane or any provider starts, so no controller writes a
 composite before the door is in place; on every boot after the first the policy is already in
 etcd from the boot before. The XRDs come much later (step 11); a policy on a resource that does
-not exist yet is accepted and matches nothing until it does. The order, the applier's policies
-first and fail closed, so the applier never holds its rights without them:
+not exist yet is accepted and matches nothing until it does. The order, the guard first and fail
+closed, so the applier never holds its rights unguarded:
 
 1. **The guard** (`applier-guard.yaml`), with the door on or off.
 2. **The publish allowlist policy** (`applier-publish.yaml`), with the door on or off, whatever the
-   guard did: it only narrows the applier, so applying it is never the less safe choice.
-3. **The applier RBAC** (`applier.yaml`), with the door on or off, but only when both policies
+   guard did, best effort: it only narrows the applier, so applying it is never the less safe
+   choice, and nothing waits for it. When the file is missing, does not name the group or cannot
+   be applied, the log carries a `WARNING`, the banner's `one door:` line ends with a note that the
+   publish allowlist is not enforced at admission, the applier keeps its RBAC, and a policy
+   applied by an earlier boot is left in place. The owner decided this at the review of PR #45 on
+   2026-12-10: as first built, a failure here withheld the applier's RBAC, so a layer that is
+   redundant with the Composition gated every write of the applier.
+3. **The applier RBAC** (`applier.yaml`), with the door on or off, but only when the guard
    applied and `CONTROL_PLANE_CROSSPLANE_NAMESPACE` is `crossplane-system`. Otherwise the RBAC is
    withheld and the ClusterRoleBinding `control-plane-applier` an earlier boot may have left is
    deleted (`one_door_unbind_applier`), so `kubeconfig-applier` has no permissions until the cause
@@ -444,7 +461,9 @@ Each apply is server-side with `--force-conflicts`, tried three times 5 s apart 
 request timeout (`kc_retry`), so a hand edit of any of the objects lasts until the next boot.
 Before each apply the step refuses a file that is missing or does not name
 `control-plane:appliers` (`manifest_names_group`), which would guard, bind or admit nobody; a
-door that does not admit the applier would lock the owner out. Nothing in the step is fatal: a
+door that does not admit the applier would lock the owner out. In a policy file the check skips
+whole-line YAML comments, so a header that mentions the group cannot stand in for an expression
+that does not. Nothing in the step is fatal: a
 failure is a `WARNING` that names the fix, and the `control plane UP` banner's `one door:` line
 reports the outcome (every state is in the runbook's table).
 
@@ -456,35 +475,21 @@ reads `applier-guard.yaml`, `applier-publish.yaml`, `applier.yaml`, `one-door.ya
 the native harness points it at the repository directory. `CONTROL_PLANE_CROSSPLANE_NAMESPACE`
 must stay `crossplane-system` for the applier to get its RBAC.
 
-**What it is not.** A defence against the plane's own superuser. The admin kubeconfig is
-`system:masters`, which RBAC does not stop: it can delete or edit the policies and their bindings,
-or impersonate the applier group with `kubectl --as-group`, which passes the door (the harness
-pins this as a documented limit, not a defect); impersonating the group, it is then held to the
-guard and the publish allowlist policy like the applier. With `CONTROL_PLANE_ONE_DOOR=false` the
-admin writes `Workload`s directly and only the Composition checks their publishing. The door
-guards against mistakes and stray writes. The supervisor re-asserts every object on every boot.
+**What it is not.** A defence against the plane's own superuser: the admin kubeconfig is
+`system:masters`, which RBAC does not stop, so the layers guard against mistakes and stray writes,
+and the supervisor re-asserts every object on every boot. What the admin can still do (remove the
+policies, `kubectl --as-group`, the recovery switch) is stated once, under
+[Limits](../platform/applier.md#limits) on the applier's page.
 
-**What the harness proves.** Three probes in `hack/native-cluster.sh`. `one_door_probe` checks the
-door as booted: who is refused and who is admitted, the applier's Secrets write-only, the guard's
-two refusals, `RailwayPublishTarget`s read-only for the applier, the controllers' writes and
-deletes through the door, and the `--as-group` limit. `one_door_states_probe` sources the
-supervisor and drives `one_door_apply` against the running plane, without a restart: the recovery
-switch and its restore, a missing `one-door.yaml`, one naming another group, a missing
-`applier-guard.yaml` (RBAC withheld, binding deleted, applier Forbidden, then restored), a missing
-`applier-publish.yaml` (the same, with the status `withheld: its publish allowlist policy did not
-apply`) and a moved `CONTROL_PLANE_CROSSPLANE_NAMESPACE`. `one_door_publish_probe` checks the
-publish allowlist policy with two fake-ID targets and server-side dry runs: the no-target
-regression (a plain `Workload` admitted for the internal identity and the applier) and the
-no-target gap, admission and both refusals (the derived variable name included), a target
-without `allowedNamespaces`, the unknown-name gap, the admin refused by the door and the internal
-identity not matched, and, on a real `Workload` after its target is narrowed, a label-only update
-admitted, a `spec.publish` change refused, the removal of `spec.publish` and the delete admitted.
-Not proven: a real supervisor restart in those states (the banner line), the `apply failed` and
-RBAC-apply-failure statuses, the failed removal with the door off, the probes' rescue traps, the
-Composition's refusal of the publishing writes the policy admits (only admission is exercised),
-and anything on Railway. The runs and their counts are in the 2026-12-10 report,
-[Session 2](../reports/2026-12-10.md#session-2-2026-12-10-the-one-door) and
-[Session 3](../reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist).
+**What the harness proves.** The door's behaviour is proven on the native harness only, by three
+probes in `hack/native-cluster.sh`: `one_door_probe` (the door, the guard and the applier's RBAC
+as booted), `one_door_states_probe` (it sources the supervisor and drives `one_door_apply` through
+its degraded states and back against the running plane, without a restart) and
+`one_door_publish_probe` (the publish allowlist policy, with fake-ID targets and server-side dry
+runs). The cases, the counts and what was not run are in the 2026-12-10 report:
+[Session 2](../reports/2026-12-10.md#session-2-2026-12-10-the-one-door),
+[Session 3](../reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist) and
+[Session 4](../reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
 
 ## Composition functions
 

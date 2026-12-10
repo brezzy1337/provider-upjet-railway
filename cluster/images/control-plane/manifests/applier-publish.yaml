@@ -1,13 +1,27 @@
-# The applier's publish allowlist (control-plane.sh, step 2a, one_door_apply).
-# A second layer over the Workload Composition's check: the Composition reads
-# the RailwayPublishTarget a Workload names in spec.publish.railway.targetRef
-# and renders the Railway Variable only when the target lists the Workload's
-# namespace (spec.allowedNamespaces) and the variable name (spec.variableNames);
-# otherwise it marks the Workload refused in its status, after admission. This
-# policy refuses the same write at admission, for the applier identity alone,
-# so a Workload the allowlist does not cover is never stored through
-# kubeconfig-applier in the first place. The Composition's check stays: it is
-# the one that covers every writer and every later change to a target.
+# The applier's publish allowlist (control-plane.sh, applied by one_door_apply
+# before the applier RBAC). A second layer over the Workload Composition's
+# check: the Composition reads the RailwayPublishTarget a Workload names in
+# spec.publish.railway.targetRef and renders the Railway Variable only when
+# the target lists the Workload's namespace (spec.allowedNamespaces) and the
+# variable name (spec.variableNames); otherwise it marks the Workload refused
+# in its status, after admission.
+#
+# What this policy does, for the applier identity alone: it refuses the write
+# at admission when the target the Workload names exists and does not allow
+# the Workload's namespace or its variable. It admits a targetRef that names
+# no existing target, any publishing Workload while no target exists at all,
+# and an update that leaves spec.publish unchanged (each explained below). So
+# a Workload the allowlist does not cover can still be stored through
+# kubeconfig-applier in those cases; what keeps it from being published is the
+# Composition.
+#
+# Its role is early feedback: the owner reads the refusal at admission, and in
+# a server-side dry run (kubectl apply --dry-run=server), instead of in the
+# Workload's status a reconcile later. It is not the enforcing control. The
+# Workload Composition remains the enforcing layer: it covers every writer
+# and every later change to a target. The supervisor therefore applies this
+# file best effort and does not withhold the applier's RBAC when it cannot:
+# the failure is a WARNING in the log and a note in the UP banner.
 #
 # The variable name is spec.publish.railway.variableName, or by default
 # <METADATA_NAME>_ENDPOINT: metadata.name upper-cased with dashes replaced by
@@ -48,21 +62,38 @@
 #     Workload (or remove its spec.publish) through the applier; the
 #     Composition then freezes the variable as before. DELETE is not matched.
 #
-# The messages name the target, the namespace and the variable, all of which
-# the writer already knows; no service or environment ID is read into them.
+# messageExpression is used so that the refusal names the target, the
+# namespace or the variable it is about; the static message is the fallback
+# the API server uses when the expression cannot be evaluated. All three are
+# values the writer already knows; no service or environment ID is read into
+# them.
 #
-# Its own file, applied with applier-guard.yaml and before applier.yaml: the
-# supervisor applies the applier's RBAC only once both policies are in place,
-# and removes the applier's ClusterRoleBinding when either cannot be applied.
-# Applied whether or not the door is on (CONTROL_PLANE_ONE_DOOR), with
-# server-side apply and --force-conflicts on every boot. The Group name is a
-# contract with APPLIER_GROUP in control-plane.sh; the supervisor refuses to
-# apply this file when the name is missing from it.
+# The expressions are written against the v1alpha1 Workload and
+# RailwayPublishTarget schemas (spec.publish.railway.targetRef.name and
+# variableName, spec.allowedNamespaces and variableNames), while the rule
+# matches every served version: revisit them with any new Workload version.
 #
-# Before step 11 applies the RailwayPublishTarget CRD, the paramKind does not
-# resolve; the API server then treats the policy as misconfigured and, with
-# failurePolicy Fail, refuses the writes it matches until the CRD exists.
-# Workloads do not exist before step 11 either.
+# Its own file, applied after applier-guard.yaml and before applier.yaml. The
+# supervisor applies the applier's RBAC once the guard is in place; this file
+# is applied alongside, best effort, and gates nothing. When it is missing,
+# does not name the Group or cannot be applied, a policy an earlier boot
+# applied is left in place. Applied whether or not the door is on
+# (CONTROL_PLANE_ONE_DOOR), with server-side apply and --force-conflicts on
+# every boot. The Group name is a contract with APPLIER_GROUP in
+# control-plane.sh, with applier.yaml, applier-guard.yaml and one-door.yaml;
+# the supervisor refuses to apply this file when the name is missing from it
+# (comment lines do not count).
+#
+# Hazard: failurePolicy Fail with a paramKind. While the RailwayPublishTarget
+# CRD is missing or not yet established, the paramKind does not resolve, the
+# API server treats the policy as misconfigured and refuses the creates and
+# updates of Workloads, for every identity, not only the applier. At boot
+# this is the time before step 11 applies the CRD, when Workloads do not
+# exist either. Afterwards it happens only if the CRD is deleted. Repair with the admin kubeconfig: re-apply the
+# CRD (cluster/compositions/railwaypublishtarget/crd.yaml, or redeploy), or
+# delete the binding, which leaves the Composition as the only layer until
+# the next boot: kubectl delete validatingadmissionpolicybinding
+# control-plane-applier-publish
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

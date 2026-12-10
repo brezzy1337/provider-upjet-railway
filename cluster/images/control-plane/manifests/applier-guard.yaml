@@ -1,9 +1,9 @@
-# The applier's guard (control-plane.sh, step 2a, one_door_apply). It narrows,
-# for the applier identity alone (matchConditions: Group
-# control-plane:appliers), what the RBAC in applier.yaml grants cluster-wide,
-# because RBAC cannot exclude a namespace. Other identities are not matched, so
-# Crossplane and the supervisor keep writing their own Secrets in these
-# namespaces.
+# The applier's guard (control-plane.sh, applied by one_door_apply before the
+# applier RBAC). It narrows, for the applier identity alone (matchConditions:
+# Group control-plane:appliers), what the RBAC in applier.yaml grants
+# cluster-wide, because RBAC cannot exclude a namespace. Other identities are
+# not matched, so Crossplane and the supervisor keep writing their own Secrets
+# in these namespaces.
 #
 # The protected namespaces are the plane's own (crossplane-system, where the
 # provider tokens are) and the Kubernetes system namespaces (kube-system,
@@ -24,16 +24,19 @@
 # Its own file, applied before applier.yaml: the supervisor applies the
 # applier's RBAC only once this guard is in place, and removes the applier's
 # ClusterRoleBinding when it cannot apply the guard, so the applier never holds
-# its rights unguarded. Applied whether or not the door is on
-# (CONTROL_PLANE_ONE_DOOR), with server-side apply and --force-conflicts on
-# every boot, so an edit by hand lasts until the next restart.
+# its rights unguarded. The publish allowlist (applier-publish.yaml) is
+# applied alongside, best effort: the RBAC does not wait for it. Applied
+# whether or not the door is on (CONTROL_PLANE_ONE_DOOR), with server-side
+# apply and --force-conflicts on every boot, so an edit by hand lasts until
+# the next restart.
 #
 # The protected list is literal and names crossplane-system: the supervisor
 # withholds the applier's RBAC when CONTROL_PLANE_CROSSPLANE_NAMESPACE is
 # anything else. The Group name is a contract with APPLIER_GROUP in
-# control-plane.sh, with applier.yaml and with one-door.yaml; the supervisor
-# refuses to apply this file when the name is missing from it. The two
-# validation messages are checked verbatim by hack/native-cluster.sh.
+# control-plane.sh, with applier.yaml, applier-publish.yaml and one-door.yaml
+# (four files name it); the supervisor refuses to apply this file when the
+# name is missing from it. The two validation messages are checked verbatim
+# by hack/native-cluster.sh.
 #
 # failurePolicy Fail: a policy that cannot be evaluated refuses the write
 # rather than letting it through.

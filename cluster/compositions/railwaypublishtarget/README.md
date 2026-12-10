@@ -77,21 +77,20 @@ spec:
 
 ## The admission-time check for the applier
 
-A second layer over the Composition's check. The ValidatingAdmissionPolicy
-`control-plane-applier-publish` (`cluster/images/control-plane/manifests/applier-publish.yaml`,
-applied by the supervisor at boot with the applier's other policies) refuses, at admission, a
-create or update of a `Workload` by the applier identity (`kubeconfig-applier`, Group
-`control-plane:appliers`) whose `spec.publish` names a target that does not list the Workload's
-namespace in `allowedNamespaces` or its variable name (explicit, or the derived
-`<METADATA_NAME>_ENDPOINT`) in `variableNames`. The supervisor grants the applier its RBAC only
-when this policy applied, as it does for the applier guard.
+A second layer over the Composition's check, for early feedback: it is not the enforcing control.
+The ValidatingAdmissionPolicy `control-plane-applier-publish`
+(`cluster/images/control-plane/manifests/applier-publish.yaml`, applied by the supervisor at boot)
+refuses, at admission, a create or update of a `Workload` by the applier identity
+(`kubeconfig-applier`, Group `control-plane:appliers`) whose `spec.publish` names an existing
+target that does not list the Workload's namespace in `allowedNamespaces` or its variable name
+(explicit, or the derived `<METADATA_NAME>_ENDPOINT`) in `variableNames`.
 
-With no `RailwayPublishTarget` at all, the policy admits (`parameterNotFoundAction: Allow`) and the
-Composition is the only layer, as for a `targetRef` that names no existing target (below). `Deny`
-is not usable there: the API server applies `parameterNotFoundAction` before it evaluates the
-policy's `matchConditions`, so with no target it would refuse every create and update of every
-`Workload`, by every identity, publishing or not. It would not protect more either: once one real
-target exists, a missing name is the unknown-name case anyway.
+The supervisor applies the policy best effort and does not withhold the applier's RBAC when it
+cannot: the log carries a WARNING, the UP banner says the publish allowlist is not enforced at
+admission, and the Composition goes on checking every publish.
+
+With no `RailwayPublishTarget` at all, the policy admits and the Composition is the only layer;
+the reason is in [the one door](../../../docs/architecture/control-plane.md#the-one-door).
 
 What it does not change:
 
@@ -123,9 +122,6 @@ CEL rule, is applied by `hack/native-cluster.sh verify`, which checks that it be
 that a reserved name is refused, and the publish round trip that reads it (run on 2026-12-04 with
 the documented fake tokens).
 
-The admission-time check for the applier (above) was added on 2026-12-10 and run on the native
-harness the same day (`hack/native-cluster.sh verify`, `one_door_publish_probe`, with fake-ID targets
-and server-side dry runs: 380 PASS, 0 FAIL, 2 opt-in SKIP). That includes the no-target case:
-a plain Workload is admitted for the internal identity and the applier, and a publishing one is
-admitted (the gap above). The Composition's refusal of a write the policy admits was not run in
-that probe, and the policy has not been run on the deployed plane.
+The admission-time check for the applier (above) was added on 2026-12-10 and is proven on the
+native harness only; the numbers are in [the dated report](../../../docs/reports/2026-12-10.md).
+It has not been run on the deployed plane.

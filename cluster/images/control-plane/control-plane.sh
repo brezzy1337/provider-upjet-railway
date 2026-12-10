@@ -294,8 +294,7 @@ DASHBOARD_READER_GROUP="control-plane:dashboard-readers"
 # KubernetesClusters and Workloads (one_door_apply). Not a setting, for the
 # same reason: CONTROL_PLANE_MANIFESTS_DIR/applier.yaml binds it, and
 # applier-guard.yaml, applier-publish.yaml and one-door.yaml name it in their
-# expressions;
-# one_door_apply checks each file for it before applying it.
+# expressions; one_door_apply checks each file for it before applying it.
 APPLIER_GROUP="control-plane:appliers"
 
 # Every port the plane itself listens on, by variable name: what the function
@@ -555,18 +554,35 @@ kc_retry() {
 # manifests (CONTROL_PLANE_MANIFESTS_DIR), is readable and names the Group held
 # in the variable GROUPVAR, the O of the certificate it is meant for. HOW is
 # "binds" (a subject line "  name: <group>", in RBAC) or "names" (the quoted
-# '<group>' in a policy's CEL expression). A file that does not name the group
-# would bind or admit nobody, so the caller refuses to apply it; the WARNING
-# is logged here, prefixed with WHO, and the caller keeps its own status.
+# '<group>' in a policy's CEL expression). "names" reads only the lines that
+# are not YAML comments (a line whose first non-blank character is # is
+# skipped): every one of these files explains the Group in its header, and a
+# header that mentions it must not stand in for an expression that does not.
+# The match is a fixed string, never a pattern. Read in the shell rather than
+# with grep -v piped into grep -q, whose early exit would fail the pipeline
+# under pipefail. A file that does not name the group would bind or admit
+# nobody, so the caller refuses to apply it; the WARNING is logged here,
+# prefixed with WHO, and the caller keeps its own status.
 manifest_names_group() {
-  local file="$1" how="$2" var="$3" who="$4" group="${!3}" found=1
+  local file="$1" how="$2" var="$3" who="$4" group="${!3}" found=1 line body
   if [ ! -r "${file}" ]; then
     log "WARNING: ${who}: ${file} is missing or unreadable; ship cluster/images/control-plane/manifests in the image or point CONTROL_PLANE_MANIFESTS_DIR at it"
     return 1
   fi
   case "${how}" in
     binds) grep -qxF "  name: ${group}" "${file}" || found=0 ;;
-    names) grep -qF "'${group}'" "${file}" || found=0 ;;
+    names)
+      found=0
+      # The || keeps a last line without a newline.
+      while IFS= read -r line || [ -n "${line}" ]; do
+        # body is the line without its leading blanks.
+        body="${line#"${line%%[![:space:]]*}"}"
+        case "${body}" in
+          "#"*) continue ;;
+          *"'${group}'"*) found=1; break ;;
+        esac
+      done < "${file}"
+      ;;
     *) found=0 ;;
   esac
   [ "${found}" -eq 1 ] && return 0
@@ -1697,35 +1713,43 @@ start_apiserver() {
 # in the UP banner, because a plane without the guard is still a working
 # plane and the owner must be able to reach it to repair it.
 # CONTROL_PLANE_ONE_DOOR=false is the recovery switch: the policy and its
-# binding are deleted instead of applied. The applier's guard and RBAC are
-# applied either way, so kubeconfig-applier keeps working with the door off.
+# binding are deleted instead of applied. The applier's guard, publish
+# allowlist and RBAC are applied either way, so kubeconfig-applier keeps
+# working with the door off.
 #
-# The applier's two policies first, its RBAC second, fail closed: the RBAC
+# The applier's guard first, its RBAC second, fail closed: the RBAC
 # (applier.yaml) grants Secrets, Namespaces and the product kinds
 # cluster-wide, and only the guard (applier-guard.yaml) keeps those writes out
-# of the plane's own and the Kubernetes system namespaces. The publish
-# allowlist (applier-publish.yaml) refuses, at admission, a Workload whose
+# of the plane's own and the Kubernetes system namespaces. So the RBAC is
+# applied only after the guard applied, and when the guard cannot be applied,
+# or CONTROL_PLANE_CROSSPLANE_NAMESPACE is not the crossplane-system the guard
+# names, the RBAC is withheld and the ClusterRoleBinding an earlier boot left
+# is deleted: the applier holds no rights without its guard. The door itself
+# is still applied in that case, since it protects nothing namespace-specific.
+#
+# The publish allowlist (applier-publish.yaml) is a second layer, applied best
+# effort: it refuses, at admission, a Workload written by the applier whose
 # spec.publish the RailwayPublishTarget it names does not allow for its
-# namespace and variable: a second layer over the Workload Composition's own
-# check. So the RBAC is applied only after both policies applied, and when
-# either cannot be applied, or CONTROL_PLANE_CROSSPLANE_NAMESPACE is not the
-# crossplane-system the guard names, the RBAC is withheld and the
-# ClusterRoleBinding an earlier boot left is deleted: the applier holds no
-# rights without its policies. The door itself is still applied in that case,
-# since it protects nothing namespace-specific.
+# namespace and variable. The Workload Composition makes the same check for
+# every writer and is the layer that enforces it, so this policy gates
+# nothing (owner decision, 2026-12-10): when it cannot be applied the applier
+# keeps its RBAC, the log carries a WARNING and the UP banner says the publish
+# allowlist is not enforced at admission.
 # ------------------------------------------------------------------------------
 ONE_DOOR_STATUS="NOT ENFORCED (see log)"
 
 # one_door_unbind_applier: delete the applier's ClusterRoleBinding, which an
-# earlier boot may have left, once its RBAC is withheld (one_door_apply), so
-# kubeconfig-applier holds no rights without its policies. Best effort: a failure
+# earlier boot may have left, once its RBAC is withheld (one_door_apply: the
+# guard did not apply, or the Crossplane namespace is not the one it names),
+# so kubeconfig-applier holds no rights without its guard. Not called for the
+# publish allowlist, whose failure withholds nothing. Best effort: a failure
 # is a WARNING with the command that finishes the job.
 one_door_unbind_applier() {
   if kc_retry "one door: deleting ClusterRoleBinding control-plane-applier" \
        delete clusterrolebinding control-plane-applier --ignore-not-found; then
     log "one door: ClusterRoleBinding control-plane-applier is absent (deleted if an earlier boot left it), so kubeconfig-applier holds no rights"
   else
-    log "WARNING: one door: ClusterRoleBinding control-plane-applier could not be deleted after 3 attempts (kubectl's diagnostics above); if an earlier boot left it, kubeconfig-applier still holds its rights without its policies. Delete it with the admin kubeconfig: kubectl delete clusterrolebinding control-plane-applier"
+    log "WARNING: one door: ClusterRoleBinding control-plane-applier could not be deleted after 3 attempts (kubectl's diagnostics above); if an earlier boot left it, kubeconfig-applier still holds its rights without the guard. Delete it with the admin kubeconfig: kubectl delete clusterrolebinding control-plane-applier"
   fi
 }
 
@@ -1734,11 +1758,15 @@ one_door_apply() {
   local publish="${CONTROL_PLANE_MANIFESTS_DIR}/applier-publish.yaml"
   local applier="${CONTROL_PLANE_MANIFESTS_DIR}/applier.yaml" door="${CONTROL_PLANE_MANIFESTS_DIR}/one-door.yaml"
   # rbac_note stays empty while the applier RBAC is in place; otherwise it is
-  # the banner's account of why it is not. door_status is the door's half.
-  local guard_ok=0 publish_ok=0 rbac_note="" door_status=""
+  # the banner's account of why it is not. publish_note stays empty while the
+  # publish allowlist applied; otherwise it is the banner's account of that.
+  # door_status is the door's half. ONE_DOOR_STATUS is the three joined with
+  # "; ", the door first.
+  local guard_ok=0 publish_ok=0 rbac_note="" publish_note="" door_status=""
 
   # 1. The applier's guard, in both modes. A file that does not name
-  # APPLIER_GROUP would guard nobody, so it is refused before the apply.
+  # APPLIER_GROUP would guard nobody, so it is refused before the apply. It is
+  # what step 3 waits for.
   if manifest_names_group "${guard}" names APPLIER_GROUP "one door: the applier guard"; then
     if kc_retry "one door: applying ValidatingAdmissionPolicy/Binding control-plane-applier-guard" \
          apply --server-side --force-conflicts -f "${guard}"; then
@@ -1748,12 +1776,16 @@ one_door_apply() {
     fi
   fi
 
-  # 1b. The applier's publish allowlist, in both modes, whatever the guard
-  # did: it only narrows the applier, so applying it is never the less safe
-  # choice. Refused before the apply when it does not name APPLIER_GROUP, as
-  # the guard is. Its paramKind (RailwayPublishTarget) is created at step 11;
-  # the API server accepts the policy before that and resolves it once the
-  # CRD exists.
+  # 2. The applier's publish allowlist, in both modes, whatever the guard
+  # did, best effort: it only narrows the applier, so applying it is never the
+  # less safe choice, and the Workload Composition makes the same check for
+  # every writer, so not applying it withholds nothing (step 3 does not read
+  # publish_ok). Refused before the apply when it does not name APPLIER_GROUP,
+  # as the guard is. Its paramKind (RailwayPublishTarget) is created at step
+  # 11; the API server accepts the policy before that and resolves it once
+  # the CRD exists. When the file is missing, refused or its apply failed,
+  # whatever an earlier boot applied is left in place, the choice the door
+  # makes (step 4): an older allowlist check is better than none.
   if manifest_names_group "${publish}" names APPLIER_GROUP "one door: the applier publish allowlist"; then
     if kc_retry "one door: applying ValidatingAdmissionPolicy/Binding control-plane-applier-publish" \
          apply --server-side --force-conflicts -f "${publish}"; then
@@ -1762,25 +1794,21 @@ one_door_apply() {
       log "WARNING: one door: ValidatingAdmissionPolicy/Binding control-plane-applier-publish could not be applied after 3 attempts (kubectl's diagnostics above)"
     fi
   fi
+  if [ "${publish_ok}" -ne 1 ]; then
+    publish_note="the applier publish allowlist is not enforced at admission (the Composition still checks, see log)"
+    log "WARNING: one door: the applier's publish allowlist control-plane-applier-publish is not enforced at admission: ${publish} was not applied on this boot (see the WARNING above). A policy applied by an earlier boot, if any, is left in place. The Workload Composition still checks every publish, and the applier keeps its RBAC. Fix the cause and redeploy"
+  fi
 
   # "Applied" means stored: the API server enforces a new policy once its
   # informer syncs, within seconds; at boot that window precedes any controller,
   # and the applier credential is held only by the owner.
-  # 2. The applier RBAC, only behind both its policies, in both modes: with
-  # the door on it must exist before the door shuts, or the owner's own
-  # kubeconfig would be refused by RBAC; with the door off it is still the
-  # owner's credential.
+  # 3. The applier RBAC, only behind its guard, in both modes: with the door
+  # on it must exist before the door shuts, or the owner's own kubeconfig
+  # would be refused by RBAC; with the door off it is still the owner's
+  # credential.
   if [ "${guard_ok}" -ne 1 ]; then
-    if [ "${publish_ok}" -ne 1 ]; then
-      rbac_note="the applier RBAC is missing (withheld: its guard did not apply, nor its publish allowlist policy, see log)"
-    else
-      rbac_note="the applier RBAC is missing (withheld: its guard did not apply, see log)"
-    fi
+    rbac_note="the applier RBAC is missing (withheld: its guard did not apply, see log)"
     log "WARNING: one door: the applier RBAC (${applier}) is WITHHELD because its guard control-plane-applier-guard did not apply (see the WARNING above); the applier never holds its rights unguarded, so ${KUBECONFIG_APPLIER} has no permissions until the guard applies. Fix the cause and redeploy"
-    one_door_unbind_applier
-  elif [ "${publish_ok}" -ne 1 ]; then
-    rbac_note="the applier RBAC is missing (withheld: its publish allowlist policy did not apply, see log)"
-    log "WARNING: one door: the applier RBAC (${applier}) is WITHHELD because its publish allowlist policy control-plane-applier-publish did not apply (see the WARNING above); the applier never holds its rights without it, so ${KUBECONFIG_APPLIER} has no permissions until it applies. Fix the cause and redeploy"
     one_door_unbind_applier
   elif ! crossplane_namespace_literal "one door" \
          "applier-guard.yaml protects by that literal name, so the applier RBAC (${applier}) is WITHHELD and ${KUBECONFIG_APPLIER} has no permissions"; then
@@ -1794,7 +1822,7 @@ one_door_apply() {
     rbac_note="the applier RBAC is missing (see log)"
   fi
 
-  # 3. The door. Applied even when the applier RBAC is missing: the door would
+  # 4. The door. Applied even when the applier RBAC is missing: the door would
   # then shut on everyone but the in-container controllers, and the owner
   # would need the admin kubeconfig to change anything, which the door
   # refuses. Shutting it anyway is the declared-state choice; the banner says
@@ -1825,15 +1853,15 @@ one_door_apply() {
     door_status="NOT ENFORCED (apply failed, see log)"
     log "WARNING: one door NOT ENFORCED: ValidatingAdmissionPolicy/Binding control-plane-one-door could not be applied after 3 attempts (kubectl's diagnostics above). The plane boots without the guard; a policy applied by an earlier boot, if any, is still in place. Fix the cause and redeploy, or set CONTROL_PLANE_ONE_DOOR=false to run without it knowingly"
   elif [ -z "${rbac_note}" ]; then
-    ONE_DOOR_STATUS="enforced"
+    ONE_DOOR_STATUS="enforced${publish_note:+; ${publish_note}}"
     log "one door enforced: KubernetesClusters and Workloads change only through ${KUBECONFIG_APPLIER} (Group ${APPLIER_GROUP})"
     return 0
   else
-    ONE_DOOR_STATUS="enforced, but ${rbac_note}"
+    ONE_DOOR_STATUS="enforced, but ${rbac_note}${publish_note:+; ${publish_note}}"
     log "WARNING: one door enforced, but the applier RBAC is not in place (see the WARNING above), so no external identity can change KubernetesClusters or Workloads; fix the cause and redeploy, or set CONTROL_PLANE_ONE_DOOR=false"
     return 0
   fi
-  ONE_DOOR_STATUS="${door_status}${rbac_note:+; ${rbac_note}}"
+  ONE_DOOR_STATUS="${door_status}${rbac_note:+; ${rbac_note}}${publish_note:+; ${publish_note}}"
   return 0
 }
 

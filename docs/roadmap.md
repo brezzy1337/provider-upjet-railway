@@ -350,25 +350,36 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     cluster in `sfo3` still waits for the owner.
   - **Step 1, the read-only identity:** merged as `6cc60ea` (PR #42) and deployed on 2026-12-10
     (deployment `5a58f01e`).
-  - **Step 2, the one door: built and harness-proven on 2026-12-10, PR #43, not merged or
-    live.** A ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and
+  - **Step 2, the one door: merged as `7c0a52a` (PR #43) and deployed to Railway on 2026-12-10
+    (deployment `1a1d8df0`: every component READY and the applier kubeconfig line in the boot
+    log); built and harness-proven the same day; the door itself not exercised on the live
+    plane.** A ValidatingAdmissionPolicy lets only the applier kubeconfig `kubeconfig-applier` (and
     the plane's own controllers) change `KubernetesCluster`s and `Workload`s. The applier is not
     cluster-admin: its Secrets are write-only, it only reads `RailwayPublishTarget`s, and a guard,
     applied before its RBAC, keeps it out of the plane's own and the system namespaces.
     `CONTROL_PLANE_ONE_DOOR=false` is the recovery switch (driven on the harness, not through a
-    real restart). Native harness 348 PASS, 0 FAIL, 2 SKIP (289 before the PR). See
+    real restart and not on Railway). Native harness 348 PASS, 0 FAIL, 2 SKIP at the PR's last
+    run (289 before the PR). See
     [The one door](architecture/control-plane.md#the-one-door), the runbook
     [The one door](getting-started/deploy-to-railway.md#the-one-door) and the
     [2026-12-10 report](reports/2026-12-10.md).
-  - **Step 2b, the applier checked against the publish allowlist at admission: built and
-    harness-proven on 2026-12-10, on its own branch stacked on PR #43, not merged or live.** A
-    third ValidatingAdmissionPolicy, `control-plane-applier-publish`, refuses the applier's create
-    of a publishing `Workload`, or its change of `spec.publish`, when the `RailwayPublishTarget` it
-    names does not list the Workload's namespace or variable; a second layer over the
-    Composition's check, which stays. The applier's RBAC is withheld when the policy does not
-    apply. Native harness 380 PASS, 0 FAIL, 2 SKIP (348 before). See
-    [The applier](platform/applier.md) and the
-    [2026-12-10 report](reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist).
+  - **Step 2b, the applier checked against the publish allowlist at admission: PR #45, open;
+    built and harness-proven on 2026-12-10, nothing of it merged or live.** A third
+    ValidatingAdmissionPolicy, `control-plane-applier-publish`, refuses the applier's create of a
+    publishing `Workload`, or its change of `spec.publish`, when the `RailwayPublishTarget` it
+    names exists and does not list the Workload's namespace or variable. It is early feedback, a
+    second layer over the Composition's check, which remains the enforcing layer. By the owner's
+    decision at the review (2026-12-10), a policy that does not apply no longer withholds the
+    applier's RBAC: the supervisor applies it best effort, with a `WARNING` and a note on the
+    banner's `one door:` line when it fails. Native harness 390 PASS, 0 FAIL, 2 SKIP after the
+    review fix round (348 before the branch). See [The applier](platform/applier.md) and the
+    2026-12-10 report,
+    [Session 3](reports/2026-12-10.md#session-3-2026-12-10-the-applier-publish-allowlist) and
+    [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
+  - **The development pipeline's guard (not part of the plane): shipped on 2026-12-10 as
+    `208f288` (PR #44).** Each agent's list of Bash commands is enforced by a hook, with its own
+    tests and an `agent-guard` CI job. The record is in
+    [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
   - **Step 3, plan/apply: prerequisites found in the review of step 2.**
     - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
       dedicated namespace such as `control-plane-state`; not `default` or another system namespace;
