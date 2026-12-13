@@ -146,6 +146,12 @@ spec:
             # endpoint that answers 403 to everything except /healthz.
             - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.trustedProxies)"
               message: "spec.openclaw.host requires spec.openclaw.trustedProxies (the Gateway refuses requests through an ingress controller it does not trust); list the ingress controller's pod addresses or the cluster's pod range, or leave host unset"
+            # The context bundle's token has a Secret of its own: every key of
+            # spec.hermes.secretRef becomes an environment variable of the agent
+            # container, so naming the same Secret twice would hand the agent
+            # the token that only the init container may hold.
+            - rule: "!has(self.hermes) || !has(self.hermes.contextBundle) || self.hermes.contextBundle.secretRef.name != self.hermes.secretRef.name"
+              message: "spec.hermes.contextBundle.secretRef.name must differ from spec.hermes.secretRef.name (every key of the env Secret reaches the agent's environment, and the bundle token must reach only the init container); put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own"
             properties:
               clusterRef:
                 type: object
@@ -231,6 +237,52 @@ spec:
                         maxLength: 253
                     required:
                     - name
+                  contextBundle:
+                    type: object
+                    description: >-
+                      Optional: fetch the agent's identity files from a context bundle served
+                      over HTTPS (url) with a bearer token (secretRef). When set, an init container of the same
+                      image fetches SOUL.md, soul.md, system_prompt.md and doctrine.md from the
+                      bundle before the agent starts, and writes SOUL.md to /opt/data and the
+                      other three to /opt/data/context. The files are fetched at pod start only.
+                      When a fetch fails, the files already on the volume are kept and the agent
+                      starts; on a first boot there is nothing to keep and the pod retries.
+                    properties:
+                      url:
+                        type: string
+                        description: >-
+                          Base URL of the bundle. The init container requests <url>/SOUL.md,
+                          <url>/soul.md, <url>/system_prompt.md and <url>/doctrine.md. Not a
+                          secret: it is a plain field, checked here and visible in the rendered
+                          Deployment. https:// only, then a host written as in spec.hermes.host
+                          (lower-case DNS labels; an IPv4 address fits the same shape), an
+                          optional port and an optional path. No user info, query string,
+                          fragment or whitespace (and so no @, ? or # anywhere); a trailing slash
+                          is allowed and ignored.
+                        pattern: '^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$'
+                        maxLength: 2048
+                      secretRef:
+                        type: object
+                        description: >-
+                          A Secret in this namespace whose key HERMES_CONTEXT_BUNDLE_TOKEN is the
+                          bearer token of the bundle. Only that key is used: the init container
+                          reads it by name, and no other key of the Secret reaches a container.
+                          The token reaches only the init container, never the agent container,
+                          so this must not be the Secret of spec.hermes.secretRef (a CEL rule).
+                          provider-kubernetes copies the Secret's data into the target cluster at
+                          reconcile time, as the Secret <name>-context; the Composition never
+                          sees it. The Secret carries a finalizer while the Workload exists.
+                        properties:
+                          name:
+                            type: string
+                            description: Name of the Secret.
+                            pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                            maxLength: 253
+                        required:
+                        - name
+                    required:
+                    - url
+                    - secretRef
                   host:
                     type: string
                     description: >-
