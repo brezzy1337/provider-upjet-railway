@@ -13,7 +13,15 @@ etcd, the database behind the API server, keeps its data on the service's one Ra
 under [the state root](../architecture/control-plane.md#the-state-root), next to the plane's
 certificates. Each `KubernetesCluster`, `Workload` and Railway object is one Kubernetes object
 there, and that object is both the desired state (`spec`) and the record of what exists (`status`
-and the external name). `Secret` objects are encrypted at rest; everything else in etcd is not.
+and the external name).
+
+What the API server stores there is encrypted at rest with one key the owner supplies. Until
+2026-12-13 only `Secret` objects were encrypted; a change built that day covers custom resources
+and every other resource type as well, all but Events and Leases, which are short-lived. That
+change is on a branch, not merged and not deployed, so the plane on Railway still has the earlier
+coverage. An existing plane brings its stored objects under the new coverage by itself, on its
+first boot with the new image
+([Encryption at rest and key rotation](../getting-started/deploy-to-railway.md#encryption-at-rest-and-key-rotation)).
 
 There is no state file you keep or back up and no Git repository the plane syncs from. The owner
 decided on 2026-12-09 that the plane acts like Terraform inside Railway, with etcd on the volume
@@ -126,7 +134,7 @@ runbook has the banner states, the switch and the repairs:
 
 ## What is built and what is planned
 
-As of 2026-12-10, of the order the owner set (identity, one door, plan/apply, the UI):
+As of 2026-12-13, of the order the owner set (identity, one door, plan/apply, the UI):
 
 - **Built, merged and deployed to Railway:** the dashboard generator's read-only identity
   (PR #42), the one door with the applier and its guard (PR #43), and the publish allowlist check
@@ -142,6 +150,9 @@ As of 2026-12-10, of the order the owner set (identity, one door, plan/apply, th
   `RailwayPublishTarget` existed on that plane on 2026-12-10 and nothing has been published.
 - **Backup:** Railway's volume backup schedule is on since 2026-12-10 (owner-reported). A copy
   outside Railway and a proven restore are not built.
+- **Built on a branch on 2026-12-13, not merged or deployed:** encryption at rest for every
+  resource type, where only Secrets were covered before. Run by hand on the native harness only
+  ([2026-12-13 report](../reports/2026-12-13.md)).
 - **Planned, not built:** a `plan`/`apply` command over manifest files, the off-volume snapshot
   backup that goes with it, and the new dashboard UI.
 

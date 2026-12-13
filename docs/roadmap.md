@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-10._
+_Last updated 2026-12-13._
 
 ## End goal
 
@@ -402,6 +402,23 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     `208f288` (PR #44).** Each agent's list of Bash commands is enforced by a hook, with its own
     tests and an `agent-guard` CI job. The record is in
     [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
+  - **Encryption at rest for every resource type: built on 2026-12-13 on the branch
+    `fix/encrypt-provider-objects`; done on the branch, pending merge and deploy; run by hand on
+    the native harness only.** Until this change only Secrets were encrypted at rest; custom
+    resources and every other type are now covered as well, all but `events` and
+    `leases.coordination.k8s.io`. A second stamp in the state root, `ENCRYPTION_SCOPE`, records
+    the coverage, and an existing deployment rewrites its stored objects by itself on its first
+    boot with the new image; a key rotation now re-encrypts every object, not only Secrets. On
+    the harness: a fresh state root, 184 objects across 54 resource types in 8 s; an installed
+    plane, on a rotation, 479 objects across 258 resource types in 43 s; a scan of etcd after
+    each found every value under the current key except Events, Leases and two bookkeeping
+    prefixes of the API server. Not run: Railway, a plane with webhooks enabled, the restore of a
+    snapshot taken before the upgrade. Once a state root is rewritten, an image from before the
+    change cannot read it. See
+    [Secrets, audit and credential lifetimes](architecture/control-plane.md#secrets-audit-and-credential-lifetimes),
+    the runbook
+    [Encryption at rest and key rotation](getting-started/deploy-to-railway.md#encryption-at-rest-and-key-rotation)
+    and the [2026-12-13 report](reports/2026-12-13.md).
   - **Step 3, plan/apply: prerequisites found in the review of step 2.**
     - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
       dedicated namespace such as `control-plane-state`; not `default` or another system namespace;

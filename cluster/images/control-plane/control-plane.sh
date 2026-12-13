@@ -100,10 +100,11 @@ CONTROL_PLANE_STAY_ROOT="${CONTROL_PLANE_STAY_ROOT:-false}"
 # Force the recursive chown even when no mismatched file is found.
 CONTROL_PLANE_FORCE_CHOWN="${CONTROL_PLANE_FORCE_CHOWN:-false}"
 
-# ---- B3: secrets at rest, audit, credential lifetimes ------------------------
+# ---- B3: encryption at rest, audit, credential lifetimes ---------------------
 # Rationale and behaviour: docs/architecture/control-plane.md, "Secrets, audit
 # and credential lifetimes". Only what each variable does is noted here.
-# Secretbox key for Secrets in etcd (32 random bytes, base64; openssl rand -base64 32).
+# Secretbox key for everything the API server stores in etcd, every resource
+# type (32 random bytes, base64; openssl rand -base64 32). See prepare_encryption.
 CONTROL_PLANE_ENCRYPTION_KEY="${CONTROL_PLANE_ENCRYPTION_KEY:-}"
 # The key the data is currently under, when rotating to CONTROL_PLANE_ENCRYPTION_KEY.
 CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS="${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS:-}"
@@ -752,7 +753,7 @@ apply_railway_defaults() {
 # before etcd or the API server get a chance to corrupt it.
 # ------------------------------------------------------------------------------
 # stamp_read FILE -> contents or ""; stamp_write FILE VALUE: atomic. Used by the
-# VERSION and ENCRYPTION stamps in the state root.
+# VERSION, ENCRYPTION and ENCRYPTION_SCOPE stamps in the state root.
 stamp_read()  { [ -f "$1" ] && cat "$1" || true; }
 stamp_write() { printf '%s' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 
@@ -1487,9 +1488,28 @@ start_etcd() {
 }
 
 # ------------------------------------------------------------------------------
-# Step 1b: secrets at rest and audit policy (B3)
+# Step 1b: encryption at rest and audit policy (B3)
 #
 # Files under CONTROL_PLANE_RUN_DIR, written each boot. See docs/architecture/control-plane.md.
+#
+# Every resource type the API server stores is encrypted at rest with one
+# secretbox key: the built-in types and every custom resource, including the
+# kinds of a provider or an XRD added later (the wildcard '*.*' in the
+# EncryptionConfiguration covers them without a list to keep). The types in
+# ENCRYPTION_EXEMPT are the exception: short-lived and rewritten constantly,
+# they are stored as they are.
+#
+# Two stamps in the state root say what the data in etcd is under, and both
+# move only after a complete, successful rewrite (finish_encryption):
+#   ENCRYPTION        the fingerprint of the key every object was last
+#                     rewritten under;
+#   ENCRYPTION_SCOPE  the coverage it was last rewritten under
+#                     (ENCRYPTION_SCOPE, below).
+# A boot rewrites every stored object when either stamp is missing or differs
+# from what this boot runs with: a new state root, a key rotation
+# (CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS), or a state root last rewritten under
+# a narrower coverage. The last case needs nothing from the operator: the key
+# is the same, the objects are read as stored and written back encrypted.
 # ------------------------------------------------------------------------------
 key_fp() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 # Exactly the base64 of 32 bytes: 43 base64 characters and one '=' pad. Anything
@@ -1502,8 +1522,34 @@ key_ok() {
 
 ENCRYPTION_CONFIG="${CONTROL_PLANE_RUN_DIR}/encryption-config.yaml"
 ENCRYPTION_STAMP="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION"
+ENCRYPTION_SCOPE_STAMP="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION_SCOPE"
+# The name of the coverage this script configures: every resource type but
+# ENCRYPTION_EXEMPT. Change the name whenever the coverage changes (a type
+# leaves ENCRYPTION_EXEMPT, say), so that the next boot of every existing
+# state root rewrites its objects under the new coverage.
+ENCRYPTION_SCOPE="all-v1"
+# Stored as they are, space separated, in the form the EncryptionConfiguration
+# takes (resource, or resource.group): Events and Leases are short-lived and
+# rewritten constantly. Events are named once: both API groups that serve them
+# store them as the core "events", and kube-apiserver refuses a configuration
+# that names the events.k8s.io group.
+ENCRYPTION_EXEMPT="events leases.coordination.k8s.io"
+# Resource types per kubectl call that names the objects to rewrite
+# (encryption_rewrite_batch), and objects rewritten at a time
+# (encryption_rewrite_listed): 4 requests at once is a load the API server
+# does not notice, and enough to keep the rewrite of a few hundred objects
+# well inside a boot.
+ENCRYPTION_REWRITE_BATCH=20
+ENCRYPTION_REWRITE_PARALLEL=4
 ENCRYPTION_REWRAP=false
+# true when this boot is a key rotation and nothing else asks for a rewrite:
+# the one case in which swapping the two keys back boots without a rewrite
+# (finish_encryption says so when the rewrite fails).
+ENCRYPTION_SWAP_UNBLOCKS=false
 ENCRYPTION_FP=""
+# Counters of one rewrite (finish_encryption and its helpers).
+ENCRYPTION_OBJECTS=0
+ENCRYPTION_FAILED=0
 
 prepare_encryption() {
   local key prev keyfile="${CONTROL_PLANE_PKI_DIR}/encryption.key"
@@ -1520,9 +1566,9 @@ prepare_encryption() {
     else
       key="$(openssl rand -base64 32)"
       printf '%s' "${key}" > "${keyfile}"; chmod 600 "${keyfile}"
-      log "generated a secrets encryption key at ${keyfile}"
+      log "generated an encryption key at ${keyfile}"
     fi
-    log "WARNING: the secrets encryption key lives at ${keyfile}, on the same volume as the data it protects; pass CONTROL_PLANE_ENCRYPTION_KEY from a secret store for a real deployment"
+    log "WARNING: the encryption key lives at ${keyfile}, on the same volume as the data it protects; pass CONTROL_PLANE_ENCRYPTION_KEY from a secret store for a real deployment"
   fi
   key_ok "${key}" || fail "CONTROL_PLANE_ENCRYPTION_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)"
   [ -z "${prev}" ] || key_ok "${prev}" || fail "CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS must be exactly the base64 of 32 random bytes"
@@ -1530,50 +1576,395 @@ prepare_encryption() {
 
   ENCRYPTION_FP="$(key_fp "${key}")"
   local prev_fp=""; [ -z "${prev}" ] || prev_fp="$(key_fp "${prev}")"
-  local stored; stored="$(stamp_read "${ENCRYPTION_STAMP}")"
+  local stored scope
+  stored="$(stamp_read "${ENCRYPTION_STAMP}")"
+  scope="$(stamp_read "${ENCRYPTION_SCOPE_STAMP}")"
   if [ -z "${stored}" ]; then
-    ENCRYPTION_REWRAP=true   # first boot with encryption: rewrite any plaintext Secrets
+    ENCRYPTION_REWRAP=true   # first boot with encryption: rewrite whatever is stored
   elif [ "${stored}" != "${ENCRYPTION_FP}" ]; then
     if [ -n "${prev}" ] && [ "${prev_fp}" = "${stored}" ]; then
-      log "rotating the secrets encryption key (${stored} -> ${ENCRYPTION_FP}); Secrets are re-encrypted once the API server is up"
+      log "rotating the encryption key (${stored} -> ${ENCRYPTION_FP}); every stored object is re-encrypted once the API server is up"
       ENCRYPTION_REWRAP=true
+      [ "${scope}" != "${ENCRYPTION_SCOPE}" ] || ENCRYPTION_SWAP_UNBLOCKS=true
     else
-      fail "Secrets in etcd were encrypted with key ${stored}, but CONTROL_PLANE_ENCRYPTION_KEY has fingerprint ${ENCRYPTION_FP}. Restore the right key, or pass the old one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS to rotate"
+      fail "The data in etcd was encrypted with key ${stored}, but CONTROL_PLANE_ENCRYPTION_KEY has fingerprint ${ENCRYPTION_FP}. Restore the right key, or pass the old one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS to rotate"
     fi
+  elif [ "${scope}" != "${ENCRYPTION_SCOPE}" ]; then
+    # Same key, but the state root was last rewritten under another coverage
+    # (or before coverage was recorded): one rewrite brings every stored
+    # object under this one. The recorded value is not printed: it is a file
+    # on the volume, not something this boot wrote.
+    log "encryption at rest: this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE} yet; every stored object is rewritten under key ${ENCRYPTION_FP} once the API server is up"
+    ENCRYPTION_REWRAP=true
   fi
 
+  # Two entries, and their order matters: kube-apiserver uses the first entry
+  # that names a resource, so the exempt types are listed before the wildcard
+  # (a type listed after a wildcard that covers it is refused as masked).
+  # Under the wildcard: the current key first (every write uses it), the
+  # previous key when rotating (reading only), then identity, so an object
+  # that was stored before it was covered stays readable until it is rewritten.
+  local exempt
   {
-    printf 'apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources: [secrets]\n    providers:\n      - secretbox:\n          keys:\n'
+    printf 'apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources:\n'
+    for exempt in ${ENCRYPTION_EXEMPT}; do printf '      - %s\n' "${exempt}"; done
+    printf '    providers:\n      - identity: {}\n'
+    printf "  - resources:\n      - '*.*'\n    providers:\n      - secretbox:\n          keys:\n"
     printf '            - name: key-%s\n              secret: %s\n' "${ENCRYPTION_FP}" "${key}"
     [ -z "${prev}" ] || printf '            - name: key-%s\n              secret: %s\n' "${prev_fp}" "${prev}"
     printf '      - identity: {}\n'
   } > "${ENCRYPTION_CONFIG}"
   chmod 600 "${ENCRYPTION_CONFIG}"
-  log "secrets encryption at rest: secretbox, key ${ENCRYPTION_FP}${prev_fp:+ (+ previous ${prev_fp} for reading)}"
+  log "encryption at rest: every resource type (all but ${ENCRYPTION_EXEMPT// /, }), secretbox, key ${ENCRYPTION_FP}${prev_fp:+ (+ previous ${prev_fp} for reading)}"
 }
 
-# After the API server is ready: rewrite every Secret so it is stored under the
-# current key (covers first enablement and rotation), then move the stamp.
+# ---- the rewrite (finish_encryption and its helpers) -------------------------
+# How one object is rewritten: GET it from the API server and PUT the bytes
+# that came back to the same path, one curl piped into the other. Nothing
+# stands between the two: no client decodes the object, so no annotation, no
+# field and no field ownership is added, changed or removed, and the object
+# after the rewrite is the object before it (only its resourceVersion moves
+# when the API server stores it again). The PUT carries the resourceVersion
+# that was read, so a writer in between gives a 409, and that writer's write
+# is already under the current key.
+#
+# Why an unchanged PUT is enough: kube-apiserver skips the storage write of
+# an update whose content is unchanged only when what etcd holds was written
+# with the first provider and key of the EncryptionConfiguration. Anything
+# else it stores again, with the first provider and key; that is exactly the
+# set of objects a rewrite is for, and an object already under the current
+# key costs a read and no write.
+#
+# curl, not kubectl, for the per-object pair: it passes bytes through, it
+# reports the HTTP status the decisions below are taken on, and a few hundred
+# objects cost a few hundred short processes. It authenticates as the
+# supervisor does everywhere else (the admin-internal certificate, by file).
+#
+# What is never printed, logged, written to a file or put on a command line:
+# an object's body (it only ever crosses the pipe), and the API server's
+# answer to a refused write (a validation message may quote field values;
+# every response body goes to /dev/null). A failure is logged as "type
+# namespace/name" and nothing more; with the audit log on, the API server's
+# answer to each refused write is in it, at Metadata level, without a body.
+
+# encryption_api CURL-ARGS...: one request to the API server on loopback as
+# control-plane-internal. Quiet: curl's own diagnostics are dropped, callers
+# decide on the HTTP status (-w) or the exit status (-f). -g: a path is taken
+# literally, never as a curl glob.
+encryption_api() {
+  curl -s -g --noproxy '*' --max-time 120 \
+    --cacert "${CONTROL_PLANE_PKI_DIR}/ca.crt" \
+    --cert "${CONTROL_PLANE_PKI_DIR}/admin-internal.crt" \
+    --key "${CONTROL_PLANE_PKI_DIR}/admin-internal.key" \
+    "$@" 2>/dev/null
+}
+
+# encryption_segment VALUE: VALUE as one URL path segment, left in
+# ENCRYPTION_SEGMENT. Nearly every name passes through as it is; any other
+# printable ASCII character is percent-encoded. Returns 1 for an empty value
+# or one that holds anything else (a control character, a non-ASCII
+# character): a path built from a guess could answer 404 for an object that
+# exists, and a 404 is read as "gone", so such a name is refused instead.
+ENCRYPTION_SEGMENT=""
+# Spelled out, not as ranges: a range can take in other letters under some
+# locales, and those must reach the check below, not pass as they are.
+ENCRYPTION_SEGMENT_PLAIN='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~:-'
+encryption_segment() {
+  local s="$1" out="" c v i
+  ENCRYPTION_SEGMENT=""
+  [ -n "${s}" ] || return 1
+  if [[ "${s}" != *[!${ENCRYPTION_SEGMENT_PLAIN}]* ]]; then ENCRYPTION_SEGMENT="${s}"; return 0; fi
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:i:1}"
+    case "${c}" in
+      [${ENCRYPTION_SEGMENT_PLAIN}]) out+="${c}" ;;
+      *)
+        printf -v v '%d' "'${c}" 2>/dev/null || return 1
+        if [ "${v}" -lt 32 ] || [ "${v}" -gt 126 ]; then return 1; fi
+        printf -v c '%%%02X' "${v}"; out+="${c}" ;;
+    esac
+  done
+  ENCRYPTION_SEGMENT="${out}"
+}
+
+# encryption_rewrite_object PATH (the object's own API path): 0 when the
+# object is stored under the current key or is gone, 1 after 3 attempts.
+#   * the PUT answered 2xx: written back;
+#   * otherwise the object is read once more, status only. 404: deleted
+#     meanwhile, nothing left to rewrite. Still there after a 409: another
+#     writer stored it after our read, under the current key, so it is done;
+#   * anything else (a refusal, an API server that does not answer, a read
+#     that failed, in which case the PUT had no body and was refused): the
+#     next attempt, 1 s later.
+# The GET runs with -f, so an error answer is never piped into the PUT.
+encryption_rewrite_object() {
+  local url="https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}$1" attempt put seen
+  for attempt in 1 2 3; do
+    put="$(encryption_api -f "${url}" \
+             | encryption_api -X PUT -H 'Content-Type: application/json' -H 'Expect:' \
+                 --data-binary @- -o /dev/null -w '%{http_code}' "${url}")" || true
+    case "${put}" in 2??) return 0 ;; esac
+    seen="$(encryption_api -o /dev/null -w '%{http_code}' "${url}")" || true
+    case "${seen}" in
+      404) return 0 ;;
+      200) [ "${put}" != "409" ] || return 0 ;;
+    esac
+    if [ "${attempt}" -lt 3 ]; then sleep 1; fi
+  done
+  return 1
+}
+
+# encryption_rewrite_listed LISTING: rewrite every object named in LISTING,
+# one "apiVersion kind namespace/name" line each (/name when cluster-scoped),
+# as encryption_rewrite_batch reads them. Names only: no body is in it.
+#
+# The path of an object comes from ENCRYPTION_API_PATH, the collection path
+# of each enumerated type keyed by "apiVersion kind" (finish_encryption fills
+# it, with ENCRYPTION_API_TYPE for the name used in the log). A line whose
+# apiVersion and kind are not in it, or whose name cannot be put in a path
+# (encryption_segment), counts as a failure: an object is never skipped
+# quietly.
+#
+# Objects are rewritten ENCRYPTION_REWRITE_PARALLEL at a time, as plain
+# background jobs of this shell that are all waited for before the next
+# group starts, so no more than that many requests are open at once and
+# every result is collected by pid. Each job touches one object and nothing
+# else; the counters are updated here, in the parent.
+encryption_rewrite_listed() {
+  local line av rest kind ref key base tname ns name path i j n
+  local -a paths=() labels=() pids=()
+  # Read by line, not split on blanks: a name is one line whatever it holds.
+  while IFS= read -r line <&3; do
+    [ -n "${line}" ] || continue
+    av="${line%% *}"; rest="${line#* }"; kind="${rest%% *}"; ref="${rest#* }"
+    ns="${ref%%/*}"; name="${ref#*/}"
+    key="${av} ${kind}"
+    base="${ENCRYPTION_API_PATH[${key}]:-}"
+    tname="${ENCRYPTION_API_TYPE[${key}]:-}"
+    if [ -z "${base}" ] || [ -z "${tname}" ]; then
+      ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
+      log "WARNING: encryption at rest: an object was listed whose apiVersion and kind match none of the enumerated resource types; it was not rewritten"
+      continue
+    fi
+    path="${base%/*}"
+    if [ -n "${ns}" ]; then
+      if ! encryption_segment "${ns}"; then
+        ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
+        log "WARNING: encryption at rest: an object of ${tname} is in a namespace whose name cannot be put in an API path; it was not rewritten"
+        continue
+      fi
+      path+="/namespaces/${ENCRYPTION_SEGMENT}"
+    fi
+    if ! encryption_segment "${name}"; then
+      ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
+      log "WARNING: encryption at rest: an object of ${tname} has a name that cannot be put in an API path (empty, or not printable ASCII); it was not rewritten"
+      continue
+    fi
+    path+="/${base##*/}/${ENCRYPTION_SEGMENT}"
+    paths+=("${path}"); labels+=("${tname} ${ref#/}")
+  done 3<<< "$1"
+
+  n="${#paths[@]}"; i=0
+  while [ "${i}" -lt "${n}" ]; do
+    pids=()
+    for (( j=i; j<n && j<i+ENCRYPTION_REWRITE_PARALLEL; j++ )); do
+      encryption_rewrite_object "${paths[$j]}" &
+      pids+=("$!")
+    done
+    for (( j=0; j<${#pids[@]}; j++ )); do
+      if wait "${pids[$j]}"; then
+        ENCRYPTION_OBJECTS=$((ENCRYPTION_OBJECTS+1))
+      else
+        ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
+        log "WARNING: encryption at rest: could not rewrite ${labels[$((i+j))]} after 3 attempts"
+      fi
+    done
+    i=$((i+ENCRYPTION_REWRITE_PARALLEL))
+  done
+  return 0
+}
+
+# encryption_rewrite_batch TYPE[,TYPE...]: rewrite every object of the listed
+# types. kubectl is used for the one thing it is good at here, and only that:
+# one call names every object of the whole batch (apiVersion, kind, namespace
+# and name; kubectl prints nothing else of them), so a plane with a few
+# hundred types, most of them empty, costs a call per batch and not per type.
+# The objects themselves never pass through kubectl: each is rewritten by
+# encryption_rewrite_listed, and counted only on its own result.
+#
+# A list that fails is retried type by type, so one type that cannot be
+# listed is named and the others of its batch still go through. A single type
+# whose list fails counts as one failure (a wrong key on data no stamp
+# describes shows up here, as a decryption error); an empty list is a valid
+# result.
+encryption_rewrite_batch() {
+  local batch="$1" listing type
+  if listing="$(kc get "${batch}" -A --request-timeout=120s -o jsonpath='{range .items[*]}{.apiVersion}{" "}{.kind}{" "}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null)"; then
+    [ -z "${listing}" ] || encryption_rewrite_listed "${listing}"
+    return 0
+  fi
+  case "${batch}" in
+    *,*) for type in ${batch//,/ }; do encryption_rewrite_batch "${type}"; done ;;
+    *)
+      ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
+      log "WARNING: encryption at rest: could not list ${batch} to rewrite its objects" ;;
+  esac
+  return 0
+}
+
+# encryption_types: print, one per line, every resource type whose objects the
+# rewrite must cover, Secrets excepted (finish_encryption takes them first),
+# as "type apiVersion kind plural": type is the name kubectl takes
+# (plural.group, or the bare plural in the core group), apiVersion the
+# group's preferred version, the one kubectl lists the type in, and with
+# kind what an object's path is found by. Any served version will do for the
+# rewrite: whichever version a write arrives in, the API server stores the
+# object in the type's storage version.
+# The source is the API server's own discovery: the types that can be listed,
+# read and updated. That filter drops what is never stored (the review and
+# binding kinds take create only, componentstatuses cannot be updated) and
+# keeps every stored type, since every stored type is served with all three
+# verbs. Subresources are not listed and need no pass: status and scale live
+# in their parent object. Left out here: ENCRYPTION_EXEMPT, and
+# events.events.k8s.io, the second name of the exempt core events.
+#
+# Completeness is checked, not assumed: every established CRD must appear in
+# that list, or its objects would be skipped and the stamps moved over them.
+# Discovery can trail the API server's readiness by a moment, so both reads
+# are retried for about 30 s. Returns 1, with a WARNING that says which half
+# failed, when the list cannot be trusted; the caller fails the boot.
+encryption_types() {
+  local listed="" crds="" missing="" attempt type av kind plural
+  for attempt in $(seq 1 10); do
+    missing=""
+    # The table, without its header: NAME [SHORTNAMES] APIVERSION NAMESPACED
+    # KIND. SHORTNAMES may be empty, so the columns are taken from the right;
+    # a row that does not end "... <apiVersion> true|false <kind>" makes the
+    # whole read fail (awk exits 1) instead of dropping a type.
+    if listed="$(set -o pipefail
+                 kc api-resources --verbs=list,get,update --no-headers --request-timeout=30s 2>/dev/null \
+                   | awk 'NF >= 4 && ($(NF-1) == "true" || $(NF-1) == "false") {
+                            av = $(NF-2); g = ""
+                            if (index(av, "/")) { g = av; sub(/\/.*$/, "", g) }
+                            print (g == "" ? $1 : $1 "." g), av, $NF, $1
+                            next
+                          }
+                          { bad = 1 }
+                          END { exit bad }')" && [ -n "${listed}" ] \
+       && crds="$(kc get crd --request-timeout=60s -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{$n := .metadata.name}}{{range .status.conditions}}{{if and (eq .type "Established") (eq .status "True")}}{{$n}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}' 2>/dev/null)"; then
+      missing="$(printf '%s\n' "${crds}" | sed '/^$/d' | grep -vxF -f <(printf '%s\n' "${listed}" | cut -d' ' -f1) | tr '\n' ' ' || true)"
+      if [ -z "${missing}" ]; then
+        while IFS=' ' read -r type av kind plural <&3; do
+          [ -n "${type}" ] || continue
+          # These become kubectl arguments, part of a comma list and of a URL
+          # path.
+          if ! [[ "${type}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+             || ! [[ "${av}" =~ ^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[a-z0-9]+$ ]] \
+             || ! [[ "${kind}" =~ ^[A-Za-z][A-Za-z0-9]*$ ]] \
+             || ! [[ "${plural}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            log "WARNING: encryption at rest: the API server lists a resource type whose name, version or kind is not a plain one; not rewriting on a list that cannot be trusted"
+            return 1
+          fi
+          case " ${ENCRYPTION_EXEMPT} events.events.k8s.io secrets " in *" ${type} "*) continue ;; esac
+          printf '%s %s %s %s\n' "${type}" "${av}" "${kind}" "${plural}"
+        done 3<<< "${listed}"
+        return 0
+      fi
+    else
+      listed=""
+    fi
+    if [ "${attempt}" -lt 10 ]; then sleep 3; fi
+  done
+  if [ -z "${listed}" ]; then
+    log "WARNING: encryption at rest: could not read the API server's resource types (kubectl api-resources) or its CRDs after 10 attempts"
+  else
+    log "WARNING: encryption at rest: the API server's discovery still does not list these established CRD(s) after 10 attempts: ${missing}"
+  fi
+  return 1
+}
+
+# After the API server is ready, when prepare_encryption asked for it (a new
+# state root, a key rotation, or a state root not yet rewritten under this
+# coverage): rewrite every stored object of every encrypted type, then move
+# both stamps.
+#
+# Order: Secrets first, alone, so a run that stops half-way has already
+# brought the most sensitive type under the current key; and a wrong key on
+# data no stamp describes fails here, on the first list, before anything else
+# is tried. Then every other type, ENCRYPTION_REWRITE_BATCH at a time.
+#
+# Why here, before any controller: nothing else is writing, so no 409s; the
+# CRDs of an earlier boot are served (the API server reads them from etcd),
+# their controllers are not needed for a write that changes nothing; and the
+# supervisor's identity (control-plane-internal) is admitted by all three
+# admission policies in CONTROL_PLANE_MANIFESTS_DIR (two match the applier
+# group only, the one door names this identity).
+#
+# Any failure fails the boot with both stamps where they were, so the next
+# boot runs the whole rewrite again; what the failed run already rewrote
+# costs the next one a read and no write.
+#
+# What a rewrite does not reach, by design of etcd and of this plane: earlier
+# revisions of an object stay in etcd until its next compaction (the API
+# server compacts every 5 minutes) and their pages until a defrag; the
+# snapshots under CONTROL_PLANE_STATE_DIR/snapshots taken before the rewrite
+# hold the data as it was then, until the maintenance pass rotates them out;
+# and the API server's own bookkeeping keys that have no REST API (its address
+# lease, the allocation maps) are written back by the API server itself, not
+# from here.
 finish_encryption() {
   [ "${ENCRYPTION_REWRAP}" = "true" ] || return 0
-  # A failed list must fail the boot (a wrong key on unstamped data shows up
-  # here as decryption errors); an empty list is a valid result.
-  local names; names="$(kc get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}')" \
-    || fail "could not list Secrets to re-encrypt them; not moving the encryption stamp"
-  local n=0 failed=0 ns name attempt
-  for ref in ${names}; do
-    ns="${ref%%/*}"; name="${ref#*/}"; n=$((n+1))
-    for attempt in 1 2 3; do
-      # get-then-replace per object: a 409 means something rewrote it after our
-      # read, and every new write is already under the current key.
-      if kc -n "${ns}" get secret "${name}" -o json 2>/dev/null | kc replace -f - >/dev/null 2>&1; then break; fi
-      kc -n "${ns}" get secret "${name}" >/dev/null 2>&1 || break   # deleted meanwhile: fine
-      [ "${attempt}" -lt 3 ] && sleep 1 || { failed=$((failed+1)); log "WARNING: could not re-encrypt ${ref} after 3 attempts"; }
-    done
+  # ntypes starts at 1: Secrets, taken first, are not in encryption_types.
+  local started types type av kind plural ntypes=1 retry_note
+  local -a batch=()
+  # The collection path and the type name of every enumerated type, keyed by
+  # "apiVersion kind"; read by encryption_rewrite_listed (same shell, so it
+  # sees these locals).
+  local -A ENCRYPTION_API_PATH=() ENCRYPTION_API_TYPE=()
+  started="$(date +%s)"
+  ENCRYPTION_OBJECTS=0; ENCRYPTION_FAILED=0
+  # The same sentences close every failure below: what state the stamps are
+  # in, and the way to a running plane meanwhile when there is a safe one.
+  # There is one for a rotation: with the two keys swapped the stamp matches
+  # the key again, so that boot asks for no rewrite, writes under the old key
+  # and still reads what this run already stored under the new one. There is
+  # none otherwise: the rewrite has to complete.
+  retry_note="Neither encryption stamp was moved, so the next boot runs the whole rewrite again."
+  if [ "${ENCRYPTION_SWAP_UNBLOCKS}" = "true" ]; then
+    retry_note="${retry_note} To get a running plane before the cause is removed, swap the two keys and redeploy: the old key as CONTROL_PLANE_ENCRYPTION_KEY, the new one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS. That boot does not rewrite and reads objects under either key; remove the cause there, then swap the keys back to finish the rotation. Keep both keys set until a boot completes it"
+  else
+    retry_note="${retry_note} No setting skips the rewrite: the boot completes once the API server lists every type and accepts every object written back unchanged, so the cause named above has to be removed; keep CONTROL_PLANE_ENCRYPTION_KEY as it is (and CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, when set)"
+  fi
+
+  ENCRYPTION_API_PATH["v1 Secret"]="/api/v1/secrets"; ENCRYPTION_API_TYPE["v1 Secret"]="secrets"
+  encryption_rewrite_batch secrets
+  [ "${ENCRYPTION_FAILED}" -eq 0 ] \
+    || fail "encryption at rest: ${ENCRYPTION_FAILED} failure(s) while listing or rewriting Secrets under key ${ENCRYPTION_FP} (each is a WARNING above; ${ENCRYPTION_OBJECTS} rewritten); no other resource type was attempted. If no Secret can be listed, CONTROL_PLANE_ENCRYPTION_KEY is not the key the data in etcd is under: restore the right key. ${retry_note}"
+
+  types="$(encryption_types)" \
+    || fail "encryption at rest: could not establish the list of resource types to rewrite (see the WARNING above). ${retry_note}"
+  while IFS=' ' read -r type av kind plural <&3; do
+    [ -n "${type}" ] || continue
+    case "${av}" in
+      */*) ENCRYPTION_API_PATH["${av} ${kind}"]="/apis/${av}/${plural}" ;;
+      *)   ENCRYPTION_API_PATH["${av} ${kind}"]="/api/${av}/${plural}" ;;
+    esac
+    ENCRYPTION_API_TYPE["${av} ${kind}"]="${type}"
+    batch+=("${type}"); ntypes=$((ntypes+1))
+  done 3<<< "${types}"
+  # Every path is known before the first batch: a batch lists by type name,
+  # and the objects it names are looked up by apiVersion and kind.
+  local from=0
+  while [ "${from}" -lt "${#batch[@]}" ]; do
+    encryption_rewrite_batch "$(IFS=,; printf '%s' "${batch[*]:${from}:${ENCRYPTION_REWRITE_BATCH}}")"
+    from=$((from+ENCRYPTION_REWRITE_BATCH))
   done
-  [ "${failed}" -eq 0 ] || fail "${failed} of ${n} Secret(s) could not be re-encrypted under key ${ENCRYPTION_FP}; the stamp stays at the previous key, keep CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS set and retry"
-  [ "${n}" -eq 0 ] || log "re-encrypted ${n} Secret(s) under key ${ENCRYPTION_FP}"
+
+  [ "${ENCRYPTION_FAILED}" -eq 0 ] \
+    || fail "encryption at rest: ${ENCRYPTION_FAILED} failure(s) while rewriting the stored objects under key ${ENCRYPTION_FP} (${ENCRYPTION_OBJECTS} object(s) rewritten across ${ntypes} resource type(s) in $(( $(date +%s) - started ))s; each failure is a WARNING above that names the type and the object, and with the audit log on, the API server's answer to each refused write is in ${CONTROL_PLANE_AUDIT_LOG_PATH}). ${retry_note}"
   stamp_write "${ENCRYPTION_STAMP}" "${ENCRYPTION_FP}"
+  stamp_write "${ENCRYPTION_SCOPE_STAMP}" "${ENCRYPTION_SCOPE}"
+  log "encryption at rest: rewrote ${ENCRYPTION_OBJECTS} object(s) across ${ntypes} resource type(s) under key ${ENCRYPTION_FP} in $(( $(date +%s) - started ))s, 0 failures; coverage ${ENCRYPTION_SCOPE} recorded"
 }
 
 AUDIT_POLICY="${CONTROL_PLANE_RUN_DIR}/audit-policy.yaml"
