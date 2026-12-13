@@ -110,6 +110,21 @@ CONTROL_PLANE_ENCRYPTION_KEY="${CONTROL_PLANE_ENCRYPTION_KEY:-}"
 CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS="${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS:-}"
 # true (the image): refuse to boot without CONTROL_PLANE_ENCRYPTION_KEY; false: generate one under pki/.
 CONTROL_PLANE_REQUIRE_EXTERNAL_KEY="${CONTROL_PLANE_REQUIRE_EXTERNAL_KEY:-false}"
+# The rewrite of every stored object that a boot runs when the state root asks
+# for one (finish_encryption). auto (the default): run it, and fail the boot
+# when it cannot complete. skip is the recovery switch for a rewrite that keeps
+# failing while the key is unchanged: that boot does not rewrite and records
+# nothing, so the plane comes up and the cause can be removed; unset it
+# afterwards and the next boot runs the rewrite. It is honoured only when the
+# recorded key is the current one: refused at boot on a key rotation, ignored
+# with a WARNING on a state root that has no key recorded (prepare_encryption).
+# Anything else is refused at boot: a typo must not silently skip a rewrite,
+# nor silently run one for someone trying to recover.
+CONTROL_PLANE_ENCRYPTION_REWRITE="${CONTROL_PLANE_ENCRYPTION_REWRITE:-auto}"
+case "${CONTROL_PLANE_ENCRYPTION_REWRITE}" in
+  auto|skip) ;;
+  *) printf '%s [control-plane] FATAL: CONTROL_PLANE_ENCRYPTION_REWRITE must be auto or skip (got "%s"); skip boots without the rewrite of the stored objects that the state root asks for\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${CONTROL_PLANE_ENCRYPTION_REWRITE}" >&2; "${SETTING_ABORT}" 1 ;;
+esac
 CONTROL_PLANE_AUDIT_ENABLED="${CONTROL_PLANE_AUDIT_ENABLED:-true}"
 # "-" sends the audit log to the API server's stdout (CONTROL_PLANE_LOG_DIR/kube-apiserver.log).
 CONTROL_PLANE_AUDIT_LOG_PATH="${CONTROL_PLANE_AUDIT_LOG_PATH:-${CONTROL_PLANE_LOG_DIR}/audit.log}"
@@ -492,6 +507,10 @@ shutdown() {
     pkill -TERM -P "${MAINT_PID}" 2>/dev/null || true
     kill -TERM "${MAINT_PID}" 2>/dev/null || true
   fi
+  # A rewrite in flight (finish_encryption): its background jobs are not
+  # components, so nothing below would stop them. No waiting, every failure
+  # ignored; the function exists only once the script has been read that far.
+  if declare -F encryption_jobs_stop >/dev/null 2>&1; then encryption_jobs_stop || true; fi
   for (( i=${#PIDS[@]}-1; i>=0; i-- )); do
     pid="${PIDS[$i]}"
     # A dashboard slot (step 12) gets one more thing than a component: once
@@ -1510,6 +1529,24 @@ start_etcd() {
 # (CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS), or a state root last rewritten under
 # a narrower coverage. The last case needs nothing from the operator: the key
 # is the same, the objects are read as stored and written back encrypted.
+#
+# A coverage recorded on the volume that this image does not know (neither
+# ENCRYPTION_SCOPE nor one of ENCRYPTION_SCOPE_EARLIER) stops the boot before
+# etcd starts: it was written by another image, and a rewrite across a
+# coverage this script cannot name would be a guess. A missing
+# ENCRYPTION_SCOPE file is not that case: it reads as "not recorded yet" and
+# the boot rewrites.
+#
+# CONTROL_PLANE_ENCRYPTION_REWRITE=skip is the recovery switch for a rewrite
+# that cannot complete. It is honoured in exactly one case, the key stamp
+# equal to the current key and only the coverage to record: nothing is
+# rewritten and neither stamp moves, so every later boot asks again until the
+# setting is removed. On a key rotation it is refused before etcd starts (the
+# stored objects would stay under the previous key; swapping the two keys is
+# the way to a boot that is not a rotation). With no key stamp at all it is
+# ignored with a WARNING and the rewrite runs: only a completed rewrite writes
+# the key stamp, and a state root that runs on without one has nothing for the
+# next boot to check its key against.
 # ------------------------------------------------------------------------------
 key_fp() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 # Exactly the base64 of 32 bytes: 43 base64 characters and one '=' pad. Anything
@@ -1526,8 +1563,16 @@ ENCRYPTION_SCOPE_STAMP="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION_SCOPE"
 # The name of the coverage this script configures: every resource type but
 # ENCRYPTION_EXEMPT. Change the name whenever the coverage changes (a type
 # leaves ENCRYPTION_EXEMPT, say), so that the next boot of every existing
-# state root rewrites its objects under the new coverage.
+# state root rewrites its objects under the new coverage, and add the old name
+# to ENCRYPTION_SCOPE_EARLIER in the same change.
 ENCRYPTION_SCOPE="all-v1"
+# The earlier coverage names, space separated, that this script can rewrite
+# from: every object stored under one of them is readable with the
+# EncryptionConfiguration written below. None yet: before all-v1 no coverage
+# was recorded, and a missing stamp needs no entry here. A recorded name that
+# is neither ENCRYPTION_SCOPE nor listed here stops the boot
+# (prepare_encryption).
+ENCRYPTION_SCOPE_EARLIER=""
 # Stored as they are, space separated, in the form the EncryptionConfiguration
 # takes (resource, or resource.group): Events and Leases are short-lived and
 # rewritten constantly. Events are named once: both API groups that serve them
@@ -1546,10 +1591,28 @@ ENCRYPTION_REWRAP=false
 # the one case in which swapping the two keys back boots without a rewrite
 # (finish_encryption says so when the rewrite fails).
 ENCRYPTION_SWAP_UNBLOCKS=false
+# Why this boot rewrites, set with ENCRYPTION_REWRAP: "new" (no key stamp: a
+# new state root, or one from before the stamp existed), "rotation" (the key
+# stamp is the previous key) or "coverage" (the key stamp is the current key
+# and only the coverage is not recorded). Empty when no rewrite is due.
+# finish_encryption picks its advice by it.
+ENCRYPTION_CAUSE=""
+# true when CONTROL_PLANE_ENCRYPTION_REWRITE=skip is honoured on this boot
+# (only ever with ENCRYPTION_CAUSE=coverage): finish_encryption then rewrites
+# nothing and moves neither stamp.
+ENCRYPTION_SKIP=false
+# true when the rewrite will record ENCRYPTION_SCOPE on a state root that
+# already holds data and has not recorded it: finish_encryption says once that
+# there is no way back from that without a backup.
+ENCRYPTION_SCOPE_NEW=false
 ENCRYPTION_FP=""
 # Counters of one rewrite (finish_encryption and its helpers).
 ENCRYPTION_OBJECTS=0
 ENCRYPTION_FAILED=0
+# The pids of the rewrite jobs in flight (encryption_rewrite_listed), at most
+# ENCRYPTION_REWRITE_PARALLEL; empty between two groups and outside a rewrite.
+# Read by encryption_jobs_stop, which shutdown calls.
+ENCRYPTION_JOBS=()
 
 prepare_encryption() {
   local key prev keyfile="${CONTROL_PLANE_PKI_DIR}/encryption.key"
@@ -1576,26 +1639,74 @@ prepare_encryption() {
 
   ENCRYPTION_FP="$(key_fp "${key}")"
   local prev_fp=""; [ -z "${prev}" ] || prev_fp="$(key_fp "${prev}")"
-  local stored scope
+  local stored scope shown skip=false
+  [ "${CONTROL_PLANE_ENCRYPTION_REWRITE}" != "skip" ] || skip=true
   stored="$(stamp_read "${ENCRYPTION_STAMP}")"
   scope="$(stamp_read "${ENCRYPTION_SCOPE_STAMP}")"
+  # A recorded coverage this image does not know: stop before etcd starts.
+  # Empty (no file, or an empty one) is "not recorded yet" and goes on to the
+  # rewrite below; so does a name in ENCRYPTION_SCOPE_EARLIER. The value is a
+  # file on the volume, not something this boot wrote, so it is printed only
+  # when it has the shape of a coverage name.
+  if [ -n "${scope}" ] && [ "${scope}" != "${ENCRYPTION_SCOPE}" ]; then
+    case " ${ENCRYPTION_SCOPE_EARLIER} " in
+      *" ${scope} "*) ;;
+      *)
+        shown="a value that is not a coverage name"
+        if [[ "${scope}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; then shown="${scope}"; fi
+        fail "encryption at rest: this state root was written under coverage ${shown} (${ENCRYPTION_SCOPE_STAMP}), which this image does not know; it knows ${ENCRYPTION_SCOPE}. Start the image that wrote it: this image does not rewrite a state root across a coverage it cannot name" ;;
+    esac
+  fi
   if [ -z "${stored}" ]; then
     ENCRYPTION_REWRAP=true   # first boot with encryption: rewrite whatever is stored
+    ENCRYPTION_CAUSE="new"
   elif [ "${stored}" != "${ENCRYPTION_FP}" ]; then
     if [ -n "${prev}" ] && [ "${prev_fp}" = "${stored}" ]; then
+      # A rotation is never skipped. With the two keys swapped the boot is no
+      # longer one; whether the setting then has something to skip depends on
+      # the coverage, so the message says which.
+      if [ "${skip}" = "true" ]; then
+        if [ "${scope}" = "${ENCRYPTION_SCOPE}" ]; then
+          shown="and no rewrite is due on it, so remove CONTROL_PLANE_ENCRYPTION_REWRITE as well"
+        else
+          shown="and CONTROL_PLANE_ENCRYPTION_REWRITE=skip is honoured on it, because only coverage ${ENCRYPTION_SCOPE} is left to record"
+        fi
+        fail "CONTROL_PLANE_ENCRYPTION_REWRITE=skip cannot be honoured on this boot: it is a key rotation (${stored} -> ${ENCRYPTION_FP}), and a rotation cannot be skipped because the stored objects would stay under the previous key. Unset CONTROL_PLANE_ENCRYPTION_REWRITE to run the rotation. To boot without a rewrite instead, swap the two keys and redeploy (the old key as CONTROL_PLANE_ENCRYPTION_KEY, the new one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS): that boot is not a rotation, ${shown}"
+      fi
       log "rotating the encryption key (${stored} -> ${ENCRYPTION_FP}); every stored object is re-encrypted once the API server is up"
       ENCRYPTION_REWRAP=true
+      ENCRYPTION_CAUSE="rotation"
       [ "${scope}" != "${ENCRYPTION_SCOPE}" ] || ENCRYPTION_SWAP_UNBLOCKS=true
     else
       fail "The data in etcd was encrypted with key ${stored}, but CONTROL_PLANE_ENCRYPTION_KEY has fingerprint ${ENCRYPTION_FP}. Restore the right key, or pass the old one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS to rotate"
     fi
   elif [ "${scope}" != "${ENCRYPTION_SCOPE}" ]; then
-    # Same key, but the state root was last rewritten under another coverage
-    # (or before coverage was recorded): one rewrite brings every stored
-    # object under this one. The recorded value is not printed: it is a file
-    # on the volume, not something this boot wrote.
-    log "encryption at rest: this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE} yet; every stored object is rewritten under key ${ENCRYPTION_FP} once the API server is up"
+    # Same key, but the state root was last rewritten under an earlier
+    # coverage or before coverage was recorded: one rewrite brings every
+    # stored object under this one. The one case the recovery switch is for:
+    # with skip, finish_encryption says what was not done, and the line below,
+    # which announces a rewrite, is not logged.
     ENCRYPTION_REWRAP=true
+    ENCRYPTION_CAUSE="coverage"
+    if [ "${skip}" = "true" ]; then
+      ENCRYPTION_SKIP=true
+    else
+      log "encryption at rest: this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE} yet; every stored object is rewritten under key ${ENCRYPTION_FP} once the API server is up"
+    fi
+  fi
+  # The switch where it does not apply: said once, here, before etcd starts.
+  if [ "${skip}" = "true" ]; then
+    case "${ENCRYPTION_CAUSE}" in
+      new) log "WARNING: encryption at rest: CONTROL_PLANE_ENCRYPTION_REWRITE=skip is ignored on this boot and the rewrite runs: this state root has no record of the key its objects are under (${ENCRYPTION_STAMP} is missing), and only a completed rewrite writes one. Remove the setting" ;;
+      "")  log "encryption at rest: CONTROL_PLANE_ENCRYPTION_REWRITE=skip has no effect on this boot: no rewrite is due (key ${ENCRYPTION_FP} and coverage ${ENCRYPTION_SCOPE} are both recorded). Remove the setting, so that a later rewrite is not skipped unnoticed" ;;
+    esac
+  fi
+  # Recording a coverage for the first time on a state root that already holds
+  # data is one-way (finish_encryption says so before it starts). A state root
+  # without etcd data has nothing an earlier image could go back to.
+  if [ "${ENCRYPTION_REWRAP}" = "true" ] && [ "${ENCRYPTION_SKIP}" != "true" ] \
+     && [ "${scope}" != "${ENCRYPTION_SCOPE}" ] && [ -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ]; then
+    ENCRYPTION_SCOPE_NEW=true
   fi
 
   # Two entries, and their order matters: kube-apiserver uses the first entry
@@ -1650,9 +1761,17 @@ prepare_encryption() {
 # encryption_api CURL-ARGS...: one request to the API server on loopback as
 # control-plane-internal. Quiet: curl's own diagnostics are dropped, callers
 # decide on the HTTP status (-w) or the exit status (-f). -g: a path is taken
-# literally, never as a curl glob.
+# literally, never as a curl glob. --path-as-is: nor does curl fold a "." or
+# ".." segment, so the path requested is exactly the one built from the
+# object's namespace and name (encryption_segment), whatever a name holds.
+# --noproxy '*': the supervisor can run with proxy variables in its
+# environment (HTTPS_PROXY, ALL_PROXY, set on the service or the host), and a
+# request to the API server on loopback, with the admin certificate and an
+# object in its body, must never be handed to one. (The components' readiness
+# probes, such as the /healthz GETs in start_provider_helm, carry neither a
+# credential nor a body and are written without it.)
 encryption_api() {
-  curl -s -g --noproxy '*' --max-time 120 \
+  curl -s -g --path-as-is --noproxy '*' --max-time 120 \
     --cacert "${CONTROL_PLANE_PKI_DIR}/ca.crt" \
     --cert "${CONTROL_PLANE_PKI_DIR}/admin-internal.crt" \
     --key "${CONTROL_PLANE_PKI_DIR}/admin-internal.key" \
@@ -1694,15 +1813,34 @@ encryption_segment() {
 #     meanwhile, nothing left to rewrite. Still there after a 409: another
 #     writer stored it after our read, under the current key, so it is done;
 #   * anything else (a refusal, an API server that does not answer, a read
-#     that failed, in which case the PUT had no body and was refused): the
-#     next attempt, 1 s later.
-# The GET runs with -f, so an error answer is never piped into the PUT.
+#     that failed, in which case no PUT was sent): the next attempt, 1 s
+#     later.
+#
+# No PUT without a successful GET, and still no body held anywhere: the GET
+# runs with -f, so curl writes nothing to the pipe for an error answer, and
+# the stage between the two curls starts the PUT only once a first byte has
+# arrived and is the "{" every JSON object opens with. That one byte is the
+# only thing ever read into a variable; it is compared with the constant and
+# the constant is what is written on, followed by the rest of the pipe
+# untouched (cat). A GET that failed, was refused or sent nothing therefore
+# leaves the PUT unsent and the status empty, and the re-read below decides.
+# An error answer cannot be written back: -f keeps it off the pipe, and the
+# API server would refuse a Status object PUT to another kind's path anyway.
+# (Asking for the status first with a second, status-only GET was the other
+# way; it adds a request per object and still cannot vouch for the GET that
+# feeds the pipe.)
 encryption_rewrite_object() {
-  local url="https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}$1" attempt put seen
+  local url="https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}$1" attempt put seen first
   for attempt in 1 2 3; do
     put="$(encryption_api -f "${url}" \
-             | encryption_api -X PUT -H 'Content-Type: application/json' -H 'Expect:' \
-                 --data-binary @- -o /dev/null -w '%{http_code}' "${url}")" || true
+             | { first=""
+                 if IFS= read -r -N 1 first && [ "${first}" = "{" ]; then
+                   { printf '{'; cat; } \
+                     | encryption_api -X PUT -H 'Content-Type: application/json' -H 'Expect:' \
+                         --data-binary @- -o /dev/null -w '%{http_code}' "${url}"
+                 else
+                   cat >/dev/null
+                 fi; })" || true
     case "${put}" in 2??) return 0 ;; esac
     seen="$(encryption_api -o /dev/null -w '%{http_code}' "${url}")" || true
     case "${seen}" in
@@ -1718,32 +1856,52 @@ encryption_rewrite_object() {
 # one "apiVersion kind namespace/name" line each (/name when cluster-scoped),
 # as encryption_rewrite_batch reads them. Names only: no body is in it.
 #
-# The path of an object comes from ENCRYPTION_API_PATH, the collection path
-# of each enumerated type keyed by "apiVersion kind" (finish_encryption fills
-# it, with ENCRYPTION_API_TYPE for the name used in the log). A line whose
-# apiVersion and kind are not in it, or whose name cannot be put in a path
-# (encryption_segment), counts as a failure: an object is never skipped
-# quietly.
+# BATCH is what the listing was made for, as encryption_rewrite_batch got it.
+#
+# The path of an object comes from encryption_path, the collection path of
+# each enumerated type keyed by the type's own name (the name kubectl lists
+# it by, unique per resource), never by what an object says of itself:
+#   * BATCH is one type: every object listed is of that type, and its path is
+#     that type's. Its apiVersion and kind are not consulted;
+#   * BATCH is several types: an object carries no resource name, only
+#     apiVersion and kind, so its type is found in encryption_kind_type,
+#     which holds a pair only when exactly one enumerated type has it
+#     (finish_encryption lists the types that share a pair one by one, so
+#     they never reach this branch), and the type found must be one of BATCH.
+# Both maps are locals of finish_encryption, read here through bash's dynamic
+# scope: they describe one rewrite and are gone with it, and a sourced copy
+# of this script (the harness) is left no state. Hence the lower-case names;
+# the upper-case ENCRYPTION_* names are the script's globals.
+# A line that resolves to no type, or to one outside BATCH, or whose name
+# cannot be put in a path (encryption_segment), counts as a failure: an
+# object is never skipped quietly, and never looked for under another type's
+# path, where a 404 would read as "gone".
 #
 # Objects are rewritten ENCRYPTION_REWRITE_PARALLEL at a time, as plain
 # background jobs of this shell that are all waited for before the next
 # group starts, so no more than that many requests are open at once and
 # every result is collected by pid. Each job touches one object and nothing
-# else; the counters are updated here, in the parent.
+# else; the counters are updated here, in the parent. The pids of the group
+# in flight are in ENCRYPTION_JOBS for encryption_jobs_stop.
 encryption_rewrite_listed() {
-  local line av rest kind ref key base tname ns name path i j n
+  local batch="$2" line av rest kind ref base tname ns name path i j n
   local -a paths=() labels=() pids=()
   # Read by line, not split on blanks: a name is one line whatever it holds.
   while IFS= read -r line <&3; do
     [ -n "${line}" ] || continue
     av="${line%% *}"; rest="${line#* }"; kind="${rest%% *}"; ref="${rest#* }"
     ns="${ref%%/*}"; name="${ref#*/}"
-    key="${av} ${kind}"
-    base="${ENCRYPTION_API_PATH[${key}]:-}"
-    tname="${ENCRYPTION_API_TYPE[${key}]:-}"
-    if [ -z "${base}" ] || [ -z "${tname}" ]; then
+    case "${batch}" in
+      *,*)
+        tname="${encryption_kind_type[${av} ${kind}]:-}"
+        case ",${batch}," in *",${tname:-,},"*) ;; *) tname="" ;; esac ;;
+      *) tname="${batch}" ;;
+    esac
+    base=""
+    [ -z "${tname}" ] || base="${encryption_path[${tname}]:-}"
+    if [ -z "${base}" ]; then
       ENCRYPTION_FAILED=$((ENCRYPTION_FAILED+1))
-      log "WARNING: encryption at rest: an object was listed whose apiVersion and kind match none of the enumerated resource types; it was not rewritten"
+      log "WARNING: encryption at rest: an object was listed that could not be matched to one of the resource types it was listed for; it was not rewritten"
       continue
     fi
     path="${base%/*}"
@@ -1770,6 +1928,7 @@ encryption_rewrite_listed() {
     for (( j=i; j<n && j<i+ENCRYPTION_REWRITE_PARALLEL; j++ )); do
       encryption_rewrite_object "${paths[$j]}" &
       pids+=("$!")
+      ENCRYPTION_JOBS+=("$!")
     done
     for (( j=0; j<${#pids[@]}; j++ )); do
       if wait "${pids[$j]}"; then
@@ -1779,8 +1938,42 @@ encryption_rewrite_listed() {
         log "WARNING: encryption at rest: could not rewrite ${labels[$((i+j))]} after 3 attempts"
       fi
     done
+    ENCRYPTION_JOBS=()
     i=$((i+ENCRYPTION_REWRITE_PARALLEL))
   done
+  return 0
+}
+
+# encryption_stop_tree PID: TERM a process and everything below it, each by
+# its own pid. The children are read before the parent is signalled (once it
+# is gone they belong to init and are no longer found under it), and the
+# parent goes first, so it cannot start the next request while its children
+# are being stopped. Never fails.
+encryption_stop_tree() {
+  local pid="$1" children child
+  children="$(pgrep -P "${pid}" 2>/dev/null || true)"
+  kill -TERM "${pid}" 2>/dev/null || true
+  for child in ${children}; do encryption_stop_tree "${child}"; done
+  return 0
+}
+
+# encryption_jobs_stop: stop the rewrite jobs in flight, for shutdown. A TERM
+# or INT that reaches the supervisor during a rewrite interrupts the wait in
+# encryption_rewrite_listed and runs shutdown, which knows the components
+# (PIDS) and nothing of these jobs: each is a subshell of this script with a
+# pipeline of two curls under it, in the supervisor's own process group, with
+# no trap of its own. Left alone they would go on after the supervisor is
+# gone, until their requests fail against the stopped API server or reach
+# --max-time. Only the pids recorded in ENCRYPTION_JOBS and what runs under
+# them are signalled; they are this shell's own unwaited children, so a pid
+# cannot have been reused. Nothing is waited for, so the shutdown is not
+# delayed; whatever a race leaves behind is bounded by curl's --max-time.
+encryption_jobs_stop() {
+  local pid
+  for pid in ${ENCRYPTION_JOBS[@]+"${ENCRYPTION_JOBS[@]}"}; do
+    encryption_stop_tree "${pid}"
+  done
+  ENCRYPTION_JOBS=()
   return 0
 }
 
@@ -1790,7 +1983,8 @@ encryption_rewrite_listed() {
 # and name; kubectl prints nothing else of them), so a plane with a few
 # hundred types, most of them empty, costs a call per batch and not per type.
 # The objects themselves never pass through kubectl: each is rewritten by
-# encryption_rewrite_listed, and counted only on its own result.
+# encryption_rewrite_listed, and counted only on its own result. The batch is
+# passed on with the listing: it is what tells which type an object is of.
 #
 # A list that fails is retried type by type, so one type that cannot be
 # listed is named and the others of its batch still go through. A single type
@@ -1800,7 +1994,7 @@ encryption_rewrite_listed() {
 encryption_rewrite_batch() {
   local batch="$1" listing type
   if listing="$(kc get "${batch}" -A --request-timeout=120s -o jsonpath='{range .items[*]}{.apiVersion}{" "}{.kind}{" "}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null)"; then
-    [ -z "${listing}" ] || encryption_rewrite_listed "${listing}"
+    [ -z "${listing}" ] || encryption_rewrite_listed "${listing}" "${batch}"
     return 0
   fi
   case "${batch}" in
@@ -1898,11 +2092,20 @@ encryption_types() {
 # their controllers are not needed for a write that changes nothing; and the
 # supervisor's identity (control-plane-internal) is admitted by all three
 # admission policies in CONTROL_PLANE_MANIFESTS_DIR (two match the applier
-# group only, the one door names this identity).
+# group only, the one door names this identity). Webhooks are the open case:
+# with CONTROL_PLANE_ENABLE_WEBHOOKS=true the configurations of an earlier
+# boot are in etcd and nothing serves them yet, which has not been run; a
+# WARNING says so before the rewrite starts.
 #
 # Any failure fails the boot with both stamps where they were, so the next
 # boot runs the whole rewrite again; what the failed run already rewrote
-# costs the next one a read and no write.
+# costs the next one a read and no write. The FATAL names the way to a
+# running plane meanwhile, by ENCRYPTION_CAUSE; for a rewrite that only has
+# the coverage to record it is CONTROL_PLANE_ENCRYPTION_REWRITE=skip, which
+# makes this function return before it touches anything.
+#
+# A TERM or INT during the rewrite: shutdown stops the jobs in flight
+# (encryption_jobs_stop) and neither stamp has moved.
 #
 # What a rewrite does not reach, by design of etcd and of this plane: earlier
 # revisions of an object stay in etcd until its next compaction (the API
@@ -1914,29 +2117,69 @@ encryption_types() {
 # from here.
 finish_encryption() {
   [ "${ENCRYPTION_REWRAP}" = "true" ] || return 0
+  # The recovery switch, honoured (prepare_encryption allows it only with the
+  # key stamp equal to the current key): nothing is rewritten, neither stamp
+  # moves, and this one line says what state that leaves.
+  if [ "${ENCRYPTION_SKIP}" = "true" ]; then
+    log "WARNING: encryption at rest: CONTROL_PLANE_ENCRYPTION_REWRITE=skip, so the stored objects were not rewritten and coverage ${ENCRYPTION_SCOPE} is not recorded; objects written from now on are encrypted, earlier ones stay as they were. Remove the setting once the cause of the failed rewrite is gone: the next boot then runs the rewrite"
+    return 0
+  fi
   # ntypes starts at 1: Secrets, taken first, are not in encryption_types.
-  local started types type av kind plural ntypes=1 retry_note
-  local -a batch=()
-  # The collection path and the type name of every enumerated type, keyed by
-  # "apiVersion kind"; read by encryption_rewrite_listed (same shell, so it
-  # sees these locals).
-  local -A ENCRYPTION_API_PATH=() ENCRYPTION_API_TYPE=()
+  local started types type av kind plural ntypes=1 retry_note swap_note way key other
+  # all: every enumerated type, in order. batch: those listed
+  # ENCRYPTION_REWRITE_BATCH at a time. alone: those listed one by one.
+  local -a all=() batch=() alone=()
+  # Read by encryption_rewrite_listed (same shell, so it sees these locals;
+  # the reason for locals and for the names is given there).
+  #   encryption_path       type name -> the type's collection path;
+  #   encryption_kind_type  "apiVersion kind" -> the one type that has that
+  #                         pair, or empty when more than one does;
+  #   encryption_alone      the types that share their pair with another
+  #                         (a set: type name -> 1).
+  local -A encryption_path=() encryption_kind_type=() encryption_alone=()
   started="$(date +%s)"
   ENCRYPTION_OBJECTS=0; ENCRYPTION_FAILED=0
   # The same sentences close every failure below: what state the stamps are
-  # in, and the way to a running plane meanwhile when there is a safe one.
-  # There is one for a rotation: with the two keys swapped the stamp matches
-  # the key again, so that boot asks for no rewrite, writes under the old key
-  # and still reads what this run already stored under the new one. There is
-  # none otherwise: the rewrite has to complete.
+  # in, and the way to a running plane before the cause is removed, which
+  # depends on why this boot rewrites (ENCRYPTION_CAUSE):
+  #   * a rotation with the coverage recorded: swap the two keys. The stamp
+  #     then matches the key again, so that boot asks for no rewrite, writes
+  #     under the old key and still reads what this run already stored under
+  #     the new one;
+  #   * a rotation with the coverage still to record: swap the two keys and
+  #     set the recovery switch, since the swapped boot is no longer a
+  #     rotation but still asks for the coverage rewrite;
+  #   * the key unchanged, the coverage to record: the recovery switch alone;
+  #   * no key stamp: none. The switch is not honoured there
+  #     (prepare_encryption), so the rewrite has to complete.
+  # Staying swapped is not a place to rest, and both swap notes say so.
   retry_note="Neither encryption stamp was moved, so the next boot runs the whole rewrite again."
-  if [ "${ENCRYPTION_SWAP_UNBLOCKS}" = "true" ]; then
-    retry_note="${retry_note} To get a running plane before the cause is removed, swap the two keys and redeploy: the old key as CONTROL_PLANE_ENCRYPTION_KEY, the new one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS. That boot does not rewrite and reads objects under either key; remove the cause there, then swap the keys back to finish the rotation. Keep both keys set until a boot completes it"
-  else
-    retry_note="${retry_note} No setting skips the rewrite: the boot completes once the API server lists every type and accepts every object written back unchanged, so the cause named above has to be removed; keep CONTROL_PLANE_ENCRYPTION_KEY as it is (and CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, when set)"
+  swap_note="While the keys are swapped, new writes go under the old key again, so for a rotation made because the old key may be known to someone else, remove the cause and complete the rotation rather than staying swapped."
+  case "${ENCRYPTION_CAUSE}" in
+    rotation)
+      if [ "${ENCRYPTION_SWAP_UNBLOCKS}" = "true" ]; then
+        retry_note="${retry_note} To get a running plane before the cause is removed, swap the two keys and redeploy: the old key as CONTROL_PLANE_ENCRYPTION_KEY, the new one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS. That boot does not rewrite and reads objects under either key; remove the cause there, then swap the keys back to finish the rotation. ${swap_note} Keep both keys set until a boot completes it"
+      else
+        retry_note="${retry_note} To get a running plane before the cause is removed, swap the two keys (the old key as CONTROL_PLANE_ENCRYPTION_KEY, the new one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS), set CONTROL_PLANE_ENCRYPTION_REWRITE=skip and redeploy: with the keys swapped that boot is not a rotation, and the setting leaves out the rewrite that coverage ${ENCRYPTION_SCOPE} still asks for. It reads objects under either key; remove the cause there, then swap the keys back and unset CONTROL_PLANE_ENCRYPTION_REWRITE to finish the rotation. ${swap_note} Keep both keys set until a boot completes it"
+      fi
+      way="the FATAL of a failed rewrite names the way to a running plane (it starts with swapping the two keys, because this boot is a key rotation)" ;;
+    coverage)
+      retry_note="${retry_note} To get a running plane before the cause is removed, set CONTROL_PLANE_ENCRYPTION_REWRITE=skip and redeploy: that boot does not rewrite and moves neither stamp, so the cause can be removed there. Unset it afterwards: the next boot then runs the rewrite. Keep CONTROL_PLANE_ENCRYPTION_KEY as it is (and CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, when set)"
+      way="CONTROL_PLANE_ENCRYPTION_REWRITE=skip boots the plane without the rewrite, so the webhook can be dealt with there" ;;
+    *)
+      retry_note="${retry_note} CONTROL_PLANE_ENCRYPTION_REWRITE=skip is not honoured on a state root with no key recorded, so the cause named above has to be removed: the boot completes once the API server lists every type and accepts every object written back unchanged; keep CONTROL_PLANE_ENCRYPTION_KEY as it is (and CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, when set)"
+      way="CONTROL_PLANE_ENCRYPTION_REWRITE=skip is not honoured on a state root with no key recorded, so the webhook configuration has to be dealt with before the boot can complete" ;;
+  esac
+
+  # Said once, before the first object is touched.
+  if [ "${ENCRYPTION_SCOPE_NEW}" = "true" ]; then
+    log "encryption at rest: this rewrite records coverage ${ENCRYPTION_SCOPE} on this state root for the first time. Once it completes, an image from before this coverage can no longer read the state root; going back needs a backup taken before this boot"
+  fi
+  if [ "${CONTROL_PLANE_ENABLE_WEBHOOKS}" = "true" ]; then
+    log "WARNING: encryption at rest: CONTROL_PLANE_ENABLE_WEBHOOKS=true and a rewrite of every stored object is about to run. Admission and conversion webhooks are not served yet at this point of the boot (Crossplane starts later), so a webhook that fails closed can refuse the rewrite; this combination has not been run. If it does, ${way}"
   fi
 
-  ENCRYPTION_API_PATH["v1 Secret"]="/api/v1/secrets"; ENCRYPTION_API_TYPE["v1 Secret"]="secrets"
+  encryption_path["secrets"]="/api/v1/secrets"; encryption_kind_type["v1 Secret"]="secrets"
   encryption_rewrite_batch secrets
   [ "${ENCRYPTION_FAILED}" -eq 0 ] \
     || fail "encryption at rest: ${ENCRYPTION_FAILED} failure(s) while listing or rewriting Secrets under key ${ENCRYPTION_FP} (each is a WARNING above; ${ENCRYPTION_OBJECTS} rewritten); no other resource type was attempted. If no Secret can be listed, CONTROL_PLANE_ENCRYPTION_KEY is not the key the data in etcd is under: restore the right key. ${retry_note}"
@@ -1946,19 +2189,38 @@ finish_encryption() {
   while IFS=' ' read -r type av kind plural <&3; do
     [ -n "${type}" ] || continue
     case "${av}" in
-      */*) ENCRYPTION_API_PATH["${av} ${kind}"]="/apis/${av}/${plural}" ;;
-      *)   ENCRYPTION_API_PATH["${av} ${kind}"]="/api/${av}/${plural}" ;;
+      */*) encryption_path["${type}"]="/apis/${av}/${plural}" ;;
+      *)   encryption_path["${type}"]="/api/${av}/${plural}" ;;
     esac
-    ENCRYPTION_API_TYPE["${av} ${kind}"]="${type}"
-    batch+=("${type}"); ntypes=$((ntypes+1))
+    # Two types with one apiVersion and kind (an aggregated API can serve
+    # such a pair) cannot be told apart in a listing of several types: both
+    # leave the pair's entry empty and are listed alone, where the type is
+    # known from the call itself.
+    key="${av} ${kind}"
+    if [ -n "${encryption_kind_type[${key}]+set}" ]; then
+      other="${encryption_kind_type[${key}]}"
+      [ -z "${other}" ] || encryption_alone["${other}"]=1
+      encryption_alone["${type}"]=1
+      encryption_kind_type["${key}"]=""
+    else
+      encryption_kind_type["${key}"]="${type}"
+    fi
+    all+=("${type}"); ntypes=$((ntypes+1))
   done 3<<< "${types}"
+  for type in ${all[@]+"${all[@]}"}; do
+    if [ -n "${encryption_alone[${type}]:-}" ]; then alone+=("${type}"); else batch+=("${type}"); fi
+  done
   # Every path is known before the first batch: a batch lists by type name,
-  # and the objects it names are looked up by apiVersion and kind.
+  # and each object it names is matched to one of the batch's types.
   local from=0
   while [ "${from}" -lt "${#batch[@]}" ]; do
     encryption_rewrite_batch "$(IFS=,; printf '%s' "${batch[*]:${from}:${ENCRYPTION_REWRITE_BATCH}}")"
     from=$((from+ENCRYPTION_REWRITE_BATCH))
   done
+  if [ "${#alone[@]}" -gt 0 ]; then
+    log "encryption at rest: ${#alone[@]} resource type(s) share an apiVersion and kind with another type and are listed one by one"
+    for type in "${alone[@]}"; do encryption_rewrite_batch "${type}"; done
+  fi
 
   [ "${ENCRYPTION_FAILED}" -eq 0 ] \
     || fail "encryption at rest: ${ENCRYPTION_FAILED} failure(s) while rewriting the stored objects under key ${ENCRYPTION_FP} (${ENCRYPTION_OBJECTS} object(s) rewritten across ${ntypes} resource type(s) in $(( $(date +%s) - started ))s; each failure is a WARNING above that names the type and the object, and with the audit log on, the API server's answer to each refused write is in ${CONTROL_PLANE_AUDIT_LOG_PATH}). ${retry_note}"

@@ -21,7 +21,10 @@
 # in CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE (a path, so it may be on the
 # command line) and give the new key as KEYFILE; the old key then reaches the
 # supervisor as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, from the file, like the
-# three above. Unset for every other run.
+# three above. Unset for every other run. Once a boot has completed the
+# rotation the old key is no longer needed: remove its file, or keep it as
+# tightly as the current one. This wrapper checks that the file is readable,
+# not its mode.
 # ==============================================================================
 set -euo pipefail
 [ $# -ge 4 ] || { echo "usage: $0 KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE <native-cluster.sh arguments>" >&2; exit 2; }

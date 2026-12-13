@@ -1,9 +1,9 @@
 # Deploy the control plane to Railway
 
 _Last updated 2026-12-13 ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)
-added: the key now covers every resource type and the rotation rewrites every stored object; on
-the branch `fix/encrypt-provider-objects`, run by hand on the native harness, not merged and not
-deployed); before that 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
+added: the key covers every resource type and a rotation rewrites every stored object, with the
+steps before the upgrade and the recovery switch `CONTROL_PLANE_ENCRYPTION_REWRITE`; its status is
+on the [roadmap](../roadmap.md)); before that 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
 what, and [The one door](#the-one-door) with its recovery switch `CONTROL_PLANE_ONE_DOOR`, merged
 as `7c0a52a` (PR #43) and deployed as `1a1d8df0`; then
 the applier's publish allowlist policy (PR #45, merged as `a88c2d5` and deployed as `d3c005b0`),
@@ -51,12 +51,13 @@ without the original key nothing that is encrypted in etcd can be read (see
 | Volume | mounted at `/var/lib/control-plane/state`; a few GB is plenty | the [state root](../architecture/control-plane.md#the-state-root); root-owned mounts are handled by the image; the etcd quota sizes itself to half the volume ([Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory)); snapshots live on the same volume and are not a backup |
 | TCP proxy | application port `6443`, created **before the first deploy** | the API server serves its own TLS; Railway assigns the public `domain:port` |
 | `RAILWAY_TOKEN` | a Railway workspace (team) or account token, **sealed** | see [Authentication](authentication.md); project tokens are rejected |
-| `CONTROL_PLANE_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes everything it encrypts in etcd unreadable: every resource type once the image with the wider coverage is deployed, Secrets only before it ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)) |
+| `CONTROL_PLANE_ENCRYPTION_KEY` | `openssl rand -base64 32`, **sealed**, and backed up elsewhere | the image refuses to boot without it; a sealed variable cannot be read back, and losing the key makes everything it encrypts in etcd unreadable ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)) |
 | `DIGITALOCEAN_TOKEN` | a DigitalOcean personal access token, **sealed**, custom scopes (listed under [The DigitalOcean token's scopes](#the-digitalocean-tokens-scopes)), 30-day expiry | handled like `RAILWAY_TOKEN` (same character set, same removal from the environment, same Secret and ProviderConfig shape; see [Cloud and target-cluster providers](../architecture/control-plane.md#cloud-and-target-cluster-providers)); without it the DigitalOcean provider starts and every reconcile fails. Not Full Access and not `api:write`, which is every scope. With a real token a `KubernetesCluster` creates a billable DOKS cluster |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `100` recommended | Railway's default SIGTERM-to-SIGKILL window is 0 s; a clean stop takes about 10 s, the worst case 10 components x `CONTROL_PLANE_SHUTDOWN_TIMEOUT` 10 s = 100 s (eight core processes, the four providers included, plus one per composition function in `CONTROL_PLANE_FUNCTIONS`, two by default; see [Composition functions](../architecture/control-plane.md#composition-functions)). It was 60 before the functions and 70 before the three providers of Phase 3 item 2; the live service was raised to 70 on 2026-11-26 with `--skip-deploys` and set to 100 before the deploy of 2026-12-05, which logged no drain warning (below 100 the supervisor warns `100 is recommended`) |
 | `CONTROL_PLANE_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 | `CONTROL_PLANE_ONE_DOOR` | not needed (default `true`) | `true` keeps [the one door](#the-one-door) shut: only `kubeconfig-applier` changes `KubernetesCluster`s and `Workload`s. `false` is the recovery switch, which removes the admission policy at the next boot. Any other value fails the boot with a `FATAL` line that names the variable |
 | `CONTROL_PLANE_MANIFESTS_DIR` | not needed (default `${CONTROL_PLANE_HOME}/manifests`, `/var/lib/control-plane/manifests` in the image) | Where the supervisor reads its own manifests: the one door's `applier-guard.yaml`, `applier-publish.yaml`, `applier.yaml` and `one-door.yaml`, and the dashboard's `dashboard-reader.yaml`. The image ships them there; unset and empty both mean the default. A missing file costs the door or the dashboard with a `WARNING`, never the boot. See [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page |
+| `CONTROL_PLANE_ENCRYPTION_REWRITE` | not needed (default `auto`) | `auto` rewrites the stored objects at boot whenever a rewrite is due. `skip` is the recovery switch for a coverage rewrite that cannot complete: the plane boots without rewriting and logs a `WARNING` ([If the rewrite fails](#encryption-at-rest-and-key-rotation)). `skip` fails the boot with a `FATAL` line on a key rotation, and is ignored with a `WARNING` on a state root that has no key stamp yet |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
 hostname into the API server's serving certificate and `domain:port` into the exported kubeconfig.
@@ -347,19 +348,35 @@ existing kubeconfig only needs its server URL updated.
 
 ## Encryption at rest and key rotation
 
-_Added 2026-12-13. The coverage described here is built on the branch
-`fix/encrypt-provider-objects` and was run by hand on the native harness that day. It is not
-merged and not deployed: nothing in this section has been run on Railway. Until this change only
-Secrets were encrypted at rest; custom resources and every other type are now covered as well.
-The mechanics are under
+_Added 2026-12-13. These are the operator's steps. Whether the image with this coverage is merged
+and deployed is on the [roadmap](../roadmap.md); why each step is as it is, under **Encryption at
+rest** in
 [Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)
-on the Architecture page._
+on the Architecture page; what was run and what was not, with the figures, in the
+[2026-12-13 report](../reports/2026-12-13.md)._
 
 **What the key covers.** `CONTROL_PLANE_ENCRYPTION_KEY` encrypts every resource type the API
-server stores in etcd, with secretbox. Four things are stored unencrypted: `events` and
-`leases.coordination.k8s.io`, which are short-lived and rewritten constantly, and two internal
-bookkeeping keys of the API server (its own address lease under `/registry/masterleases/` and the
-service IP allocation map under `/registry/ranges/`). None of the four holds credentials. Events are the exception to "no user data": they carry object names and the reason text of reconcile steps, including provider error messages, for about an hour.
+server stores in etcd, with secretbox, except Events, Leases and two bookkeeping keys of the API
+server (the list and the reasons are on the Architecture page, linked above).
+
+**Before the upgrade.** For a plane that already runs an image from before this coverage:
+
+1. **Take a manual volume backup in Railway first**, in the dashboard (Railway CLI 5.75.0 has no
+   backup command). It is the only way back: see step 4.
+2. **Check the health check, if the service has one.** This page documents none: no Railway
+   healthcheck is configured, deliberately ([What the service needs](#what-the-service-needs)).
+   If one has been added since, its timeout must allow a boot that is longer by the rewrite
+   (**How long the rewrite takes**, below).
+3. **Upgrade first, rotate later.** Leave `CONTROL_PLANE_ENCRYPTION_KEY` as it is for the deploy
+   that brings the new image, and rotate the key on a later boot, once a boot has logged the
+   `rewrote ...` line.
+4. **After the first boot with this image, do not go back to an earlier deployment** with
+   Railway's redeploy or rollback. The earlier image cannot read the rewritten state root: it
+   would fail on every resource type but Secrets. Going back means restoring the backup of step 1.
+   The `VERSION` stamp does not cover this case.
+5. **With `CONTROL_PLANE_ENABLE_WEBHOOKS=true`**, expect a `WARNING` on a boot that has a rewrite
+   due: webhooks are not served yet at that point of the boot, so a write that needs one can fail
+   the rewrite. The default is `false`, and the combination is in the report's not-run list.
 
 **The line to look for at every boot:**
 
@@ -370,10 +387,11 @@ encryption at rest: every resource type (all but events, leases.coordination.k8s
 The fingerprint is 16 hex characters derived from the key; the key itself is never logged. During
 a rotation the line ends with `(+ previous <fingerprint> for reading)`.
 
-**The first boot with the new image.** Nothing is asked of the operator, and the key stays as it
-is. The supervisor finds that the state root has not been rewritten under the new coverage yet,
-and once the API server is up it rewrites every stored object: Secrets first, then every other
-type, each object read through the API and written back unchanged. When it is done the boot logs:
+**The first boot with the new image.** Beyond the steps above nothing is asked of the operator,
+and the key stays as it is. The supervisor finds that the state root has not been rewritten under
+the new coverage yet, logs that the rewrite is irreversible once complete, and once the API server
+is up rewrites every stored object: Secrets first, then every other type, each object read through
+the API and written back unchanged. When it is done the boot logs:
 
 ```
 encryption at rest: rewrote <M> object(s) across <N> resource type(s) under key <fingerprint> in <s>s, 0 failures; coverage all-v1 recorded
@@ -384,14 +402,12 @@ and the new `ENCRYPTION_SCOPE` (`all-v1`). A later boot with the same key and bo
 place rewrites nothing and does not log the second line.
 
 **How long the rewrite takes.** It runs inside the boot, before any controller starts, so it adds
-to the time until `control plane UP`. The harness figures of 2026-12-13, which are harness
-figures and not Railway's: a fresh state root, 184 objects across 54 resource types in 8 s; an
-installed plane, on a rotation, 479 objects across 258 resource types in 43 s. It has not been
-timed on Railway.
+to the time until `control plane UP`: under 20 s on a fresh state root and about 35 to 70 s on an
+installed one, on the harness (the runs are in the
+[2026-12-13 report](../reports/2026-12-13.md)). It has not been timed on Railway.
 
 **Rotating the key.** The steps are the same as before; what changed is that the boot now
-re-encrypts every stored object, not only Secrets, so it takes longer on an installed plane (the
-43 s above).
+re-encrypts every stored object, not only Secrets, so it takes longer on an installed plane.
 
 1. Generate the new key locally with `openssl rand -base64 32` and back it up beside the old one.
 2. In the Railway dashboard (service, Variables), set `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` to
@@ -407,18 +423,35 @@ re-encrypts every stored object, not only Secrets, so it takes longer on an inst
    may still be restored.
 
 Do not rotate the key in the same deploy that first brings the new image: let one boot complete
-the rewrite under the existing key first. The way out below exists only for a rotation on a state
-root that is already at the current coverage (from the supervisor's code; a combined boot was not
-run).
+the rewrite under the existing key first (step 3 of **Before the upgrade**).
 
 **If the rewrite fails.** The boot fails with a `FATAL` line, neither stamp is moved, and the
 next boot runs the whole rewrite again; objects the failed run already rewrote cost the next one
 a read and no write. Each failure is a `WARNING` above the `FATAL` line that names the resource
-type and the object, never its content. On Railway a failed boot means a restart loop until the
-cause is removed, as with any fatal configuration check.
+type and the object, never its content. Typical causes: an object the API server no longer
+accepts back, an admission webhook whose backend is not running yet, etcd out of space. Railway
+restarts the failed boot up to its retry cap, and every restart tries the rewrite again. When the
+key is unchanged (the first boot with the new image, or any other coverage rewrite), the recovery
+switch gets a running plane on which to remove the cause:
 
-**A rotation that is stuck.** When the failing boot is a key rotation, the `FATAL` message names
-the way to a running plane before the cause is removed:
+1. Set the service variable `CONTROL_PLANE_ENCRYPTION_REWRITE` to `skip` and redeploy. The boot
+   does not rewrite, moves neither stamp and logs a `WARNING` that starts `encryption at rest:
+   CONTROL_PLANE_ENCRYPTION_REWRITE=skip, so the stored objects were not rewritten and coverage
+   all-v1 is not recorded`. Objects written from then on are encrypted; earlier ones stay as they
+   were.
+2. Remove the cause through the API (the `WARNING` lines of the failed boot name the objects that
+   could not be written back).
+3. Remove the variable and redeploy. That boot runs the rewrite; look for the `rewrote ... 0
+   failures; coverage all-v1 recorded` line.
+
+Do not leave `skip` set: while it is, the state root is not brought under the coverage. `skip`
+does not apply to a key rotation, where it fails the boot with a `FATAL` line (use the key swap
+below), and it is ignored with a `WARNING` on a state root that has no key stamp yet.
+
+**A rotation that is stuck.** When the failing boot is a key rotation, the way to a running plane
+before the cause is removed is to swap the two keys. The `FATAL` message names the swap only for a
+rotation on a state root that is already at coverage `all-v1`, which is one more reason to rotate
+on a later boot than the upgrade.
 
 1. Swap the two keys: the old key as `CONTROL_PLANE_ENCRYPTION_KEY`, the new one as
    `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`, and redeploy. The stamp matches the current key
@@ -429,32 +462,22 @@ the way to a running plane before the cause is removed:
 3. Swap the keys back and redeploy to finish the rotation. Keep both keys set until a boot logs
    the `rewrote ...` line.
 
-For the first boot with the new image there is no such switch: no setting skips the rewrite, the
-key must stay as it is, and the boot completes once the API server lists every resource type and
-accepts every object written back unchanged.
+While the keys are swapped, new writes go under the old key again. When the rotation was made
+because the old key may be known to someone else, do not stay swapped: remove the cause and
+complete the rotation.
 
-**What this changes for a rollback and for old backups.**
+**After restoring an etcd snapshot.** Before the service starts, always remove
+`state/ENCRYPTION_SCOPE`; when the snapshot predates a key rotation, also set the old key as
+`CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` and remove `state/ENCRYPTION`. The stamps live on the
+volume and not in the snapshot, so without this a restored older snapshot would be taken as
+covered. The restore steps themselves are under **Restore** in
+[Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory).
 
-- **No rollback across this change.** Once a state root has been rewritten, an image from before
-  this change can no longer read it. Going back means restoring a backup taken before the
-  upgrade. The `VERSION` stamp does not cover this case.
-- **Backups and snapshots taken before the upgrade keep the earlier data.** A Railway volume
-  backup or an etcd snapshot under `state/snapshots` from before the first boot with the new
-  image still holds Secrets as ciphertext and the other types as they were stored then, until it
-  ages out (Railway's retention and the supervisor's snapshot rotation are under
-  [Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory)).
-- **Old revisions inside etcd.** Earlier revisions of each object remain in the database until
-  etcd compacts them and a defragmentation releases their pages.
-
-**What was and was not run.** On the native harness on 2026-12-13: a fresh state root; a state root
-written by the image before this change and then booted with this one (479 objects across 258
-types rewritten in 68 s); a rewrite of an installed, already covered state root (38 s); and a key
-rotation (39 to 43 s). Each was followed by the full `verify`, which scans every key in etcd
-(every value encrypted under the current key except under the four prefixes named above; none
-under the old key after the rotation). Not run: anything on Railway, a failed rewrite, the key
-swap for a stuck rotation, a first boot that also rotates the key, a plane with webhooks enabled,
-and the restore of a snapshot taken before the upgrade
-([2026-12-13 report](../reports/2026-12-13.md)).
+**Old backups and snapshots.** A rewrite does not go back over what was stored earlier: volume
+backups and etcd snapshots taken before the upgrade, and earlier bytes inside etcd's own files,
+keep the data as it was stored then. What that covers, and what to rotate and age out afterwards,
+is under **What a rewrite does not remove** in
+[Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes).
 
 ## The one door
 
