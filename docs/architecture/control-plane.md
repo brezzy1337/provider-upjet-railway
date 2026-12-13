@@ -244,13 +244,15 @@ not know fails the boot. The image cannot tell what such a state root is under, 
 rewrites it nor takes it as covered.
 
 The rewrite runs inside the boot, so it adds to the time until `control plane UP`: under 20 s on a
-fresh state root and about 35 to 70 s on an installed one, on the harness (the runs are in the
+fresh state root and about 35 to 70 s on an installed one, on the harness (the 70 s end is one run made before the fix round; the runs are in the
 [2026-12-13 report](../reports/2026-12-13.md); it has not been timed on Railway).
 
 **The first rewrite is one-way.** Once a state root has been rewritten under this coverage, an
 image from before the coverage can no longer read it: that image decrypts Secrets only, so it
 fails on every other type. The `VERSION` stamp does not cover this case. The supervisor says so in
-the log of the first rewrite: it is irreversible once complete. Going back means restoring a
+the log before the first rewrite of an installed state root (`Once it completes, an image from
+before this coverage can no longer read the state root; going back needs a backup taken before
+this boot`). Going back means restoring a
 volume backup taken before the upgrade.
 
 **When a rewrite fails.** The boot fails with neither stamp moved, so the next boot runs the whole
@@ -269,8 +271,11 @@ two ways to a running plane before the cause is removed, one per case:
 - **The key swap, for a rotation.** With the two keys swapped (the old one as
   `CONTROL_PLANE_ENCRYPTION_KEY`, the new one as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`) the key
   stamp matches the current key again, so that boot asks for no rewrite and reads objects under
-  either key. The `FATAL` line names the swap only for a rotation on a state root already at
-  coverage `all-v1`. While the keys are swapped, new writes go under the old key again. For a
+  either key. The `FATAL` line of a failed rotation names the swap. When the coverage is also
+  still to record (a rotation on the same boot as the upgrade), the swapped boot would rewrite
+  for the coverage, so the `FATAL` names the swap together with
+  `CONTROL_PLANE_ENCRYPTION_REWRITE=skip`, which is honoured on that boot; the setting is removed
+  again when the keys are swapped back. While the keys are swapped, new writes go under the old key again. For a
   rotation made because the old key may be known to someone else, that is the wrong state to stay
   in: remove the cause and complete the rotation.
 

@@ -57,7 +57,7 @@ without the original key nothing that is encrypted in etcd can be read (see
 | `CONTROL_PLANE_MEMORY_LIMIT_BYTES` | not needed | Railway exposes the limit through cgroup v2 (`memory.max`); the boot line read `memory limit 22888 MiB (cgroup v2 memory.max)` on a Pro workspace |
 | `CONTROL_PLANE_ONE_DOOR` | not needed (default `true`) | `true` keeps [the one door](#the-one-door) shut: only `kubeconfig-applier` changes `KubernetesCluster`s and `Workload`s. `false` is the recovery switch, which removes the admission policy at the next boot. Any other value fails the boot with a `FATAL` line that names the variable |
 | `CONTROL_PLANE_MANIFESTS_DIR` | not needed (default `${CONTROL_PLANE_HOME}/manifests`, `/var/lib/control-plane/manifests` in the image) | Where the supervisor reads its own manifests: the one door's `applier-guard.yaml`, `applier-publish.yaml`, `applier.yaml` and `one-door.yaml`, and the dashboard's `dashboard-reader.yaml`. The image ships them there; unset and empty both mean the default. A missing file costs the door or the dashboard with a `WARNING`, never the boot. See [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page |
-| `CONTROL_PLANE_ENCRYPTION_REWRITE` | not needed (default `auto`) | `auto` rewrites the stored objects at boot whenever a rewrite is due. `skip` is the recovery switch for a coverage rewrite that cannot complete: the plane boots without rewriting and logs a `WARNING` ([If the rewrite fails](#encryption-at-rest-and-key-rotation)). `skip` fails the boot with a `FATAL` line on a key rotation, and is ignored with a `WARNING` on a state root that has no key stamp yet |
+| `CONTROL_PLANE_ENCRYPTION_REWRITE` | not needed (default `auto`) | `auto` rewrites the stored objects at boot whenever a rewrite is due. Any other value fails the boot. `skip` is the recovery switch for a coverage rewrite that cannot complete: the plane boots without rewriting and logs a `WARNING` ([If the rewrite fails](#encryption-at-rest-and-key-rotation)). `skip` fails the boot with a `FATAL` line on a key rotation, and is ignored with a `WARNING` on a state root that has no key stamp yet |
 
 The supervisor reads `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT` and puts the proxy
 hostname into the API server's serving certificate and `domain:port` into the exported kubeconfig.
@@ -389,7 +389,8 @@ a rotation the line ends with `(+ previous <fingerprint> for reading)`.
 
 **The first boot with the new image.** Beyond the steps above nothing is asked of the operator,
 and the key stays as it is. The supervisor finds that the state root has not been rewritten under
-the new coverage yet, logs that the rewrite is irreversible once complete, and once the API server
+the new coverage yet, logs that once the rewrite completes an image from before this coverage can
+no longer read the state root, and once the API server
 is up rewrites every stored object: Secrets first, then every other type, each object read through
 the API and written back unchanged. When it is done the boot logs:
 
@@ -403,7 +404,7 @@ place rewrites nothing and does not log the second line.
 
 **How long the rewrite takes.** It runs inside the boot, before any controller starts, so it adds
 to the time until `control plane UP`: under 20 s on a fresh state root and about 35 to 70 s on an
-installed one, on the harness (the runs are in the
+installed one, on the harness (the 70 s end is one run made before the fix round; the runs are in the
 [2026-12-13 report](../reports/2026-12-13.md)). It has not been timed on Railway.
 
 **Rotating the key.** The steps are the same as before; what changed is that the boot now
@@ -449,9 +450,11 @@ does not apply to a key rotation, where it fails the boot with a `FATAL` line (u
 below), and it is ignored with a `WARNING` on a state root that has no key stamp yet.
 
 **A rotation that is stuck.** When the failing boot is a key rotation, the way to a running plane
-before the cause is removed is to swap the two keys. The `FATAL` message names the swap only for a
-rotation on a state root that is already at coverage `all-v1`, which is one more reason to rotate
-on a later boot than the upgrade.
+before the cause is removed is to swap the two keys, and the `FATAL` message names the swap. If
+the rotation was made on the same boot as the upgrade, so that the coverage is also still to
+record, the swapped boot needs `CONTROL_PLANE_ENCRYPTION_REWRITE=skip` as well (the `FATAL` says
+so), and the setting is removed again in step 3: one more reason to rotate on a later boot than
+the upgrade.
 
 1. Swap the two keys: the old key as `CONTROL_PLANE_ENCRYPTION_KEY`, the new one as
    `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`, and redeploy. The stamp matches the current key

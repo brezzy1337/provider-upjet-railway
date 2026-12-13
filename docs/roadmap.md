@@ -411,7 +411,7 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     root, `ENCRYPTION_SCOPE`, records the coverage, and an existing deployment rewrites its stored
     objects by itself on its first boot with the new image; a key rotation re-encrypts every
     object, not only Secrets. The rewrite took under 20 s on a fresh state root and about 35 to
-    70 s on an installed one, on the harness. The fix round adds a recovery switch for a rewrite
+    70 s on an installed one, on the harness (the 70 s end is one run made before the fix round). The fix round adds a recovery switch for a rewrite
     that cannot complete (`CONTROL_PLANE_ENCRYPTION_REWRITE=skip`), the refusal of a state root
     whose recorded coverage the image does not know, and the steps to take before the upgrade
     (a volume backup first: once a state root is rewritten, an earlier image cannot read it). The
