@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-13._
+_Last updated 2026-12-14._
 
 ## End goal
 
@@ -402,11 +402,13 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     `208f288` (PR #44).** Each agent's list of Bash commands is enforced by a hook, with its own
     tests and an `agent-guard` CI job. The record is in
     [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
-  - **Encryption at rest for every resource type: built on 2026-12-13 on the branch
-    `fix/encrypt-provider-objects` (PR #47, open); reviewed by the five lenses the same day
-    (APPROVE WITH NOTES) and the fix round applied on the branch; proven on the native harness
-    only; pending merge and deploy, so the plane on Railway keeps the earlier coverage, Secrets
-    only, until an image with this change is deployed.** The key covers every resource type
+  - **Encryption at rest for every resource type: merged on 2026-12-14 as PR #47 (`2c1632c`)
+    and deployed the same day (deployment `4738d45a`): the plane on Railway rewrote 492 objects
+    across 258 resource types in 18 s with no failure and recorded coverage `all-v1`. An earlier
+    deployment can no longer read the state root, so Railway's redeploy of an earlier deployment
+    must not be used.** Next for this item: keeping the plane's own keys out of volume backups, an
+    off-volume backup and a restore drill ([Keys and credentials](concepts/keys-and-credentials.md)
+    is the map of what exists). The key covers every resource type
     except Events, Leases and two bookkeeping keys of the API server. A second stamp in the state
     root, `ENCRYPTION_SCOPE`, records the coverage, and an existing deployment rewrites its stored
     objects by itself on its first boot with the new image; a key rotation re-encrypts every
