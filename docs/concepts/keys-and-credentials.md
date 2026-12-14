@@ -115,8 +115,9 @@ a restart does not invalidate every kubeconfig already issued.
 **Created by the supervisor.** All of these are made by `bootstrap_pki` and live under `pki/` on
 the volume, in a mode-700 directory. They are files, not objects in etcd, so the encryption key
 does not cover them: a copy of the volume holds them as they are, the three CA keys included.
-That is why volume backups are handled as sensitive, and why keeping these keys out of backups is
-the next item on the [roadmap](../roadmap.md).
+That is why volume backups are handled as sensitive. The next item on the
+[roadmap](../roadmap.md) changes this: the files are to be stored wrapped with a secret from a
+Railway service variable, so that a backup holds no working key (decided 2026-12-14, not built).
 
 | Key or certificate | What it proves | Lifetime | Replaced when |
 |--------------------|----------------|----------|---------------|

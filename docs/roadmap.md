@@ -406,9 +406,13 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     and deployed the same day (deployment `4738d45a`): the plane on Railway rewrote 492 objects
     across 258 resource types in 18 s with no failure and recorded coverage `all-v1`. An earlier
     deployment can no longer read the state root, so Railway's redeploy of an earlier deployment
-    must not be used.** Next for this item: keeping the plane's own keys out of volume backups, an
-    off-volume backup and a restore drill ([Keys and credentials](concepts/keys-and-credentials.md)
-    is the map of what exists). The key covers every resource type
+    must not be used.** Next for this item, decided 2026-12-14: the plane's own keys under `pki/`
+    are stored on the volume wrapped (encrypted) with a secret from a Railway service variable,
+    so that a volume backup holds no working key; not built yet. A key split across two
+    platforms was considered and set aside, because an unattended boot would fetch both halves
+    with credentials Railway holds; a dedicated key service is the later step, with Phase 4.
+    After that: an off-volume backup and a restore drill
+    ([Keys and credentials](concepts/keys-and-credentials.md) is the map of what exists). The key covers every resource type
     except Events, Leases and two bookkeeping keys of the API server. A second stamp in the state
     root, `ENCRYPTION_SCOPE`, records the coverage, and an existing deployment rewrites its stored
     objects by itself on its first boot with the new image; a key rotation re-encrypts every
