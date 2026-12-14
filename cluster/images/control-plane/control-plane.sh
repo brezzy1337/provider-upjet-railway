@@ -5,6 +5,9 @@
 # Boots, in order, gating every step on the previous one being READY (not merely
 # started):
 #
+#  0a. the plane's own keys        (with CONTROL_PLANE_PKI_KEY: unpacked from
+#                                   pki.sealed into the run directory, and
+#                                   sealed again when one changed; before etcd)
 #   1. etcd                        (then a maintenance pass: defrag, snapshot)
 #   2. kube-apiserver              (own end-to-end TLS on $CONTROL_PLANE_APISERVER_PORT)
 #  2a. the one door                (applier RBAC and a ValidatingAdmissionPolicy:
@@ -103,6 +106,18 @@ CONTROL_PLANE_FORCE_CHOWN="${CONTROL_PLANE_FORCE_CHOWN:-false}"
 # ---- B3: encryption at rest, audit, credential lifetimes ---------------------
 # Rationale and behaviour: docs/architecture/control-plane.md, "Secrets, audit
 # and credential lifetimes". Only what each variable does is noted here.
+# A traced shell (set -x, bash -x, SHELLOPTS=xtrace) prints every value it
+# expands, so with a wrap key (CONTROL_PLANE_PKI_KEY, see below) set it is
+# refused here, before the first line that expands any key, the encryption
+# keys included, and again in take_pki_keys. pki_key_traced itself expands
+# only the word "set", never a key.
+pki_key_traced() {
+  case "$-" in *x*) ;; *) return 1 ;; esac
+  [ -n "${CONTROL_PLANE_PKI_KEY:+set}${CONTROL_PLANE_PKI_KEY_PREVIOUS:+set}" ]
+}
+if pki_key_traced; then
+  printf '%s [control-plane] FATAL: plane keys: refusing to run traced (set -x) with CONTROL_PLANE_PKI_KEY set. Turn tracing off (set +x, bash without -x, no xtrace in SHELLOPTS) and start again\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2; "${SETTING_ABORT}" 1
+fi
 # Secretbox key for everything the API server stores in etcd, every resource
 # type (32 random bytes, base64; openssl rand -base64 32). See prepare_encryption.
 CONTROL_PLANE_ENCRYPTION_KEY="${CONTROL_PLANE_ENCRYPTION_KEY:-}"
@@ -131,17 +146,6 @@ esac
 # the same value. Set: the keys are kept on the volume as one encrypted and
 # authenticated file, pki.sealed, and unpacked under CONTROL_PLANE_RUN_DIR at
 # boot. Unset: plain files under CONTROL_PLANE_PKI_DIR. See prepare_pki_store.
-# A traced shell (set -x, bash -x, SHELLOPTS=xtrace) prints every value it
-# expands, so with a wrap key set it is refused here, before the first line
-# that expands one, and again in take_pki_keys. pki_key_traced itself expands
-# only the word "set", never a key.
-pki_key_traced() {
-  case "$-" in *x*) ;; *) return 1 ;; esac
-  [ -n "${CONTROL_PLANE_PKI_KEY:+set}${CONTROL_PLANE_PKI_KEY_PREVIOUS:+set}" ]
-}
-if pki_key_traced; then
-  printf '%s [control-plane] FATAL: plane keys: refusing to run traced (set -x) with CONTROL_PLANE_PKI_KEY set. Turn tracing off (set +x, bash without -x, no xtrace in SHELLOPTS) and start again\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2; "${SETTING_ABORT}" 1
-fi
 CONTROL_PLANE_PKI_KEY="${CONTROL_PLANE_PKI_KEY:-}"
 # The key pki.sealed is currently under, when rotating to CONTROL_PLANE_PKI_KEY.
 CONTROL_PLANE_PKI_KEY_PREVIOUS="${CONTROL_PLANE_PKI_KEY_PREVIOUS:-}"
@@ -1864,6 +1868,9 @@ prepare_pki_store() {
       || fail "plane keys: the unwrapped keys under ${PKI_VOLUME_DIR} do not read back as written; ${PKI_SEALED} was left in place. Check the volume and redeploy"
     rm -f -- "${PKI_KEY_STAMP}"
     [ ! -e "${PKI_KEY_STAMP}" ] || fail "plane keys: could not remove ${PKI_KEY_STAMP} before removing ${PKI_SEALED}; ${PKI_SEALED} was left in place. Check the ownership and mode of ${CONTROL_PLANE_STATE_DIR}"
+    # The record's removal reaches the disk before the sealed file's does: a
+    # record without its file is refused (pki_refuse_missing_sealed).
+    pki_sync "${CONTROL_PLANE_STATE_DIR}"
     rm -f -- "${PKI_SEALED}"
     [ ! -e "${PKI_SEALED}" ] || fail "plane keys: could not remove ${PKI_SEALED} after unwrapping it"
     pki_sync "${CONTROL_PLANE_STATE_DIR}"

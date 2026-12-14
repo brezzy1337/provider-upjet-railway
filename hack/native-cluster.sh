@@ -1332,7 +1332,7 @@ token_checks() {
         *) echo "environ of live pid $p is unreadable or empty (state ${st:-unknown})" >&2; exit 1 ;;
       esac
       if printf "%s\n" "$e" | grep -q "^$1="; then
-        echo "pid $p: $({ tr "\0" " " < "/proc/$p/cmdline"; } 2>/dev/null | cut -c1-80)" >&2; exit 1
+        echo "pid $p ($({ cat "/proc/$p/comm"; } 2>/dev/null))" >&2; exit 1
       fi
     done' _ "$env"
   if [ -n "${!env:-}" ]; then

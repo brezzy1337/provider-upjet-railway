@@ -414,7 +414,8 @@ it is on the same filesystem as the state root.
 **The stamp.** `state/PKI_KEY` holds the 16-hex fingerprint of the wrap key `pki.sealed` was last
 written under. Which key a file is under is decided by the tag, not by the stamp, which words
 the messages. It has one more use: it records that this state root's keys were wrapped. A boot
-with a wrap key that finds the record and no `pki.sealed` is refused, whether or not plain files
+with a wrap key that finds the record (a fingerprint) and no `pki.sealed` is refused, unless
+`CONTROL_PLANE_PKI_UNWRAP=true` asks for plain files, and whether or not plain files
 are under `pki/`, so a lost `pki.sealed` is never answered with new keys or with whatever plain
 files happen to be there. The stamp is written after `pki.sealed` is in place and, on the way
 back, removed before it, so no interrupted boot leaves the record without the file.
@@ -445,7 +446,8 @@ Steps 3 and 4 run only when there is something to write: a new plane, a migratio
 a persistent file that `bootstrap_pki` changed on this boot (a renewed certificate, a new SAN
 set, a rotated bearer token), in which case the log says `plane keys: pki.sealed written again (a
 certificate or the token file changed on this boot)`. On any other boot the seal step does not
-write the volume at all.
+write `pki.sealed` again; it writes the record only where that is missing or differs (after a
+restore without it, or an interrupted way back).
 
 A boot interrupted between the rename and the removal of the plain copies leaves `pki.sealed` and
 plain files of the same CA; the next boot unpacks `pki.sealed`, removes the plain files and logs
