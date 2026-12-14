@@ -16,6 +16,7 @@
 * [External names and import](concepts/external-names.md)
 * [State and guardrails](concepts/state-and-guardrails.md)
 * [The publish allowlist](concepts/publish-allowlist.md)
+* [Keys and credentials](concepts/keys-and-credentials.md)
 
 ## Resources
 
@@ -46,6 +47,7 @@
 * [Development reports](reports/README.md)
   * [Phase 2 review](reports/phase-2-review.md)
   * [Phase 1 review](reports/phase-1-review.md)
+  * [2026-12-14](reports/2026-12-14.md)
   * [2026-12-13](reports/2026-12-13.md)
   * [2026-12-10](reports/2026-12-10.md)
   * [2026-12-09](reports/2026-12-09.md)
