@@ -245,7 +245,7 @@ rewrites it nor takes it as covered.
 
 The rewrite runs inside the boot, so it adds to the time until `control plane UP`: under 20 s on a
 fresh state root and about 35 to 70 s on an installed one, on the harness (the 70 s end is one run made before the fix round; the runs are in the
-[2026-12-13 report](../reports/2026-12-13.md); it has not been timed on Railway).
+[2026-12-13 report](../reports/2026-12-13.md); on Railway, the upgrade of 2026-12-14 rewrote 492 objects in 18 s, see the [2026-12-14 report](../reports/2026-12-14.md)).
 
 **The first rewrite is one-way.** Once a state root has been rewritten under this coverage, an
 image from before the coverage can no longer read it: that image decrypts Secrets only, so it

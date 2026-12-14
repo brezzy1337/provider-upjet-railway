@@ -1,6 +1,6 @@
 # Deploy the control plane to Railway
 
-_Last updated 2026-12-13 ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)
+_Last updated 2026-12-14 (the Railway timing of the rewrite); before that 2026-12-13 ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)
 added: the key covers every resource type and a rotation rewrites every stored object, with the
 steps before the upgrade and the recovery switch `CONTROL_PLANE_ENCRYPTION_REWRITE`; its status is
 on the [roadmap](../roadmap.md)); before that 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
@@ -405,7 +405,7 @@ place rewrites nothing and does not log the second line.
 **How long the rewrite takes.** It runs inside the boot, before any controller starts, so it adds
 to the time until `control plane UP`: under 20 s on a fresh state root and about 35 to 70 s on an
 installed one, on the harness (the 70 s end is one run made before the fix round; the runs are in the
-[2026-12-13 report](../reports/2026-12-13.md)). It has not been timed on Railway.
+[2026-12-13 report](../reports/2026-12-13.md)). On Railway, the upgrade of 2026-12-14 rewrote 492 objects in 18 s ([report](../reports/2026-12-14.md)).
 
 **Rotating the key.** The steps are the same as before; what changed is that the boot now
 re-encrypts every stored object, not only Secrets, so it takes longer on an installed plane.
