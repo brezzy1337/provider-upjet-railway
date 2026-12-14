@@ -408,11 +408,23 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     deployment can no longer read the state root, so Railway's redeploy of an earlier deployment
     must not be used.** Next for this item, decided 2026-12-14: the plane's own keys under `pki/`
     are stored on the volume wrapped (encrypted) with a secret from a Railway service variable,
-    so that a volume backup holds no working key; not built yet. A key split across two
+    so that a volume backup holds no working key. **Wrapped plane keys: built on 2026-12-14 on
+    the branch `fix/wrap-plane-keys`; harness-proven only, not merged, not deployed.** With the
+    optional `CONTROL_PLANE_PKI_KEY` set, the volume holds the keys as one encrypted and
+    authenticated file, `pki.sealed`; the first boot with the key wraps the existing keys in
+    place, `CONTROL_PLANE_PKI_KEY_PREVIOUS` rotates the wrap key, and
+    `CONTROL_PLANE_PKI_UNWRAP=true` is the way back. The mechanism and its limits are under
+    **Wrapped plane keys** in
+    [Secrets, audit and credential lifetimes](architecture/control-plane.md#secrets-audit-and-credential-lifetimes),
+    the operator's steps in the runbook, under
+    [Wrapped plane keys](getting-started/deploy-to-railway.md#wrapped-plane-keys), and the runs
+    and the not-run list in
+    [Session 2 of the 2026-12-14 report](reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys).
+    A key split across two
     platforms was considered and set aside, because an unattended boot would fetch both halves
     with credentials Railway holds; a dedicated key service is the later step, with Phase 4.
     After that: an off-volume backup and a restore drill
-    ([Keys and credentials](concepts/keys-and-credentials.md) is the map of what exists). The key covers every resource type
+    ([Keys and credentials](concepts/keys-and-credentials.md) is the map of what exists). The encryption key covers every resource type
     except Events, Leases and two bookkeeping keys of the API server. A second stamp in the state
     root, `ENCRYPTION_SCOPE`, records the coverage, and an existing deployment rewrites its stored
     objects by itself on its first boot with the new image; a key rotation re-encrypts every

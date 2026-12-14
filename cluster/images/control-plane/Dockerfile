@@ -338,8 +338,10 @@ COPY cluster/compositions/ ${CONTROL_PLANE_HOME}/compositions/
 COPY cluster/images/control-plane/manifests/ ${CONTROL_PLANE_HOME}/manifests/
 
 # ---- writable state ---------------------------------------------------------
-# CONTROL_PLANE_STATE_DIR is the one persistent mount: etcd, the PKI, and the
-# VERSION, ENCRYPTION and ENCRYPTION_SCOPE stamps. The why and the guards are
+# CONTROL_PLANE_STATE_DIR is the one persistent mount: etcd, the PKI (plain
+# files under pki/, or the one file pki.sealed with its PKI_KEY stamp when
+# CONTROL_PLANE_PKI_KEY is set), and the VERSION, ENCRYPTION and
+# ENCRYPTION_SCOPE stamps. The why and the guards are
 # documented at CONTROL_PLANE_STATE_DIR in control-plane.sh. Mount the platform
 # volume exactly here. CONTROL_PLANE_REQUIRE_PERSISTENT makes a forgotten mount
 # fail the boot. Starts as root by design; see Step -2 in control-plane.sh.
@@ -352,6 +354,19 @@ ENV CONTROL_PLANE_RUN_UID=${USER_ID}
 # here: its default, auto, is the only value an image should carry, and skip
 # is a recovery switch an operator sets on the service for one boot
 # (control-plane.sh, prepare_encryption).
+# The plane's own keys (the CAs, the service account signing key, the serving
+# and exported client certificates) are stored on the volume as one encrypted
+# and authenticated file, pki.sealed, when the service sets
+# CONTROL_PLANE_PKI_KEY: a second key of the same format (openssl rand -base64
+# 32), also from the platform's secret store, and never the same value as
+# CONTROL_PLANE_ENCRYPTION_KEY. CONTROL_PLANE_PKI_KEY_PREVIOUS names the old
+# key for the one boot that rotates it. Neither has an ENV line here: a secret
+# is a service variable, never part of an image. CONTROL_PLANE_PKI_UNWRAP is
+# not set here either: its default, false, is the only value an image should
+# carry, and true is the way back to plain files that an operator sets on the
+# service (control-plane.sh, step 0a, prepare_pki_store). Without
+# CONTROL_PLANE_PKI_KEY the keys are plain files under CONTROL_PLANE_PKI_DIR
+# and the boot says so in one line.
 ENV CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true
 ENV CONTROL_PLANE_ADMIN_TOKEN_ENABLED=false
 RUN mkdir -p ${CONTROL_PLANE_HOME}/log ${CONTROL_PLANE_HOME}/run ${CONTROL_PLANE_HOME}/cache ${CONTROL_PLANE_HOME}/tf ${CONTROL_PLANE_STATE_DIR} \

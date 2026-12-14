@@ -30,7 +30,7 @@ flowchart LR
 |-------|--------------|------------|--------------|---------------------|
 | **1. Created** | Someone or something generates the secret. | The owner creates the encryption key and the tokens. | The supervisor generates its certificate authorities, certificates and signing key at first boot. | The platform issues a kubeconfig when the plane creates a cluster. |
 | **2. Delivered** | It travels to where it is used. | As a sealed service variable, into the container's environment. | As files under `pki/`, and as Secrets through the API server. | The platform returns the cluster's credential to the provider over its API; the Kubernetes provider copies a workload's Secret to the cluster. |
-| **3. At rest** | It is stored between uses. | In Railway's variable store. | Files on the volume; objects in etcd, encrypted with the encryption key. | In the cluster's own storage, under the platform's control. |
+| **3. At rest** | It is stored between uses. | In Railway's variable store. | Files on the volume, or one encrypted file when the plane's keys are wrapped; objects in etcd, encrypted with the encryption key. | In the cluster's own storage, under the platform's control. |
 | **4. In use** | A process holds it in memory. | Read once by the supervisor, then removed from the environment. | The API server, etcd, Crossplane and the providers. | The workload's pods. |
 | **5. Renewed or rotated** | It is replaced before it expires or after exposure. | The owner sets a new value and redeploys. | The exported client certificates (90 days) are reissued at a boot past their midpoint and the in-container ones at every boot; the cluster and front-proxy CAs have no rotation yet. | The owner rotates the platform token; the cluster credential carries its own expiry. |
 | **6. Retired** | It stops being valid. | The old token is revoked at its source. | A certificate expires; nothing revokes one earlier. | The cluster is deleted, and its credentials with it. |
@@ -42,7 +42,7 @@ flowchart TB
     owner(["Owner"])
 
     subgraph railway["Railway"]
-        vars["Service variables (sealed):<br/>CONTROL_PLANE_ENCRYPTION_KEY<br/>RAILWAY_TOKEN<br/>DIGITALOCEAN_TOKEN<br/>CONTROL_PLANE_DASHBOARD_PASSWORD"]
+        vars["Service variables (sealed):<br/>CONTROL_PLANE_ENCRYPTION_KEY<br/>CONTROL_PLANE_PKI_KEY (optional)<br/>RAILWAY_TOKEN<br/>DIGITALOCEAN_TOKEN<br/>CONTROL_PLANE_DASHBOARD_PASSWORD"]
         subgraph container["The control-plane container"]
             sup["Supervisor<br/>(control-plane.sh)"]
             api["kube-apiserver"]
@@ -50,7 +50,7 @@ flowchart TB
             run["Run directory (ephemeral):<br/>encryption config, function certificates,<br/>dashboard password file"]
         end
         subgraph volume["The volume (state root)"]
-            pki["pki/: three CAs, serving and<br/>client certificates, sa.key"]
+            pki["pki/: three CAs, serving and<br/>client certificates, sa.key<br/>(wrapped: one file, pki.sealed)"]
             etcd[("etcd: every object,<br/>encrypted with the<br/>encryption key")]
             snaps["snapshots/: etcd snapshots"]
         end
@@ -82,6 +82,10 @@ flowchart TB
     sup -. "writes kubeconfig files (admin, applier)<br/>in the container; the owner downloads them" .-> owner
 ```
 
+The picture shows the plane's keys as files under `pki/`. With `CONTROL_PLANE_PKI_KEY` set, the
+volume holds them as one encrypted file, `pki.sealed`, and the working copies are in the run
+directory for the life of the boot ([Created by the supervisor](#the-plane-the-keys-it-creates-for-itself)).
+
 The three sections below follow that picture from top to bottom.
 
 ## Railway: the keys the owner supplies
@@ -92,6 +96,7 @@ cannot be read back from Railway's UI, API or CLI, so the owner's own copy is th
 | Credential | What it is for | How it reaches the plane | Where it rests | Rotation |
 |------------|----------------|--------------------------|----------------|----------|
 | `CONTROL_PLANE_ENCRYPTION_KEY` | Encrypts every object the API server stores in etcd (secretbox), except Events, Leases and two bookkeeping keys. | Railway service variable. Read once at boot, removed from the environment, written to the encryption configuration in the ephemeral run directory. | In Railway, as a sealed variable. Never on the volume in the image (`CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true`), so not in a volume backup. The owner's copy outside Railway is what makes a backup restorable. | Set the new key and pass the old one as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` for one boot; every object is rewritten under the new key ([runbook](../getting-started/deploy-to-railway.md#encryption-at-rest-and-key-rotation)). |
+| `CONTROL_PLANE_PKI_KEY` (optional) | Wraps the plane's own keys, so that the volume holds them as one encrypted file, `pki.sealed`, and no plain key file. It must be a different value from the encryption key. | Railway service variable. Read once at boot, removed from the environment, used to unpack `pki.sealed` into the ephemeral run directory and to write it again. | In Railway, as a sealed variable. Never on the volume, so not in a volume backup; the volume holds only its fingerprint (`PKI_KEY`). The owner's copy outside Railway is what makes `pki.sealed` readable after a loss. | Set the new key and pass the old one as `CONTROL_PLANE_PKI_KEY_PREVIOUS` for one boot; `pki.sealed` is written again under the new key and the keys inside stay the same ([runbook](../getting-started/deploy-to-railway.md#wrapped-plane-keys)). |
 | `RAILWAY_TOKEN` | Lets the Railway provider manage Railway resources, and publish a variable to an allowed service. | Railway service variable. Read once, checked, removed from the environment, written to Secret `railway-creds`. | In Railway (sealed) and in etcd, encrypted. | Create a new token in Railway, replace the variable, redeploy, revoke the old one. |
 | `DIGITALOCEAN_TOKEN` | Lets the DigitalOcean provider create and delete DOKS clusters. | Same path; Secret `digitalocean-creds`. | In Railway (sealed) and in etcd, encrypted. | Created with a 30-day expiry, so it is rotated at least that often: create a new token in DigitalOcean, replace the variable, redeploy, revoke the old one. |
 | `CONTROL_PLANE_DASHBOARD_PASSWORD` | HTTP Basic password of the public admin dashboard. | Railway service variable. Read once, removed from the environment, written, only when the public listener is on, to a mode-600 file in the run directory. | In Railway (sealed). Never on the volume, never in etcd. | Replace the variable and redeploy. |
@@ -100,7 +105,7 @@ Two notes:
 
 - The supervisor's own process keeps its start-up environment for the life of the container. The
   Architecture page records this for the two tokens and the dashboard password; the same follows
-  for the encryption key.
+  for the encryption key and the wrap key.
 - Railway also holds the **volume backups**. What a backup contains is under
   [What a backup holds](#what-a-backup-holds).
 
@@ -113,18 +118,27 @@ machines the customer never sees; here the API server runs inside one Railway co
 supervisor (`control-plane.sh`) creates them at first boot and keeps them on the volume, so that
 a restart does not invalidate every kubeconfig already issued.
 
-**Created by the supervisor.** All of these are made by `bootstrap_pki` and live under `pki/` on
-the volume, in a mode-700 directory. They are files, not objects in etcd, so the encryption key
-does not cover them: a copy of the volume holds them as they are, the three CA keys included.
-That is why volume backups are handled as sensitive. The next item on the
-[roadmap](../roadmap.md) changes this: the files are to be stored wrapped with a secret from a
-Railway service variable, so that a backup holds no working key (decided 2026-12-14, not built).
+**Created by the supervisor.** All of these are made by `bootstrap_pki`. They are files, not
+objects in etcd, so the encryption key does not cover them. How they rest on the volume depends
+on one setting:
+
+- **Unwrapped** (`CONTROL_PLANE_PKI_KEY` unset): files under `pki/` on the volume, in a mode-700
+  directory. A copy of the volume holds them as they are, the three CA keys included, which is
+  why volume backups are handled as sensitive.
+- **Wrapped** (`CONTROL_PLANE_PKI_KEY` set): one encrypted and authenticated file on the volume,
+  `pki.sealed`. The working keys are unpacked into the ephemeral run directory at each boot, so
+  a copy of the volume holds no working key. The identities minted at every boot are not in the
+  file; they exist only in the run directory.
+
+The mechanism and its limits are under **Wrapped plane keys** in
+[Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes);
+whether it is merged and deployed is on the [roadmap](../roadmap.md).
 
 | Key or certificate | What it proves | Lifetime | Replaced when |
 |--------------------|----------------|----------|---------------|
 | Cluster CA (`ca`) | Signs the API server's certificate and every client identity. | 10 years | Never by the supervisor; there is no rotation procedure yet. |
 | Front-proxy CA and client certificate | The API server's extension layer, kept apart from the cluster CA so that it cannot mint ordinary identities. | 10 years | Not rotated. |
-| etcd CA (`etcd-ca`) | Signs only etcd's server and client certificates. | 10 years | Remove its two files and reboot; every etcd certificate is reissued. |
+| etcd CA (`etcd-ca`) | Signs only etcd's server and client certificates. | 10 years | Remove its two files and reboot; every etcd certificate is reissued. With wrapped keys the files are inside `pki.sealed`, so the plane is unwrapped first (not run). |
 | Service-account signing key (`sa.key`) | That a service-account token was issued by this plane. The API server and the controller manager are started with it to sign such tokens; nothing on the plane consumes one today, since the plane's own components sign in with client certificates. | No expiry | Not rotated. |
 | API server serving certificate | To a client, that the endpoint is this plane. | `CONTROL_PLANE_SERVING_CERT_DAYS` (365) | Its names change, it is within 30 days of expiry, or its key no longer matches. |
 | etcd server certificate | To the API server, that it reached this plane's etcd (loopback only). | Same policy as the serving certificate | Within 30 days of expiry, when its key no longer matches, or when the etcd CA changes. |
@@ -174,22 +188,29 @@ token, that is the form to prefer, and this section is where the choice gets rec
 
 ## What a backup holds
 
-| Copy | Encrypted objects | The plane's own keys (`pki/`) | The encryption key |
-|------|-------------------|-------------------------------|--------------------|
-| A Railway volume backup | Yes (all but Events, Leases and two bookkeeping keys) | Yes, as files | No |
-| An etcd snapshot under `snapshots/` | Yes (same) | No | No |
-| The owner's kubeconfig files | No | One client key each | No |
+| Copy | Encrypted objects | The plane's own keys, unwrapped | The plane's own keys, wrapped | The encryption key and the wrap key |
+|------|-------------------|---------------------------------|-------------------------------|-------------------------------------|
+| A Railway volume backup | Yes (all but Events, Leases and two bookkeeping keys) | Yes, as files under `pki/` | Only as `pki.sealed`: no working key | No |
+| An etcd snapshot under `snapshots/` | Yes (same) | No | No | No |
+| The owner's kubeconfig files | No | One client key each | One client key each | No |
+
+A volume backup taken before the keys were wrapped, or while the plane was unwrapped again, holds
+them as files until it ages out or is deleted.
 
 An etcd snapshot or volume backup taken before the plane was upgraded to cover every resource
 type holds the data as it was stored then; see
 [What a rewrite does not remove](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes).
 
-Recovery needs two things kept apart: the backup, and the encryption key. A restored volume
-backup boots with the same key and reads everything. Without the key the objects cannot be read,
-so the owner's copy of the key, kept outside Railway, is the credential that recovery depends on.
-An etcd snapshot alone is not enough for a new volume: the supervisor refuses etcd data without
-the cluster CA from `pki/`, and no copy of `pki/` exists outside the volume today (an open item on
-the [roadmap](../roadmap.md)).
+Recovery needs the backup and the keys, kept apart. With unwrapped plane keys that is the volume
+backup and the encryption key: a restored backup boots with the same key and reads everything,
+and without the key the objects cannot be read. With wrapped plane keys it is the volume backup
+and both keys: without the wrap key the boot stops at `pki.sealed` and the plane's CAs cannot be
+recovered from that backup. So the owner's copies of the keys, kept outside Railway, are the
+credentials that recovery depends on. An etcd snapshot alone is not enough for a new volume: the
+supervisor refuses etcd data without the cluster CA, and no copy of `pki/` or `pki.sealed` exists
+outside the volume today (an open item on the [roadmap](../roadmap.md)). The steps are under
+**Restore** in
+[Capacity](../architecture/control-plane.md#capacity-etcd-quota-snapshots-and-memory).
 
 ## Upstream references
 

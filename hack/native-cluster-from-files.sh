@@ -25,6 +25,18 @@
 # rotation the old key is no longer needed: remove its file, or keep it as
 # tightly as the current one. This wrapper checks that the file is readable,
 # not its mode.
+#
+# Plane keys stored wrapped: name the file that holds the wrap key
+# (openssl rand -base64 32, a key of its own: the supervisor refuses the value
+# of KEYFILE) in CONTROL_PLANE_PKI_KEY_FILE, again a path; the key then
+# reaches the supervisor as CONTROL_PLANE_PKI_KEY, from the file. Give `verify`
+# the same variable and it also checks the key's fingerprint against the state
+# root's record and that the value is on no command line. To rotate the wrap
+# key, name the new key's file in CONTROL_PLANE_PKI_KEY_FILE and the current
+# one's in CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE (it reaches the supervisor as
+# CONTROL_PLANE_PKI_KEY_PREVIOUS) for one boot. Both unset: the plane's keys
+# stay plain files in the state root, as before. A state root that holds
+# pki.sealed boots only with its wrap key.
 # ==============================================================================
 set -euo pipefail
 [ $# -ge 4 ] || { echo "usage: $0 KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE <native-cluster.sh arguments>" >&2; exit 2; }
@@ -39,5 +51,15 @@ if [ -n "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE:-}" ]; then
   [ -r "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE}" ] \
     || { echo "cannot read the previous key file ${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE} (CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE)" >&2; exit 2; }
   CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS="$(cat "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE}")"; export CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS
+fi
+if [ -n "${CONTROL_PLANE_PKI_KEY_FILE:-}" ]; then
+  [ -r "${CONTROL_PLANE_PKI_KEY_FILE}" ] \
+    || { echo "cannot read the plane-key wrap key file ${CONTROL_PLANE_PKI_KEY_FILE} (CONTROL_PLANE_PKI_KEY_FILE)" >&2; exit 2; }
+  CONTROL_PLANE_PKI_KEY="$(cat "${CONTROL_PLANE_PKI_KEY_FILE}")"; export CONTROL_PLANE_PKI_KEY
+fi
+if [ -n "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE:-}" ]; then
+  [ -r "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE}" ] \
+    || { echo "cannot read the previous plane-key wrap key file ${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE} (CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE)" >&2; exit 2; }
+  CONTROL_PLANE_PKI_KEY_PREVIOUS="$(cat "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE}")"; export CONTROL_PLANE_PKI_KEY_PREVIOUS
 fi
 exec "$(dirname "$0")/native-cluster.sh" "$@"
