@@ -338,15 +338,20 @@ COPY cluster/compositions/ ${CONTROL_PLANE_HOME}/compositions/
 COPY cluster/images/control-plane/manifests/ ${CONTROL_PLANE_HOME}/manifests/
 
 # ---- writable state ---------------------------------------------------------
-# CONTROL_PLANE_STATE_DIR is the one persistent mount (etcd, PKI, VERSION); the why and
-# the guards are documented at CONTROL_PLANE_STATE_DIR in control-plane.sh. Mount the
-# platform volume exactly here. CONTROL_PLANE_REQUIRE_PERSISTENT makes a forgotten mount
+# CONTROL_PLANE_STATE_DIR is the one persistent mount: etcd, the PKI, and the
+# VERSION, ENCRYPTION and ENCRYPTION_SCOPE stamps. The why and the guards are
+# documented at CONTROL_PLANE_STATE_DIR in control-plane.sh. Mount the platform
+# volume exactly here. CONTROL_PLANE_REQUIRE_PERSISTENT makes a forgotten mount
 # fail the boot. Starts as root by design; see Step -2 in control-plane.sh.
 ENV CONTROL_PLANE_STATE_DIR=${CONTROL_PLANE_HOME}/state
 ENV CONTROL_PLANE_REQUIRE_PERSISTENT=true
 ENV CONTROL_PLANE_RUN_UID=${USER_ID}
-# B3: the secrets encryption key must come from the platform's secret store,
-# and the static admin bearer token is off; client certificates only.
+# B3: the key that encrypts every resource type at rest must come from the
+# platform's secret store, and the static admin bearer token is off; client
+# certificates only. CONTROL_PLANE_ENCRYPTION_REWRITE is deliberately not set
+# here: its default, auto, is the only value an image should carry, and skip
+# is a recovery switch an operator sets on the service for one boot
+# (control-plane.sh, prepare_encryption).
 ENV CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true
 ENV CONTROL_PLANE_ADMIN_TOKEN_ENABLED=false
 RUN mkdir -p ${CONTROL_PLANE_HOME}/log ${CONTROL_PLANE_HOME}/run ${CONTROL_PLANE_HOME}/cache ${CONTROL_PLANE_HOME}/tf ${CONTROL_PLANE_STATE_DIR} \

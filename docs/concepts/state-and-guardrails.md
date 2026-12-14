@@ -13,7 +13,12 @@ etcd, the database behind the API server, keeps its data on the service's one Ra
 under [the state root](../architecture/control-plane.md#the-state-root), next to the plane's
 certificates. Each `KubernetesCluster`, `Workload` and Railway object is one Kubernetes object
 there, and that object is both the desired state (`spec`) and the record of what exists (`status`
-and the external name). `Secret` objects are encrypted at rest; everything else in etcd is not.
+and the external name).
+
+What the API server stores there is encrypted at rest with one key the owner supplies: every
+resource type except Events, Leases and two bookkeeping keys of the API server
+([Encryption at rest](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes);
+whether the deployed plane has this coverage yet is on the [roadmap](../roadmap.md)).
 
 There is no state file you keep or back up and no Git repository the plane syncs from. The owner
 decided on 2026-12-09 that the plane acts like Terraform inside Railway, with etcd on the volume
@@ -126,7 +131,7 @@ runbook has the banner states, the switch and the repairs:
 
 ## What is built and what is planned
 
-As of 2026-12-10, of the order the owner set (identity, one door, plan/apply, the UI):
+As of 2026-12-13, of the order the owner set (identity, one door, plan/apply, the UI):
 
 - **Built, merged and deployed to Railway:** the dashboard generator's read-only identity
   (PR #42), the one door with the applier and its guard (PR #43), and the publish allowlist check

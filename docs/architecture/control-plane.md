@@ -135,7 +135,8 @@ the endpoint to Railway, is proven on the harness only; EKS and GKE follow in Ph
 Everything that must survive a redeploy lives under one directory, `CONTROL_PLANE_STATE_DIR` (default
 `/var/lib/control-plane/state`), which is the single volume mount: `etcd/` (the data), `pki/` (cluster
 CA, service-account signing key, front-proxy CA, client certs and, when enabled, the bearer token) and
-`VERSION`.
+the stamps `VERSION`, `ENCRYPTION` and `ENCRYPTION_SCOPE` (the last two are described under
+[Secrets, audit and credential lifetimes](#secrets-audit-and-credential-lifetimes)).
 Keeping only etcd persistent, as Phase 1 did, meant every redeploy minted a new CA against old data
 and invalidated every kubeconfig ever issued (finding B1 of the [Phase 1 review](../reports/phase-1-review.md)).
 
@@ -174,19 +175,144 @@ Railway deployment existed before this change.
 
 ## Secrets, audit and credential lifetimes
 
-**Secrets at rest.** The API server encrypts `Secret` objects in etcd with secretbox
-(`--encryption-provider-config`). The key is 32 random bytes, base64, supplied as `CONTROL_PLANE_ENCRYPTION_KEY`
+**Encryption at rest.** _Whether this coverage is merged and deployed is stated once, in the entry
+"Encryption at rest for every resource type" of the [roadmap](../roadmap.md). This part owns the
+mechanism and its limits; the operator's steps are in the runbook, under
+[Encryption at rest and key rotation](../getting-started/deploy-to-railway.md#encryption-at-rest-and-key-rotation),
+and the runs with their figures are in the [2026-12-13 report](../reports/2026-12-13.md)._
+
+The API server encrypts every resource type it stores in etcd with secretbox
+(`--encryption-provider-config`): the built-in types and every custom resource, the kinds of a
+provider or an XRD added later included, because the EncryptionConfiguration names the wildcard
+`*.*` and keeps no list of types.
+
+Four things are stored unencrypted:
+
+- **Two resource types, `events` and `leases.coordination.k8s.io`**, because they are short-lived
+  and rewritten constantly. They are listed before the wildcard, since kube-apiserver uses the
+  first entry that names a resource.
+- **Two internal bookkeeping keys of the API server**, which it writes without a REST type: its
+  own address lease under `/registry/masterleases/` and the service IP allocation map under
+  `/registry/ranges/`. No EncryptionConfiguration entry reaches them.
+
+None of the four is meant to hold credentials. Events are the one of the four that carries text
+derived from the objects: names and the reason text of reconcile steps, including error messages
+from providers, which can quote what a provider was given. They expire after about an hour: the
+supervisor does not pass `--event-ttl` to kube-apiserver, so the Kubernetes default of one hour
+applies.
+
+The key is 32 random bytes, base64, supplied as `CONTROL_PLANE_ENCRYPTION_KEY`
 from the platform's secret store; the image sets `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true`, so a missing key
 fails the boot there, while the native harness generates one under `pki/` with a warning. The key
 itself never touches the volume when supplied externally: the EncryptionConfiguration is written
 under `run/` each boot, and the key is removed from the supervisor's environment before any
 component starts, so no child process inherits it. A key that is not exactly the base64 of 32 bytes
-is refused. A fingerprint of the key in use is stamped at `state/ENCRYPTION`; a boot with
-a different key is refused unless the previous key is passed as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`, in which
-case the supervisor re-encrypts every Secret under the new key after the API server is up and moves
-the stamp. First enablement follows the same path, so Secrets written before encryption was on are
-rewritten too. A volume snapshot without the key yields ciphertext for Secrets; everything else in
-etcd is unencrypted at rest, as in any Kubernetes cluster.
+is refused. At boot the supervisor logs the coverage and the key's fingerprint, never the key:
+
+```
+encryption at rest: every resource type (all but events, leases.coordination.k8s.io), secretbox, key <fingerprint>
+```
+
+Two stamps in the state root say what the data in etcd is under. `state/ENCRYPTION` holds the
+16-hex fingerprint of the key every object was last rewritten under, and `state/ENCRYPTION_SCOPE`
+holds the name of the coverage it was last rewritten under, `all-v1` today (the name changes
+whenever the coverage does). The stamps are files on the volume: they are not part of the data in
+etcd, and so not part of an etcd snapshot (see **Restore** under
+[Capacity](#capacity-etcd-quota-snapshots-and-memory)). When a stamp is missing, or the key stamp
+names another key than the boot runs with,
+the supervisor rewrites every stored object once the API server is up and before any controller
+starts (`finish_encryption`): Secrets first, then every other type the API server's discovery
+lists, each object read through the API and written back unchanged, so the API server stores it
+again under the current key. Only then are both stamps written, and the boot logs:
+
+```
+encryption at rest: rewrote <M> object(s) across <N> resource type(s) under key <fingerprint> in <s>s, 0 failures; coverage all-v1 recorded
+```
+
+Three cases take that path:
+
+- **A new state root.** Whatever the first boot has stored by then is rewritten.
+- **A key rotation.** A boot with a key other than the stamped one is refused unless the previous
+  key is passed as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`; with it, the previous key is kept for
+  reading and every object is re-encrypted under the new one, not only Secrets.
+- **A state root from before coverage was recorded.** The key is the same and nothing is asked of
+  the operator: an existing deployment brings its stored objects under the coverage by itself on
+  its first boot with an image that records it.
+
+One case is refused instead: a state root whose `ENCRYPTION_SCOPE` holds a value the image does
+not know fails the boot. The image cannot tell what such a state root is under, so it neither
+rewrites it nor takes it as covered.
+
+The rewrite runs inside the boot, so it adds to the time until `control plane UP`: under 20 s on a
+fresh state root and about 35 to 70 s on an installed one, on the harness (the 70 s end is one run made before the fix round; the runs are in the
+[2026-12-13 report](../reports/2026-12-13.md); it has not been timed on Railway).
+
+**The first rewrite is one-way.** Once a state root has been rewritten under this coverage, an
+image from before the coverage can no longer read it: that image decrypts Secrets only, so it
+fails on every other type. The `VERSION` stamp does not cover this case. The supervisor says so in
+the log before the first rewrite of an installed state root (`Once it completes, an image from
+before this coverage can no longer read the state root; going back needs a backup taken before
+this boot`). Going back means restoring a
+volume backup taken before the upgrade.
+
+**When a rewrite fails.** The boot fails with neither stamp moved, so the next boot runs the whole
+rewrite again; what the failed run already rewrote costs the next one a read and no write. Each
+failure is a `WARNING` that names the resource type and the object, never its content. There are
+two ways to a running plane before the cause is removed, one per case:
+
+- **The recovery switch, for a coverage rewrite.** `CONTROL_PLANE_ENCRYPTION_REWRITE` is `auto`
+  (the default) or `skip`. With `skip` and the key unchanged, the plane boots without rewriting,
+  moves neither stamp and logs a `WARNING` (`encryption at rest:
+  CONTROL_PLANE_ENCRYPTION_REWRITE=skip, so the stored objects were not rewritten and coverage
+  all-v1 is not recorded; ...`). Objects written from then on are encrypted; earlier ones stay as
+  they were. Because no stamp moved, the first boot without the setting runs the rewrite. `skip`
+  is refused with a `FATAL` on a key rotation, where the key swap below is the way out, and it is
+  ignored with a `WARNING` on a state root that has no key stamp yet.
+- **The key swap, for a rotation.** With the two keys swapped (the old one as
+  `CONTROL_PLANE_ENCRYPTION_KEY`, the new one as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`) the key
+  stamp matches the current key again, so that boot asks for no rewrite and reads objects under
+  either key. The `FATAL` line of a failed rotation names the swap. When the coverage is also
+  still to record (a rotation on the same boot as the upgrade), the swapped boot would rewrite
+  for the coverage, so the `FATAL` names the swap together with
+  `CONTROL_PLANE_ENCRYPTION_REWRITE=skip`, which is honoured on that boot; the setting is removed
+  again when the keys are swapped back. While the keys are swapped, new writes go under the old key again. For a
+  rotation made because the old key may be known to someone else, that is the wrong state to stay
+  in: remove the cause and complete the rotation.
+
+**Webhooks.** The rewrite runs before Crossplane and the providers start, so at that point of the
+boot nothing serves an admission or conversion webhook. With `CONTROL_PLANE_ENABLE_WEBHOOKS=true`
+and a rewrite due, the supervisor logs a `WARNING` that says so: a write the API server must send
+to a webhook whose backend is not running yet can be refused, which fails the rewrite. Whether
+that combination has been run is in the report's not-run list.
+
+**What a rewrite does not remove.** A rewrite stores the current version of each object again. It
+does not go back over what was stored earlier:
+
+- **Earlier revisions inside etcd**, until they are compacted. kube-apiserver compacts on its own
+  default interval of five minutes, and etcd runs with `--auto-compaction-retention 1` (one hour).
+  The supervisor's maintenance pass compacts only while an etcd alarm is raised.
+- **Free pages of the database file**, which keep earlier bytes until etcd reuses them or the
+  database is defragmented. The maintenance pass defragments only when a quarter or more of the
+  file, or over 100 MiB, is free inside it, or under an alarm
+  ([Capacity](#capacity-etcd-quota-snapshots-and-memory)); nothing defragments because a rewrite
+  ran.
+- **etcd's write-ahead log segments**, which keep earlier writes until etcd purges them. The
+  supervisor passes etcd no flag for this and purges nothing itself, so etcd's defaults decide
+  when a segment goes.
+- **etcd snapshots under `state/snapshots`** taken before the rewrite, which hold the data as it
+  was stored then, until the maintenance pass rotates them out (it keeps
+  `CONTROL_PLANE_ETCD_SNAPSHOT_KEEP`, two by default).
+- **Volume backups** taken before the rewrite, which hold the same, until the platform's
+  retention removes them (Railway's is under
+  [Capacity](#capacity-etcd-quota-snapshots-and-memory)).
+- **The two bookkeeping keys** named above, which the API server writes itself.
+
+A value that was stored before the upgrade, and whose exposure through an old backup or snapshot
+would matter, should be rotated at its source after the upgrade, and the old snapshots under
+`state/snapshots` and the old volume backups aged out or deleted.
+
+A volume snapshot taken after the rewrite, read without the key, yields ciphertext for everything
+but the four prefixes above, as far as the current revisions go.
 
 **Audit.** With `CONTROL_PLANE_AUDIT_ENABLED` (default on) the API server writes a JSON audit log to
 `CONTROL_PLANE_AUDIT_LOG_PATH` (default `log/audit.log`, rotated at 20 MB, three backups, seven days). The
@@ -1318,7 +1444,9 @@ own `--auto-compaction-retention 1` would compact within the hour; the pass does
 
 **Restore.** The image ships `etcdutl`. Snapshots live on the same volume as the database, so they
 are a rollback aid, not a backup: anything that takes the volume takes them, and any volume backup
-or export includes them (Secrets inside are secretbox ciphertext, everything else is plaintext).
+or export includes them (what is ciphertext inside a snapshot, and what a snapshot from before
+the current coverage holds, is under **What a rewrite does not remove** in
+[Encryption at rest](#secrets-audit-and-credential-lifetimes)).
 Copy them off the volume for a real backup. Since 2026-12-10 Railway's built-in volume backup
 schedule is on for the volume, the owner's choice after a comparison of off-volume options (a
 second volume is not possible: Railway allows one volume per service). This is owner-reported:
@@ -1341,9 +1469,22 @@ and start the service. The PKI on the same volume still matches the restored dat
 `etcdutl` works on the file offline, so no etcd certificate is involved, and the etcd CA on the same
 volume still signs the running member's certificates). A restore rewinds the
 cluster: managed resources created after the snapshot vanish from the API while the Railway objects
-they created still exist, and Crossplane will not adopt them, so reconcile against Railway by hand. A
-snapshot taken before an encryption-key rotation holds Secrets under the old key: boot with that key
-as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` and remove `state/ENCRYPTION` so they are re-encrypted. The restore
+they created still exist, and Crossplane will not adopt them, so reconcile against Railway by hand.
+
+After restoring an etcd snapshot, and before the service starts, always remove the stamps' claim
+that the data is covered. The two encryption stamps live on the volume, not in the snapshot, so
+they still describe the data that was moved aside, and a restored older snapshot would otherwise
+be taken as covered:
+
+- **Always remove `state/ENCRYPTION_SCOPE`.** The next boot then rewrites every restored object
+  under the current coverage, whatever the snapshot's age.
+- **When the snapshot predates an encryption-key rotation**, it holds its objects under the old
+  key: also pass that key as `CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS` and remove
+  `state/ENCRYPTION`, so the objects are read with the old key and re-encrypted under the current
+  one.
+
+This is from the supervisor's stamp logic; the restore of a snapshot from before the coverage is
+in the not-run list of the [2026-12-13 report](../reports/2026-12-13.md). The restore
 path is not exercised end to end yet; `etcdutl snapshot status` on every harness snapshot is.
 
 **Memory.** Every component is a Go process, and a container at its memory limit gets an OOM kill

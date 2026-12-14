@@ -233,6 +233,39 @@
 # dies again within ten minutes of its start. The dashboard needs jq, GNU
 # timeout and pkill on the host (procps; verify uses pgrep everywhere anyway).
 #
+# Encryption at rest: the supervisor stores every resource type encrypted
+# (secretbox, one key), all but Events and Leases, and records the key's
+# fingerprint and the coverage in two stamps in the state root (ENCRYPTION and
+# ENCRYPTION_SCOPE). `verify` proves it on the running plane (encryption_probe,
+# whose comment owns the list): a Secret it creates is stored with the
+# secretbox header, both stamps are there, one read of the whole etcd keyspace
+# finds every key under /registry stored under the stamped key except the
+# keys of the two exempt types and of the API server's own bookkeeping
+# (/registry/events/, /registry/leases/, /registry/masterleases/,
+# /registry/ranges/), named samples (a ConfigMap, a CustomResourceDefinition,
+# a custom resource; a Lease stored as it is) say so one by one, and, when
+# `up` was started with stderr in a file, the supervisor's coverage line and
+# the line of its completed rewrite are in its log. Only key paths and the
+# fixed value header are ever read into a variable or printed, never a value.
+# The rewrite of an installed state root (a coverage upgrade) and the key
+# rotation happen at boot, and verify restarts no supervisor, so they are not
+# driven from here: when the last boot in the log was one of them its checks
+# run (the log lines, no value left under the old key, a supervisor-applied
+# object's last-applied-configuration unchanged against the hash an earlier
+# verify recorded), and otherwise each is one SKIP line that names the manual
+# steps (`down`, remove ENCRYPTION_SCOPE or boot with a new key and the old
+# one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, `up >FILE 2>&1`, `verify`).
+# A rewrite skipped on request (CONTROL_PLANE_ENCRYPTION_REWRITE=skip on a boot
+# where one was due, the key unchanged) is recognised from the log as well:
+# when the last boot logged the supervisor's WARNING for it, one check
+# requires that WARNING, an ENCRYPTION_SCOPE stamp that did not move and the UP
+# banner, and the checks that assert a recorded coverage (the coverage stamp,
+# the whole-keyspace read, the samples of objects written before that boot,
+# the completed rewrite, the upgrade) are SKIP lines that say the rewrite was
+# skipped on request; the Secret and the ConfigMap verify writes itself are
+# still required to be stored encrypted. Without that WARNING in the last
+# boot's lines, or with a log that cannot be read, nothing is skipped.
+#
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
 set -euo pipefail
@@ -4153,6 +4186,428 @@ one_door_states_cases() {
     one_door_restore "$log" || return 0
 }
 
+# ---- encryption at rest ------------------------------------------------------
+# Mirrors of the supervisor's settings (control-plane.sh, "Step 1b"): the name
+# of the coverage it records in the ENCRYPTION_SCOPE stamp, and the exempt
+# types as its coverage log line prints them. A coverage change there changes
+# both here.
+ENCRYPTION_SCOPE_WANT="all-v1"
+ENCRYPTION_EXEMPT_WANT="events, leases.coordination.k8s.io"
+# The etcd key prefixes whose values are stored as they are, as a pattern on a
+# line of the scan table ("STATE KEY"): the two exempt types, and the API
+# server's own bookkeeping, which has no REST API and is written by the API
+# server itself (its address leases, the allocation maps).
+ENCRYPTION_PLAIN_RE='^[^ ]+ /registry/(events|leases|masterleases|ranges)/'
+# A harness plane holds a few hundred keys (its CRDs alone are more than a
+# hundred); a scan that saw fewer than this did not see the keyspace.
+ENCRYPTION_SCAN_MIN=100
+# The fixed part of the WARNING the supervisor logs on a boot where a rewrite
+# of the stored objects was due and CONTROL_PLANE_ENCRYPTION_REWRITE=skip held
+# it back (control-plane.sh; a change of that line changes this).
+ENCRYPTION_SKIP_WARNING="CONTROL_PLANE_ENCRYPTION_REWRITE=skip, so the stored objects were not rewritten"
+# The scratch directory of a running encryption_probe, for its EXIT trap.
+ENCRYPTION_PROBE_WORK=""
+# encryption_probe_cleanup: remove the probe's scratch directory. Called at the
+# probe's end and from its EXIT trap, so the directory goes on every way out
+# (the normal one, an aborted or an interrupted verify). Never fails.
+encryption_probe_cleanup() {
+  [ -z "${ENCRYPTION_PROBE_WORK}" ] || rm -rf -- "${ENCRYPTION_PROBE_WORK}" 2>/dev/null || true
+  ENCRYPTION_PROBE_WORK=""
+}
+
+# encryption_scan TABLE: read every key under /registry once and write one
+# line per key to TABLE, "STATE KEY", where STATE says how the value is stored:
+#   key-<16 hex>  under secretbox, with the key of that name (the fixed header
+#                 k8s:enc:secretbox:v1:key-<16 hex>: and nothing after it);
+#   enc-other     under another k8s:enc: header;
+#   plain         with no encryption header.
+# No byte of a value past that header is ever kept: the table holds key paths
+# and states only.
+#
+# One etcdctl call for the whole keyspace: `-w fields` prints every key and
+# every value as a Go-quoted string on a line of its own ("Key" : "...",
+# "Value" : "..."), so a value's first bytes are read without decoding
+# anything and without a process per key; cut keeps the first 1024 bytes of
+# each line (a value can be megabytes, a key path is far shorter) and one awk
+# reads the result. Returns 1, and the caller must then ignore TABLE, when
+# etcd cannot be read or the output is not what is expected: no key at all, a
+# key without a value, or a number of keys other than the "Count" etcd
+# reports. An empty or unreadable scan never passes.
+encryption_scan() {
+  ( set -o pipefail
+    ectl get /registry --prefix -w fields 2>/dev/null \
+      | LC_ALL=C cut -b1-1024 \
+      | LC_ALL=C awk '
+          substr($0, 1, 9) == "\"Key\" : \"" {
+            if (pending) bad = 1
+            key = substr($0, 10); sub(/"$/, "", key); pending = 1; nk++; next
+          }
+          substr($0, 1, 11) == "\"Value\" : \"" {
+            if (!pending) { bad = 1; next }
+            v = substr($0, 12); st = "plain"
+            if (substr(v, 1, 25) == "k8s:enc:secretbox:v1:key-") {
+              fp = substr(v, 26, 16)
+              if (length(fp) == 16 && fp ~ /^[0-9a-f]+$/ && substr(v, 42, 1) == ":") st = "key-" fp
+              else st = "enc-other"
+            } else if (substr(v, 1, 8) == "k8s:enc:") st = "enc-other"
+            print st, key; pending = 0; nv++; next
+          }
+          substr($0, 1, 10) == "\"Count\" : " { count = substr($0, 11) + 0; counted = 1 }
+          END { if (bad || pending || nk == 0 || nk != nv || (counted && count != nk)) exit 1 }' ) > "$1"
+}
+# encryption_state TABLE KEY: the STATE of KEY in the scan table, or nothing
+# when the key is not in it. Never fails.
+encryption_state() { awk -v k="$2" '$2 == k { print $1; exit }' "$1" 2>/dev/null || true; }
+
+# encryption_boot_lines SUPLOG: what the supervisor's last boot in SUPLOG
+# logged about encryption, one line each: the line that announces a rewrite of
+# an installed state root when there is one (a key rotation, or a state root
+# not yet rewritten under the coverage), the coverage line, the line of the
+# completed rewrite when there was one, the WARNING of a rewrite skipped on
+# request (ENCRYPTION_SKIP_WARNING) when there is one, and a bare "UP" when
+# the boot reached its banner. The last boot: a file appended to across boots
+# holds older ones, and every boot logs the coverage line once, so everything
+# before the last one (and the announcement just before it) is dropped.
+# The WARNING is taken on either side of the coverage line, the harness not
+# depending on where the supervisor logs it: after a coverage line whose boot
+# has not reached UP yet it belongs to that boot, anywhere else to the boot
+# whose coverage line comes next. One logged after the UP banner, or by a boot
+# that follows one that died between its coverage line and UP, is therefore
+# not counted: the probe then skips nothing and its checks fail. Never fails.
+encryption_boot_lines() {
+  awk -v skipw="${ENCRYPTION_SKIP_WARNING}" '
+    /rotating the encryption key \(/ || /this state root has not been rewritten under coverage / { pend = pend $0 "\n"; next }
+    index($0, skipw) { if (seg != "" && !up) seg = seg $0 "\n"; else pend = pend $0 "\n"; next }
+    /encryption at rest: every resource type \(/ { seg = pend $0 "\n"; pend = ""; up = 0; next }
+    /encryption at rest: rewrote / { if (seg != "") seg = seg $0 "\n"; next }
+    /control plane UP/ { if (seg != "" && !up) { seg = seg "UP\n"; up = 1 } }
+    END { printf "%s", seg }' "$1" 2>/dev/null || true
+}
+# encryption_lines_have LINES TEXT: a line of LINES holds TEXT (a fixed string).
+encryption_lines_have() { grep -qF -- "$2" <<<"$1"; }
+# encryption_lines_rewrote LINES FP: LINES hold the line of a completed
+# rewrite under key FP: at least one object and one type, 0 failures, and the
+# coverage recorded.
+encryption_lines_rewrote() {
+  [ -n "$2" ] || return 1
+  grep -qE "encryption at rest: rewrote [1-9][0-9]* object\(s\) across [1-9][0-9]* resource type\(s\) under key $2 in [0-9]+s, 0 failures; coverage ${ENCRYPTION_SCOPE_WANT} recorded" <<<"$1"
+}
+# encryption_lines_up LINES: the boot the lines are from reached its UP banner.
+encryption_lines_up() { grep -qx UP <<<"$1"; }
+# encryption_lines_skipped LINES SCOPE: the boot the lines are from skipped its
+# rewrite on request and says so consistently: it logged the WARNING, the
+# coverage stamp did not move (SCOPE, the content of ENCRYPTION_SCOPE or
+# nothing when the file is absent, is not the coverage name) and it reached
+# its UP banner.
+encryption_lines_skipped() {
+  encryption_lines_have "$1" "${ENCRYPTION_SKIP_WARNING}" && [ "$2" != "${ENCRYPTION_SCOPE_WANT}" ] && encryption_lines_up "$1"
+}
+
+# encryption_last_applied RESOURCE: the kubectl.kubernetes.io/last-applied-
+# configuration annotation of the cluster-scoped RESOURCE (type/name), or
+# nothing. It is what `kubectl apply` compares against on the supervisor's
+# next boot, so it has to come through a rewrite of the stored objects as it
+# was. Never fails; the caller hashes or greps it and never prints it.
+encryption_last_applied() {
+  "$BIN/kubectl" --kubeconfig "$KC" get "$1" \
+    -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}' 2>/dev/null || true
+}
+# encryption_last_applied_clean ANNOTATION: the annotation holds none of the
+# fields only the API server sets. `kubectl apply` writes the manifest it was
+# given there; an object read back from the API and written again through a
+# client that maintains the annotation would put those fields in it, and the
+# supervisor's next apply of that object would then fail. A shell function,
+# so the annotation is on no command line.
+encryption_last_applied_clean() { ! grep -qE '"(resourceVersion|uid|managedFields)":' <<<"$1"; }
+
+# encryption_probe: every resource type is stored encrypted at rest. On the
+# running plane, in this order:
+#   1. the ENCRYPTION_SCOPE stamp holds the coverage name (the key stamp is
+#      checked by the caller, just before);
+#   2. one read of the whole etcd keyspace (encryption_scan): every key under
+#      /registry carries the secretbox header with the key the ENCRYPTION
+#      stamp names, all but the keys under the four prefixes of
+#      ENCRYPTION_PLAIN_RE. On a failure the offending key paths are printed
+#      (ten at most, and their number), never a value;
+#   3. named samples out of the same read, so a regression reads clearly: a
+#      ConfigMap and a Lease the probe creates (default/encryption-probe, deleted at
+#      the end), a CustomResourceDefinition and one custom resource of the
+#      plane's own are under the key, and the Lease is stored as it is;
+#   4. a supervisor-applied object carries a last-applied-configuration
+#      annotation with no server-set field in it;
+#   5. when the supervisor's log can be read (`up >FILE 2>&1`), the lines of
+#      its last boot: the coverage line with the stamped key, and the line of
+#      the completed rewrite when that boot made one.
+#
+# The rewrite of an installed state root and the key rotation happen at boot,
+# and verify restarts no supervisor: it attaches to the plane `up` started in
+# another process, which holds the secrets. So those two are not driven from
+# here; they are recognised. When the last boot in the log was one of them,
+# its checks run (6 and 7 below); otherwise each prints one SKIP line that
+# says how to make that boot. The procedures, with the plane stopped
+# (`down`) in between:
+#   upgrade:  remove ${CONTROL_PLANE_STATE_DIR}/ENCRYPTION_SCOPE (the key
+#             stamp stays), `up >FILE 2>&1` with the same key, `verify`;
+#   rotation: `up >FILE 2>&1` with a new key as CONTROL_PLANE_ENCRYPTION_KEY
+#             and the one the state is under as
+#             CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS (environment only;
+#             hack/native-cluster-from-files.sh reads it from the file named
+#             by CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE), `verify`. The
+#             state is under the new key from then on: later boots take the
+#             new key file, or rotate back the same way.
+#   6. upgrade: the boot logged that the state root had not been rewritten
+#      under the coverage yet, completed the rewrite with 0 failures and
+#      reached its UP banner (which includes the supervisor's own `kubectl
+#      apply` of its ProviderConfigs);
+#   7. rotation: the boot logged the rotation from the old key to the stamped
+#      one, kept the old key for reading, completed the rewrite and reached
+#      UP, and the read of 2 finds no value under the old key;
+#   8. after either: the annotation of 4 has the hash a verify recorded for
+#      the same object under an earlier supervisor, so before that boot
+#      (${HOME_DIR}/encryption-last-applied.sha256, written by every verify
+#      that has no such comparison to make): the object came through the
+#      rewrite with it unchanged. Run verify before the restart, or this is
+#      one SKIP line.
+#
+# A rewrite skipped on request is recognised the same way, from the log. A
+# boot with CONTROL_PLANE_ENCRYPTION_REWRITE=skip on which a rewrite was due
+# (the key unchanged) rewrites nothing, moves no stamp and logs a WARNING
+# (ENCRYPTION_SKIP_WARNING): the plane then runs, on purpose, without the
+# coverage recorded. When the last boot's lines hold that WARNING, one check
+# says so first: it passes when the WARNING is there, ENCRYPTION_SCOPE is
+# absent or does not hold the coverage name, and the boot reached UP. With the
+# WARNING and the stamp not at the coverage name, the checks that assert a
+# recorded coverage are SKIP lines that give that reason: 1, 2, the two
+# samples of 3 that read objects written before that boot (the
+# CustomResourceDefinition and the custom resource), the completed rewrite of
+# 5, and 6. The ConfigMap and the Lease of 3, written by this verify, are
+# still checked, and so are 4 and the coverage line of 5. Nothing is skipped
+# without the WARNING in the last boot's lines, nor when the log cannot be
+# read, nor when the stamp holds the coverage name beside the WARNING (the
+# first check then fails and every other one runs).
+#
+# The scratch directory (the scan table) is removed on every way out:
+# encryption_probe_cleanup at the end, and an EXIT trap for a verify that is
+# aborted or interrupted meanwhile, as one_door_states_probe does. The traps
+# that were set when the probe started are put back when it ends.
+# Runs inside verify (it uses `check`, `fails` and KC).
+encryption_probe() {
+  # Not the name of the caller's Secret (b3-probe): its audit check reads every
+  # audit line that carries that name.
+  local k=("$BIN/kubectl" --kubeconfig "$KC") probe=encryption-probe
+  local stamp="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION" scope_stamp="${CONTROL_PLANE_STATE_DIR}/ENCRYPTION_SCOPE"
+  local record="${HOME_DIR}/encryption-last-applied.sha256"
+  local fp="" work="" table="" scanned=0 scan_ok=0 total=0 covered=0 off="" off_n=0 st fn1 c
+  local crd=providerconfigs.railway.crossplane.io cr="" la_res="" la="" la_now="" rec_res="" rec_hash="" rec_boot="" la_keep=0 boot=unknown
+  local sup="" suplog="" lines="" rot="" rot_old="" rot_new="" rewrote_installed=0
+  local scope_now="" skipped=0 prev_traps=""
+  # What a SKIP line says in place of a check that asserts a recorded coverage.
+  local skip_why="coverage ${ENCRYPTION_SCOPE_WANT} is not recorded because the rewrite was skipped on request: CONTROL_PLANE_ENCRYPTION_REWRITE=skip on the last boot; remove the setting and restart, the next boot runs the rewrite"
+
+  # The supervisor's own lines, when its stderr is a file. Read first: they
+  # say whether the last boot skipped its rewrite on request.
+  sup="$(sup_pid || true)"
+  [ -z "$sup" ] || boot="${sup}-$(awk '{ print $22 }' "/proc/${sup}/stat" 2>/dev/null || true)"
+  if [ -n "$sup" ] && [ -f "/proc/${sup}/fd/2" ] && [ -r "/proc/${sup}/fd/2" ]; then suplog="/proc/${sup}/fd/2"; fi
+  [ -z "$suplog" ] || lines="$(encryption_boot_lines "$suplog")"
+  scope_now="$(cat "$scope_stamp" 2>/dev/null || true)"
+  if [ -n "$suplog" ] && encryption_lines_have "$lines" "${ENCRYPTION_SKIP_WARNING}"; then
+    check "rewrite skipped on request: the last boot logged the CONTROL_PLANE_ENCRYPTION_REWRITE=skip WARNING, moved no coverage stamp (ENCRYPTION_SCOPE is absent or does not hold ${ENCRYPTION_SCOPE_WANT}) and reached 'control plane UP'" \
+      encryption_lines_skipped "$lines" "$scope_now"
+    # Skipped only while the stamp agrees with the WARNING; with the coverage
+    # name in the stamp every check below runs as on any other boot.
+    [ "$scope_now" = "${ENCRYPTION_SCOPE_WANT}" ] || skipped=1
+  fi
+
+  if [ "$skipped" = 1 ]; then
+    printf 'SKIP  encryption coverage stamped in the state root (ENCRYPTION_SCOPE holds %s): %s\n' "${ENCRYPTION_SCOPE_WANT}" "$skip_why"
+  else
+    check "encryption coverage stamped in the state root (ENCRYPTION_SCOPE holds ${ENCRYPTION_SCOPE_WANT})" bash -c \
+      '[ "$(cat "$1")" = "$2" ]' _ "$scope_stamp" "${ENCRYPTION_SCOPE_WANT}"
+  fi
+  fp="$(cat "$stamp" 2>/dev/null || true)"
+  [[ "$fp" =~ ^[0-9a-f]{16}$ ]] || fp=""
+
+  # The two objects the samples need, made before the read so it holds them.
+  "${k[@]}" -n default delete configmap "$probe" --ignore-not-found >/dev/null 2>&1 || true
+  "${k[@]}" -n default delete lease.coordination.k8s.io "$probe" --ignore-not-found >/dev/null 2>&1 || true
+  check "encryption probe objects are created (ConfigMap default/${probe} and Lease default/${probe})" bash -c '
+    "$1" --kubeconfig "$2" -n default create configmap "$3" --from-literal=k=v >/dev/null || exit 1
+    printf "apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata:\n  name: %s\n  namespace: default\nspec:\n  holderIdentity: native-cluster-verify\n" "$3" \
+      | "$1" --kubeconfig "$2" create -f - >/dev/null' _ "$BIN/kubectl" "$KC" "$probe"
+
+  # Under NATIVE_WORK, not /tmp: the table holds key paths of the plane's etcd, and the work tree is the harness's private, git-ignored area.
+  work="$(mktemp -d "${NATIVE_WORK}/encryption-probe.XXXXXX")" || work=""
+  if [ -z "$work" ]; then
+    printf 'FAIL  encryption at rest could not be checked: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
+    "${k[@]}" -n default delete configmap "$probe" --ignore-not-found >/dev/null 2>&1 || true
+    "${k[@]}" -n default delete lease.coordination.k8s.io "$probe" --ignore-not-found >/dev/null 2>&1 || true
+    return 0
+  fi
+  # Removed on every way out from here on. The traps set at this point (none,
+  # where verify calls the probe today) are kept and put back at the end, so
+  # another probe's trap is neither lost nor left pointing at this one.
+  prev_traps="$(trap -p EXIT INT TERM)"
+  ENCRYPTION_PROBE_WORK="$work"
+  trap encryption_probe_cleanup EXIT
+  trap 'exit 130' INT TERM
+  table="$work/table"
+  if encryption_scan "$table"; then scanned=1; else : > "$table"; fi
+  total="$(wc -l < "$table" | tr -d ' ')"
+  covered="$(grep -cvE "${ENCRYPTION_PLAIN_RE}" "$table" || true)"
+  if [ -n "$fp" ]; then
+    off="$(grep -vE "${ENCRYPTION_PLAIN_RE}" "$table" | grep -v "^key-${fp} " | cut -d' ' -f2- || true)"
+  else
+    off="$(grep -vE "${ENCRYPTION_PLAIN_RE}" "$table" | cut -d' ' -f2- || true)"
+  fi
+  off_n=0; [ -z "$off" ] || off_n="$(printf '%s\n' "$off" | wc -l | tr -d ' ')"
+  if [ "$scanned" = 1 ] && [ -n "$fp" ] && [ "$total" -ge "${ENCRYPTION_SCAN_MIN}" ] && [ "$covered" -gt 0 ] && [ "$off_n" -eq 0 ]; then scan_ok=1; fi
+  if [ "$skipped" = 1 ]; then
+    printf 'SKIP  every resource type is stored encrypted (one read of the whole keyspace under /registry in etcd): %s\n' "$skip_why"
+  else
+    check "every resource type is stored encrypted: each key under /registry in etcd has a value that starts with k8s:enc:secretbox:v1:key-<the ENCRYPTION stamp>:, all but the keys under /registry/events/, /registry/leases/, /registry/masterleases/ and /registry/ranges/ (one read of the whole keyspace, ${ENCRYPTION_SCAN_MIN} keys at least)" \
+      test "$scan_ok" = 1
+  fi
+  if [ "$skipped" != 1 ] && [ "${_check_ok}" != 1 ]; then
+    if [ "$scanned" != 1 ]; then
+      printf 'the keyspace could not be read: etcdctl get /registry --prefix -w fields failed, or its output held no key, a key without a value, or another number of keys than its Count\n' >&2
+    elif [ -z "$fp" ]; then
+      printf 'no 16-hex key fingerprint in %s to compare the stored values against\n' "$stamp" >&2
+    elif [ "$off_n" -gt 0 ]; then
+      printf '%s of %s key(s) outside the four prefixes are not stored under key-%s (%s key(s) read); key paths, ten at most:\n' "$off_n" "$covered" "$fp" "$total" >&2
+      printf '%s\n' "$off" | head -n 10 >&2
+    else
+      printf 'the read saw %s key(s) under /registry, %s of them outside the four prefixes; a plane of this harness holds %s or more\n' "$total" "$covered" "${ENCRYPTION_SCAN_MIN}" >&2
+    fi
+  fi
+
+  # The samples, out of the same read.
+  st="$(encryption_state "$table" "/registry/configmaps/default/${probe}")"
+  check "a ConfigMap (default/${probe}) is stored encrypted under the stamped key" test "$st" = "key-${fp:-none}"
+  st="$(encryption_state "$table" "/registry/apiextensions.k8s.io/customresourcedefinitions/${crd}")"
+  # The two samples that read objects written before the last boot say nothing
+  # after a rewrite skipped on request: the ConfigMap above, written just now,
+  # is the sample that still holds then.
+  if [ "$skipped" = 1 ]; then
+    printf 'SKIP  a CustomResourceDefinition (%s) is stored encrypted under the stamped key: %s\n' "$crd" "$skip_why"
+  else
+    check "a CustomResourceDefinition (${crd}) is stored encrypted under the stamped key" test "$st" = "key-${fp:-none}"
+  fi
+  # A custom resource every harness plane has: a ProviderConfig the supervisor
+  # makes when it was given the provider's token, else the registration of the
+  # first composition function, else one of the plane's own Compositions.
+  fn1="$(functions_list)"; fn1="${fn1%% *}"
+  for c in /registry/railway.crossplane.io/providerconfigs/default \
+           /registry/digitalocean.crossplane.io/providerconfigs/default \
+           "/registry/pkg.crossplane.io/functions/${fn1:-none}"; do
+    if [ -n "$(encryption_state "$table" "$c")" ]; then cr="$c"; break; fi
+  done
+  [ -n "$cr" ] || cr="$(awk 'index($2, "/registry/apiextensions.crossplane.io/compositions/") == 1 { print $2; exit }' "$table" 2>/dev/null || true)"
+  if [ "$skipped" = 1 ]; then
+    printf 'SKIP  a custom resource is stored encrypted under the stamped key: %s\n' "$skip_why"
+  elif [ -n "$cr" ]; then
+    st="$(encryption_state "$table" "$cr")"
+    check "a custom resource (${cr}) is stored encrypted under the stamped key" test "$st" = "key-${fp:-none}"
+  else
+    printf 'FAIL  a custom resource is stored encrypted under the stamped key (the read found no ProviderConfig default, no Function and no Composition to look at)\n'; fails=$((fails+1))
+  fi
+  st="$(encryption_state "$table" "/registry/leases/default/${probe}")"
+  check "a Lease (default/${probe}) is stored as it is, with no encryption header (events and leases are exempt by design)" test "$st" = plain
+
+  # A supervisor-applied object and its last-applied-configuration.
+  for c in providerconfig.railway.crossplane.io/default providerconfig.digitalocean.crossplane.io/default \
+           "function.pkg.crossplane.io/${fn1:-none}"; do
+    la="$(encryption_last_applied "$c")"
+    if [ -n "$la" ]; then la_res="$c"; break; fi
+  done
+  if [ -n "$la_res" ]; then
+    la_now="$(printf '%s' "$la" | sha256sum | cut -c1-64)"
+    check "a supervisor-applied object (${la_res}) carries a kubectl.kubernetes.io/last-applied-configuration annotation with no server-set field in it (resourceVersion, uid, managedFields)" \
+      encryption_last_applied_clean "$la"
+  else
+    printf 'SKIP  a supervisor-applied object carries a last-applied-configuration annotation with no server-set field in it (neither ProviderConfig default nor a Function has the annotation on this plane: no provider token was given to up and the functions are off)\n'
+  fi
+  la=""
+
+  # The supervisor's own lines (read at the top), when its stderr is a file.
+  if [ -z "$suplog" ]; then
+    printf 'SKIP  supervisor log lines about encryption at rest: the coverage line, the completed rewrite, and the boots that rewrite an installed state root (the coverage upgrade and the key rotation) with the last-applied-configuration comparison after them (the supervisor'"'"'s stderr is not a regular file verify can read; start the plane with: %s up >FILE 2>&1)\n' "$0"
+  else
+    check "supervisor's last boot logged 'encryption at rest: every resource type (all but ${ENCRYPTION_EXEMPT_WANT}), secretbox, key <the ENCRYPTION stamp>'" \
+      encryption_lines_have "$lines" "encryption at rest: every resource type (all but ${ENCRYPTION_EXEMPT_WANT}), secretbox, key ${fp:-<no stamp>}"
+    # After a rewrite skipped on request the boot made no upgrade, whatever it
+    # announced: 6 and 8 are for a boot that rewrote.
+    if [ "$skipped" != 1 ] && encryption_lines_have "$lines" "this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE_WANT} yet"; then rewrote_installed=1; fi
+    rot="$(sed -nE 's/.*rotating the encryption key \(([0-9a-f]{16}) -> ([0-9a-f]{16})\).*/\1 \2/p' <<<"$lines" | tail -n 1)"
+    if [ -n "$rot" ]; then rot_old="${rot%% *}"; rot_new="${rot##* }"; fi
+    if [ "$skipped" = 1 ]; then
+      printf 'SKIP  supervisor'"'"'s last boot completed its rewrite (rewrote <n> object(s) ... 0 failures; coverage %s recorded): %s\n' "${ENCRYPTION_SCOPE_WANT}" "$skip_why"
+    elif [ "$rewrote_installed" = 1 ] || [ -n "$rot" ] || encryption_lines_have "$lines" "encryption at rest: rewrote "; then
+      check "supervisor's last boot completed its rewrite: it logged 'encryption at rest: rewrote <n> object(s) across <m> resource type(s) under key <the ENCRYPTION stamp> in <s>s, 0 failures; coverage ${ENCRYPTION_SCOPE_WANT} recorded'" \
+        encryption_lines_rewrote "$lines" "$fp"
+    else
+      printf 'SKIP  the line of a completed rewrite (rewrote <n> object(s) ... 0 failures; coverage %s recorded): the last boot in the supervisor'"'"'s log made no rewrite, both stamps matching what it ran with (a boot on a new state root, a coverage upgrade or a key rotation makes one)\n' "${ENCRYPTION_SCOPE_WANT}"
+    fi
+
+    # 6. The coverage upgrade of an installed state root.
+    # This block and the rotation's assert the completed rewrite again, which
+    # the check just above has made already. That is plumbing, not a second
+    # opinion: each is one line whose title states the whole boot, and what
+    # `check` runs for it is one bash -c that sees its arguments only, not the
+    # outcome of an earlier check. Left as it is; it costs one grep.
+    if [ "$skipped" = 1 ]; then
+      printf 'SKIP  coverage upgrade of an installed state root: %s\n' "$skip_why"
+    elif [ "$rewrote_installed" = 1 ]; then
+      check "coverage upgrade: the last boot logged 'this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE_WANT} yet' for the stamped key, completed the rewrite with 0 failures and reached 'control plane UP' (after the supervisor's own kubectl apply of its objects)" bash -c "$(declare -f encryption_lines_have encryption_lines_rewrote encryption_lines_up); ENCRYPTION_SCOPE_WANT='${ENCRYPTION_SCOPE_WANT}'"'
+        [ -n "$2" ] || exit 1
+        encryption_lines_have "$1" "this state root has not been rewritten under coverage ${ENCRYPTION_SCOPE_WANT} yet; every stored object is rewritten under key $2 once the API server is up" || exit 1
+        encryption_lines_rewrote "$1" "$2" && encryption_lines_up "$1"' _ "$lines" "$fp"
+    else
+      printf 'SKIP  coverage upgrade of an installed state root (the last boot in the supervisor'"'"'s log was not one; to make it: %s down, remove %s, up >FILE 2>&1 with the same key, verify)\n' "$0" "$scope_stamp"
+    fi
+
+    # 7. The key rotation.
+    if [ -n "$rot" ]; then
+      check "key rotation: the last boot logged 'rotating the encryption key (<old> -> <the ENCRYPTION stamp>)' and '(+ previous <old> for reading)', completed the rewrite under the new key with 0 failures and reached 'control plane UP'" bash -c "$(declare -f encryption_lines_have encryption_lines_rewrote encryption_lines_up); ENCRYPTION_SCOPE_WANT='${ENCRYPTION_SCOPE_WANT}'"'
+        [ -n "$2" ] && [ "$4" = "$2" ] && [ "$3" != "$2" ] || exit 1
+        encryption_lines_have "$1" "rotating the encryption key ($3 -> $2); every stored object is re-encrypted once the API server is up" || exit 1
+        encryption_lines_have "$1" "secretbox, key $2 (+ previous $3 for reading)" || exit 1
+        encryption_lines_rewrote "$1" "$2" && encryption_lines_up "$1"' _ "$lines" "$fp" "$rot_old" "$rot_new"
+      check "key rotation: no value in etcd is left under the old key (the same read: none starts with k8s:enc:secretbox:v1:key-<old>:) and every covered key is under the new one" bash -c '
+        [ "$2" = 1 ] && [ "$3" = 0 ] && [ -n "$4" ] && ! grep -q "^key-$4 " "$1"' _ "$table" "$scanned" "$off_n" "$rot_old"
+    else
+      printf 'SKIP  key rotation (the last boot in the supervisor'"'"'s log was not one; to make it: %s down, then up >FILE 2>&1 with a new key as CONTROL_PLANE_ENCRYPTION_KEY and the current one as CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, from files through hack/native-cluster-from-files.sh and CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE, then verify; the state is under the new key from then on)\n' "$0"
+    fi
+
+    # 8. After either: the annotation came through the rewrite unchanged.
+    # The record is "RESOURCE SHA256 BOOT", BOOT being the supervisor it was
+    # taken under (pid and start time): only a hash taken under an earlier
+    # supervisor was taken before this boot's rewrite.
+    if [ "$rewrote_installed" = 1 ] || [ -n "$rot" ]; then
+      if [ -f "$record" ]; then read -r rec_res rec_hash rec_boot < "$record" || true; fi
+      if [ -n "$la_res" ] && [ "$rec_res" = "$la_res" ] && [ -n "$rec_hash" ] && [ -n "$rec_boot" ] && [ "$rec_boot" != "$boot" ]; then
+        la_keep=1
+        check "after the rewrite of the installed state root, the last-applied-configuration annotation of ${la_res} is unchanged (same sha256 as a verify recorded before that boot)" \
+          test "$rec_hash" = "$la_now"
+        [ "${_check_ok}" = 1 ] || printf 'the annotation of %s differs from the one recorded in %s. If the manifest the supervisor applies for it was changed on purpose between the two boots, remove that file and run verify again\n' "$la_res" "$record" >&2
+      else
+        printf 'SKIP  the last-applied-configuration annotation of a supervisor-applied object is unchanged after the rewrite of the installed state root (no hash of %s was recorded by a verify before that boot; run verify before the restart)\n' "${la_res:-such an object}"
+      fi
+    fi
+  fi
+  # Recorded for the comparison after a later boot. A record taken before a
+  # rewriting boot is kept while that boot is the last one, so a second verify
+  # compares against it again (and a failed comparison keeps its evidence).
+  if [ -n "$la_res" ] && [ "$la_keep" = 0 ]; then printf '%s %s %s\n' "$la_res" "$la_now" "$boot" > "$record"; fi
+
+  "${k[@]}" -n default delete configmap "$probe" --ignore-not-found >/dev/null 2>&1 || true
+  "${k[@]}" -n default delete lease.coordination.k8s.io "$probe" --ignore-not-found >/dev/null 2>&1 || true
+  # The scratch directory, then the traps as they were before the probe.
+  encryption_probe_cleanup
+  trap - EXIT INT TERM
+  [ -z "$prev_traps" ] || eval "$prev_traps"
+}
+
 verify() {
   export_env
   local KC="${HOME_DIR}/kubeconfig"
@@ -4331,15 +4786,25 @@ verify() {
     "d=\$(mktemp -d); printf 'terraform {\n required_providers {\n digitalocean = {\n source = \"digitalocean/digitalocean\"\n version = \"${TERRAFORM_PROVIDER_DIGITALOCEAN_VERSION}\"\n }\n }\n}\n' > \$d/main.tf; \
      cd \$d && TF_CLI_CONFIG_FILE='${NATIVE_WORK}/terraformrc.hcl' '$BIN/terraform' init -no-color -input=false >/dev/null; rc=\$?; rm -rf \$d; exit \$rc"
 
-  # B3: Secrets are encrypted at rest, audited, and admin credentials are short.
+  # B3: every resource type is encrypted at rest (a Secret first, then the
+  # whole keyspace and the named samples of encryption_probe), Secret writes
+  # are audited, and admin credentials are short.
   local probe=b3-probe
   kp() { "$BIN/kubectl" --kubeconfig "$KC" -n default "$@"; }
   kp delete secret "$probe" --ignore-not-found >/dev/null 2>&1 || true
+  # Kept beside the whole-keyspace scan of encryption_probe, which covers this
+  # key too: a named, readable line for the most sensitive type.
   check "secrets are encrypted at rest (secretbox) in etcd" bash -c "$(declare -f kp ectl); BIN='$BIN' KC='$KC'
     kp create secret generic '$probe' --from-literal=k=v >/dev/null 2>&1 || exit 1
     v=\$(ectl get /registry/secrets/default/$probe --print-value-only | head -c 24)
     case \"\$v\" in k8s:enc:secretbox:v1:*) exit 0;; *) echo \"stored as: \$v\" >&2; exit 1;; esac"
+  # Kept as well: a cheap precondition with a line of its own. The scan covers
+  # it too, since it compares every stored value against this stamp and cannot
+  # pass without one.
   check "encryption key fingerprint stamped in the state root" bash -c "grep -qE '^[0-9a-f]{16}\$' '${CONTROL_PLANE_STATE_DIR}/ENCRYPTION'"
+  # Every other resource type, the coverage stamp and the supervisor's own
+  # lines; the Secret above is in the same read (it is deleted further down).
+  encryption_probe
   check "audit log records the secret write at Metadata level without a body" bash -c "
     f='${CONTROL_PLANE_AUDIT_LOG_PATH}'; test -s \"\$f\" || exit 1
     l=\$(grep '\"name\":\"$probe\"' \"\$f\" | grep '\"verb\":\"create\"'); [ -n \"\$l\" ] || exit 1

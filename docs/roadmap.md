@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-10._
+_Last updated 2026-12-13._
 
 ## End goal
 
@@ -402,6 +402,25 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     `208f288` (PR #44).** Each agent's list of Bash commands is enforced by a hook, with its own
     tests and an `agent-guard` CI job. The record is in
     [Session 4](reports/2026-12-10.md#session-4-2026-12-10-merges-of-44-and-43-pr-45-review).
+  - **Encryption at rest for every resource type: built on 2026-12-13 on the branch
+    `fix/encrypt-provider-objects` (PR #47, open); reviewed by the five lenses the same day
+    (APPROVE WITH NOTES) and the fix round applied on the branch; proven on the native harness
+    only; pending merge and deploy, so the plane on Railway keeps the earlier coverage, Secrets
+    only, until an image with this change is deployed.** The key covers every resource type
+    except Events, Leases and two bookkeeping keys of the API server. A second stamp in the state
+    root, `ENCRYPTION_SCOPE`, records the coverage, and an existing deployment rewrites its stored
+    objects by itself on its first boot with the new image; a key rotation re-encrypts every
+    object, not only Secrets. The rewrite took under 20 s on a fresh state root and about 35 to
+    70 s on an installed one, on the harness (the 70 s end is one run made before the fix round). The fix round adds a recovery switch for a rewrite
+    that cannot complete (`CONTROL_PLANE_ENCRYPTION_REWRITE=skip`), the refusal of a state root
+    whose recorded coverage the image does not know, and the steps to take before the upgrade
+    (a volume backup first: once a state root is rewritten, an earlier image cannot read it). The
+    design and its limits are under
+    [Secrets, audit and credential lifetimes](architecture/control-plane.md#secrets-audit-and-credential-lifetimes),
+    the operator's steps in the runbook, under
+    [Encryption at rest and key rotation](getting-started/deploy-to-railway.md#encryption-at-rest-and-key-rotation),
+    and the runs, their figures and the list of what was not run in the
+    [2026-12-13 report](reports/2026-12-13.md).
   - **Step 3, plan/apply: prerequisites found in the review of step 2.**
     - An ApplySet parent object the applier can read and patch, for example a ConfigMap in a
       dedicated namespace such as `control-plane-state`; not `default` or another system namespace;
