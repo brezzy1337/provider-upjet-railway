@@ -497,8 +497,10 @@ _Added 2026-12-14. These are the operator's steps. Whether the image with this f
 and deployed is on the [roadmap](../roadmap.md); how it works and what it does not protect
 against, under **Wrapped plane keys** in
 [Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)
-on the Architecture page; what was run and what was not, in
-[Session 2 of the 2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys)._
+on the Architecture page; what was run on the harness and what was not, in
+[Session 2 of the 2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys),
+and the run on Railway in
+[Session 3](../reports/2026-12-14.md#session-3-2026-12-14-pr-49-merged-the-keys-wrapped-on-railway)._
 
 **What the key covers.** `CONTROL_PLANE_PKI_KEY` wraps the plane's own keys: its certificate
 authorities, the service-account signing key, and the certificates and identities that must
