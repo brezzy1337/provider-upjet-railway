@@ -18,7 +18,9 @@ and the external name).
 What the API server stores there is encrypted at rest with one key the owner supplies: every
 resource type except Events, Leases and two bookkeeping keys of the API server
 ([Encryption at rest](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes);
-whether the deployed plane has this coverage yet is on the [roadmap](../roadmap.md)).
+whether the deployed plane has this coverage yet is on the [roadmap](../roadmap.md)). The plane's
+certificates and keys are files, not objects, and a second key can wrap them on the volume
+([Keys and credentials](keys-and-credentials.md#the-plane-the-keys-it-creates-for-itself)).
 
 There is no state file you keep or back up and no Git repository the plane syncs from. The owner
 decided on 2026-12-09 that the plane acts like Terraform inside Railway, with etcd on the volume

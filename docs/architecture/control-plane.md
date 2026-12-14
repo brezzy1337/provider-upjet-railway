@@ -137,6 +137,11 @@ Everything that must survive a redeploy lives under one directory, `CONTROL_PLAN
 CA, service-account signing key, front-proxy CA, client certs and, when enabled, the bearer token) and
 the stamps `VERSION`, `ENCRYPTION` and `ENCRYPTION_SCOPE` (the last two are described under
 [Secrets, audit and credential lifetimes](#secrets-audit-and-credential-lifetimes)).
+With `CONTROL_PLANE_PKI_KEY` set, the keys are not plain files under `pki/`: the state root holds
+them as one encrypted file, `pki.sealed`, beside a fourth stamp, `PKI_KEY`, and the `pki/`
+directory stays, empty of the plane's keys (**Wrapped plane keys** under
+[Secrets, audit and credential lifetimes](#secrets-audit-and-credential-lifetimes); its status is
+on the [roadmap](../roadmap.md)).
 Keeping only etcd persistent, as Phase 1 did, meant every redeploy minted a new CA against old data
 and invalidated every kubeconfig ever issued (finding B1 of the [Phase 1 review](../reports/phase-1-review.md)).
 
@@ -155,7 +160,8 @@ Guards at boot, in order: the root must not be `CONTROL_PLANE_HOME` or contain t
 `cache/`; it must be writable by the running uid; it is forced to mode 0700 and everything the
 supervisor writes uses `umask 077`; with `CONTROL_PLANE_REQUIRE_PERSISTENT=true` (set in the image) a root on the same
 filesystem as `CONTROL_PLANE_HOME`, meaning no volume is mounted, fails the boot; etcd data without the PKI that
-signed it is refused rather than overwritten with a new CA.
+signed it is refused rather than overwritten with a new CA (the PKI being either `pki/ca.crt` or
+`pki.sealed`).
 
 `VERSION` is a high-water mark of the etcd and Kubernetes versions that have written the state. An
 image older than the mark refuses to start; `CONTROL_PLANE_ALLOW_DOWNGRADE=true` lets one boot through with a
@@ -314,6 +320,211 @@ would matter, should be rotated at its source after the upgrade, and the old sna
 A volume snapshot taken after the rewrite, read without the key, yields ciphertext for everything
 but the four prefixes above, as far as the current revisions go.
 
+**Wrapped plane keys.** _Whether this is merged and deployed is stated once, in the entry
+"Encryption at rest for every resource type" of the [roadmap](../roadmap.md). This part owns the
+mechanism and its limits; the operator's steps, the log lines to look for and the refusals an
+operator can meet are in the runbook, under
+[Wrapped plane keys](../getting-started/deploy-to-railway.md#wrapped-plane-keys), and the runs,
+with the list of what was not run, are in
+[Session 2 of the 2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys)._
+
+The encryption key above covers what the API server stores in etcd. The plane's own keys are
+files, not objects in etcd, so it does not cover them. A second key does:
+`CONTROL_PLANE_PKI_KEY`, a service variable of the same form (the base64 of 32 random bytes,
+`openssl rand -base64 32`). With it set, the volume holds the plane's keys as one encrypted and
+authenticated file, `state/pki.sealed`, and no plain key file. Without it, and with no
+`pki.sealed` on the volume, the keys are plain files under `pki/` as before. Every boot logs one
+line that says which of the two it is (a `WARNING` for plain files where
+`CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=true`, as in the image); the texts are in the runbook.
+
+The two keys have two jobs and must be two values: a boot is refused when a wrap key, the current
+one or `CONTROL_PLANE_PKI_KEY_PREVIOUS`, equals an encryption key, the current one or
+`CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS`. A wrap key that is not exactly the base64 of 32 bytes is
+refused too. Like the encryption key, the wrap key is taken out of the supervisor's environment
+before any component starts, is never an argument of a process, and is logged only as its 16-hex
+fingerprint. Two things go further than for the encryption key. The supervisor refuses to run
+traced (`set -x`) with a wrap key set, because a trace prints every value the shell expands. And
+once `pki.sealed` is written, the wrap keys are emptied from the supervisor's shell variables, so
+the rest of its life does not carry them there (what its exec-time environment still holds is
+under the limits below).
+
+What is in `pki.sealed` is what must survive a restart (the supervisor's list `PKI_PERSISTENT`):
+
+- the three CAs (cluster, front-proxy, etcd), certificate and key;
+- the service-account key pair (`sa.key`, `sa.pub`);
+- the API server's serving certificate, its key and its SAN record;
+- the etcd server certificate and the front-proxy client certificate, with their keys;
+- the two exported identities, `admin` and `applier`;
+- `tokens.csv`, when the bearer token is on.
+
+What is not in it:
+
+- **The identities minted on every boot** (`admin-internal`, `controller-manager`,
+  `dashboard-reader`, the two etcd client certificates). They are made again at each boot and
+  exist only in the working directory.
+- **The CA serial files.** `openssl` starts from a random serial when the file is absent, and
+  leaving them out means `pki.sealed` changes only when one of the files above does.
+- **`encryption.key`**, the encryption key a plane generates for itself when
+  `CONTROL_PLANE_REQUIRE_EXTERNAL_KEY=false` (the native harness, not the image). It stays a
+  plain file under `pki/` on the volume in both modes, and a wrapped boot of such a plane says
+  so: `plane keys: wrapped, but the encryption key is a plain file on the volume`, with the
+  path.
+
+The first two groups are the supervisor's second list, `PKI_PER_BOOT`. **Every file of the
+working directory must be in one of the two lists.** Before `pki.sealed` is written the
+supervisor compares each name there with both, and stops the boot on a name that is in neither:
+such a file would not be in `pki.sealed` and would be gone at the next boot without a word. A
+file that `bootstrap_pki` newly writes is therefore added to one of the lists in the same change.
+
+**The file.** `pki.sealed` has the format `pki-seal-v1`: a version line, a line with a 64-hex tag,
+then the ciphertext.
+
+- **The ciphertext** is a tar of the files above, encrypted with AES-256-CTR by `openssl enc
+  -pbkdf2` (10000 iterations, pinned) under a fresh random salt per write.
+- **Two subkeys** are derived from the wrap key, so neither the cipher nor the tag ever sees the
+  wrap key itself. Each is the hex SHA3-256 of a label line followed by the wrap key: the label
+  is `pki-seal-v1 key enc` for the cipher's passphrase and `pki-seal-v1 key mac` for the tag.
+- **The tag** is the hex SHA3-256 of the line `pki-seal-v1 tag`, the `mac` subkey and the
+  ciphertext, in that order: encrypt-then-MAC. It is checked, on a copy of the file under the run
+  directory, before anything is decrypted: a file whose tag does not match is never unpacked.
+- **Why SHA3-256, and why `openssl dgst`.** `openssl enc` offers no authenticated cipher mode on
+  the command line, and `openssl` takes a MAC key only as an argument, which would put a key on
+  a command line. So the tag is a hash of the key followed by the data, read from a pipe. That
+  construction is sound with SHA3, a sponge function, where a keyed prefix hash is not open to
+  length extension; with SHA-256 it would be.
+- **Unpacking is by name.** A file that verifies is unpacked into an empty mode 700 directory:
+  only the names of `PKI_PERSISTENT`, each once, each a regular file. Any other entry (another
+  name, a link, a directory, a name twice) stops the boot with nothing unpacked.
+
+**Deliberately temporary.** The construction is built from what the image already has (`openssl`
+and `tar`) and stays in place until a key service holds these keys (Phase 4 on the
+[roadmap](../roadmap.md)). The version line `pki-seal-v1` is there so that a later image can
+recognise the file and migrate from it.
+
+**Where the working keys live.** At boot the supervisor unpacks `pki.sealed` into `run/pki`
+(mode 700) on the container's ephemeral disk and points `CONTROL_PLANE_PKI_DIR` there for the
+rest of the boot, so every component reads its certificates from that directory. It is removed at
+shutdown and at the start of the next boot. A restart unpacks the same keys, so the CAs and the
+exported identities stay the same and every issued kubeconfig stays valid. The working copy is
+off the volume only because the run directory is, so the supervisor checks that before it unpacks
+anything: a wrapped boot is refused when `CONTROL_PLANE_RUN_DIR` resolves to a path under the
+state root, links followed, or, with `CONTROL_PLANE_REQUIRE_PERSISTENT=true` (the image), when
+it is on the same filesystem as the state root.
+
+**The stamp.** `state/PKI_KEY` holds the 16-hex fingerprint of the wrap key `pki.sealed` was last
+written under. Which key a file is under is decided by the tag, not by the stamp, which words
+the messages. It has one more use: it records that this state root's keys were wrapped. A boot
+with a wrap key that finds the record (a fingerprint) and no `pki.sealed` is refused, unless
+`CONTROL_PLANE_PKI_UNWRAP=true` asks for plain files, and whether or not plain files
+are under `pki/`, so a lost `pki.sealed` is never answered with new keys or with whatever plain
+files happen to be there. The stamp is written after `pki.sealed` is in place and, on the way
+back, removed before it, so no interrupted boot leaves the record without the file.
+
+**The order at boot.** Every step runs before the first component starts, so a boot that fails
+here has started nothing.
+
+1. **Unseal** (`prepare_pki_store`, before `bootstrap_pki`). With `pki.sealed` present, its tag is
+   checked under `CONTROL_PLANE_PKI_KEY`, then under `CONTROL_PLANE_PKI_KEY_PREVIOUS`, and the
+   file is unpacked into the working directory. With no `pki.sealed` and plain files under
+   `pki/`, the files are copied to the working directory: a migration. With neither, it is a new
+   plane. What this step writes on the volume is limited to four things: a stale
+   `pki.sealed.tmp` is removed; plain copies that an interrupted boot left beside `pki.sealed`
+   are removed (same cluster CA only); a `PKI_KEY` record without `pki.sealed` is removed on a
+   boot that runs on plain files; and, on request, the unwrap (**The way back**, below).
+2. **`bootstrap_pki`** runs on the working directory, unchanged: it creates what is missing and
+   reissues what is outside its policy.
+3. **Seal** (`seal_pki_store`). After the check of the two lists, the supervisor writes
+   `pki.sealed.tmp` on the volume and syncs it.
+4. **Read back.** It checks the tag of `pki.sealed.tmp`, unpacks it into a scratch directory under
+   `run/` and compares the result with the working directory. Only then is the file renamed over
+   `pki.sealed`. The rename is atomic: the next boot finds the old file or the new one, both
+   complete.
+5. **The stamp** is written.
+6. **Migration only:** the plain files are removed from `pki/` on the volume.
+
+Steps 3 and 4 run only when there is something to write: a new plane, a migration, a rotation, or
+a persistent file that `bootstrap_pki` changed on this boot (a renewed certificate, a new SAN
+set, a rotated bearer token), in which case the log says `plane keys: pki.sealed written again (a
+certificate or the token file changed on this boot)`. On any other boot the seal step does not
+write `pki.sealed` again; it writes the record only where that is missing or differs (after a
+restore without it, or an interrupted way back).
+
+A boot interrupted between the rename and the removal of the plain copies leaves `pki.sealed` and
+plain files of the same CA; the next boot unpacks `pki.sealed`, removes the plain files and logs
+that it did. When the two hold different cluster CAs, the boot stops instead of choosing between
+them. Which of these cases were run is in the
+[report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys).
+
+**Refusals.** With `pki.sealed` on the volume, no boot starts a plane without reading it: a boot
+without the key, with a key the tag does not match, or with a file that is not `pki-seal-v1` or
+holds an entry that does not belong, stops before anything starts and with nothing unpacked. A
+tag that does not match means another key or a file changed after it was written; the two cannot
+be told apart from the file. The messages and what to do about each are in the runbook's table,
+[When the boot is refused](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+
+**Rotation.** With the new key as `CONTROL_PLANE_PKI_KEY` and the old one as
+`CONTROL_PLANE_PKI_KEY_PREVIOUS`, one boot unpacks `pki.sealed` with the old key and writes it
+again under the new one, by the same read-back and rename; the keys inside are unchanged. The
+steps are in the [runbook](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+
+**The way back.** `CONTROL_PLANE_PKI_UNWRAP=true`, with the key still set, writes the files of
+`pki.sealed` as plain files under `pki/` on the volume, reads them back, and only then removes
+the stamp and `pki.sealed`, the stamp first: an interruption between the two leaves `pki.sealed`
+without its record, which boots, and never a record without its file, which is refused. The steps
+are in the [runbook](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+
+**An image from before this change** does not know `pki.sealed`. On a wrapped state root it finds
+etcd data without `pki/ca.crt` and refuses to boot by the state-root guard it already had; it
+does not mint a new CA, and the `VERSION` stamp does not cover this case. The order to follow
+before going back to such an image is at the top of the runbook's
+[Wrapped plane keys](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+
+**Removing files from `pki/` by hand.** Two procedures delete a file under `pki/` so that the
+next boot reissues it: the etcd CA rotation, under **etcd client authentication** below, and the
+`applier` certificate, in the runbook under
+[Which kubeconfig for what](../getting-started/deploy-to-railway.md#which-kubeconfig-for-what).
+With wrapped keys those files are inside `pki.sealed`, and the working directory is unpacked from
+it again at every boot, so a deletion has to be made on plain files. The procedure is in the
+runbook, under [Wrapped plane keys](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+
+Limits to be plain about:
+
+- **It protects copies of the volume, not a running container.** A backup, a snapshot or the
+  volume read from outside the container does not hold the plane's keys in the clear. Inside,
+  every process runs as the same uid and can read the working keys under `run/pki`, as it could
+  read `pki/`. The supervisor's own exec-time environment block keeps the wrap key for the life
+  of the container, the residual recorded below for the provider tokens; emptying the shell
+  variables does not change that.
+- **It does not protect against writes to the live volume.** Someone who can write the state
+  root can replace what the next boot reads, as on a plane with plain files: remove `pki.sealed`
+  together with its record, for instance, and the next boot takes the plain files it finds, or
+  makes new keys on an empty state root. The record check narrows this (removing `pki.sealed`
+  alone is refused); it does not close it. There is no rollback counter either: an older
+  `pki.sealed` under the same key is accepted.
+- **The working copy is off the volume only because the run directory is.** The supervisor
+  checks the layout (above); it does not make the run directory memory-backed, so the working
+  keys are plain files on the container's ephemeral disk while the plane runs.
+- **The key must be random.** Generate it with `openssl rand -base64 32`. The supervisor checks
+  the shape of the value (the base64 of 32 bytes), not its randomness, and the subkeys are plain
+  hashes of it: a guessable value gives a guessable wrap.
+- **Removing a file does not erase it.** The plain files of a migrated state root can remain in
+  freed blocks of the volume, and they are in every volume backup taken before the migration,
+  until that backup ages out. The same holds for an unwrap followed by a wrap. Rotating what
+  those files held is a separate, deliberate step, and the cluster CA has no rotation procedure.
+- **The key sits in the same Railway service as the volume.** Both keys are service variables of
+  the service the volume is attached to, so anyone with access to that service, its variables or
+  a shell in its container, has the key and the volume. The wrap separates the keys from the
+  volume's copies, not from the platform account.
+- **Losing the wrap key loses the plane's identities.** Without the key, `pki.sealed` cannot be
+  read, and the CAs, the service-account key and the exported identities are gone unless a
+  volume backup from before the migration, or from a time the plane ran unwrapped, still holds
+  them as plain files. The objects in etcd are encrypted under the encryption key alone and stay
+  readable with it, but the supervisor refuses etcd data without the cluster CA and has no
+  procedure for giving existing data a new one. The operator's choices are in the runbook, under
+  **If the key is lost** in
+  [Wrapped plane keys](../getting-started/deploy-to-railway.md#wrapped-plane-keys).
+- **`encryption.key`**, where a plane generates one, is not wrapped (above).
+
 **Audit.** With `CONTROL_PLANE_AUDIT_ENABLED` (default on) the API server writes a JSON audit log to
 `CONTROL_PLANE_AUDIT_LOG_PATH` (default `log/audit.log`, rotated at 20 MB, three backups, seven days). The
 policy records every write and every human access to a Secret at `Metadata` level (who, what, when,
@@ -342,8 +553,12 @@ Two limits to be plain about. Nothing revokes a certificate: a kubeconfig issued
 or one that leaks, stays valid until its own expiry against the same CA, and rotating the CA is the
 only revocation; the supervisor has no procedure for rotating the cluster CA (it generates one when
 its key or certificate is missing, and refuses to boot when etcd data exists without it). And
-`ca.key` lives on the volume next to the data, so whoever holds the volume can mint any
-credential; the 90-day limit protects against a leaked kubeconfig, not a leaked volume.
+the 90-day limit protects against a leaked kubeconfig, not against a leaked `ca.key`: whoever
+holds that key can mint any credential. With the keys stored as plain files, `ca.key` lives on the
+volume next to the data, so whoever holds the volume, or a copy of it, holds the key. With the
+keys stored wrapped (**Wrapped plane keys**, above), the volume holds `ca.key` only inside
+`pki.sealed`, so a copy of the volume also needs `CONTROL_PLANE_PKI_KEY`; a process inside the
+running container reads the working copy either way.
 
 **Bearer token.** The static admin token is a cluster-admin credential with no expiry and no
 revocation path, so `CONTROL_PLANE_ADMIN_TOKEN_ENABLED` is `false` in the image: no token file is passed to the
@@ -427,7 +642,10 @@ mid-issue cannot wedge the next boot. Existing state migrates on the first boot:
 certificates are generated, etcd restarts on the same data over TLS, and the member's recorded peer
 URL is updated to `https` (the `--initial-*` flags are read only when the data directory is created).
 Rotation is deliberate and simple: remove `etcd-ca.crt` and `etcd-ca.key` and reboot; every etcd
-certificate is reissued and the data stays readable. Until then a leaked client certificate stays
+certificate is reissued and the data stays readable (with wrapped plane keys the two files are
+inside `pki.sealed`, and the deletion follows the procedure under
+[Wrapped plane keys](../getting-started/deploy-to-railway.md#wrapped-plane-keys) in the runbook).
+Until then a leaked client certificate stays
 valid, there being no revocation. What this does and does not buy, plainly: it closes the network
 path, so nothing that merely reaches loopback can read, write or disrupt etcd, and it is a
 prerequisite for running the provider under a uid of its own. In today's single-uid container every
@@ -1455,8 +1673,25 @@ Railway CLI 5.75.0 has no backup command, so it was not verified from a session.
 backups are kept 6 days, weekly 27, monthly 89; a restore goes into the same project and
 environment; and wiping the volume deletes all backups. So it covers corruption and a bad deploy,
 not a wiped volume or a lost project or account. Still not built: a copy outside Railway, and a
-backup of `state/pki/` for a restore onto a new volume
+backup of the plane's keys (`state/pki/`, or `state/pki.sealed` when they are wrapped) for a
+restore onto a new volume
 ([Session 6](../reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
+
+What a restore onto a new volume needs depends on how the plane's keys are stored (**Wrapped plane
+keys** under [Secrets, audit and credential lifetimes](#secrets-audit-and-credential-lifetimes)):
+
+- **Unwrapped.** The volume backup, which holds `pki/` as files, and
+  `CONTROL_PLANE_ENCRYPTION_KEY`. An etcd snapshot alone is not enough: the plane's keys exist
+  nowhere but on the volume.
+- **Wrapped.** The volume backup, which holds `pki.sealed`, and both keys:
+  `CONTROL_PLANE_ENCRYPTION_KEY` to read the objects and `CONTROL_PLANE_PKI_KEY` to unpack the
+  plane's keys. Without the wrap key the boot stops at `pki.sealed`. An etcd snapshot restored
+  beside a copy of `pki.sealed` needs the same two keys; the `PKI_KEY` stamp need not be copied,
+  since the next wrapped boot writes it again. `pki.sealed` is one file and is ciphertext without
+  the wrap key, but nothing copies it off the volume today; a restore in wrapped mode is in the
+  not-run list of the
+  [2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys).
+
 To restore from a snapshot: stop the service, move `state/etcd` aside,
 run, as the service user or followed by `chown -R` to `CONTROL_PLANE_RUN_UID` and `chmod 700`,
 

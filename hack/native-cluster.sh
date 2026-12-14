@@ -16,6 +16,9 @@
 #   hack/native-cluster.sh verify  # one-shot assertions against a running plane
 #   hack/native-cluster.sh down    # stop everything still holding .work/native
 #   hack/native-cluster.sh clean   # down, then remove state (keeps binaries)
+#   hack/native-cluster.sh selftest # hack/pki-seal-selftest.sh: the pki.sealed
+#                                   # format against the supervisor's own
+#                                   # functions; no plane, no binaries
 #
 # Root path (what the image does on Railway): chown .work/native/state to root
 # to imitate a platform mount, then
@@ -265,6 +268,63 @@
 # skipped on request; the Secret and the ConfigMap verify writes itself are
 # still required to be stored encrypted. Without that WARNING in the last
 # boot's lines, or with a log that cannot be read, nothing is skipped.
+#
+# Plane keys: with CONTROL_PLANE_PKI_KEY set (its own 32 random bytes in
+# base64, never the encryption key) the supervisor keeps the plane's own keys
+# (the CAs, the service account key, the serving and the exported client
+# certificates, the bearer token file) on the volume as one encrypted and
+# authenticated file, pki.sealed, with the wrap key's fingerprint in the stamp
+# PKI_KEY, and works on a copy under its run directory for the life of the
+# boot; without it they are plain files under the state root's pki/, as
+# before. The harness runs in both modes: every check that reads a certificate
+# or a key reads it from the directory the plane runs on (plane_pki_dir).
+# `verify` proves the mode it finds (plane_keys_probe, whose comment owns the
+# list). On plain files: the supervisor's own line saying so, one SKIP line
+# that names the wrapped run, and the continuity line. On wrapped keys:
+# pki.sealed has mode 600, its version line and a 64-hex tag line, and no PEM
+# marker; the stamp is a fingerprint and, when verify was given the key, the
+# key's; the key is on no process command line; no file but an optional
+# encryption.key is left under the volume's pki/; the working directory has
+# mode 700 and every name in it is in one of the supervisor's two lists
+# (PKI_PERSISTENT, what pki.sealed holds, or PKI_PER_BOOT; read by sourcing
+# control-plane.sh); the exported kubeconfig's CA is the working one; the
+# supervisor logged the wrapped line with the stamped fingerprint; and, when
+# verify was given the encryption key the state is under, that boot did not
+# log that the encryption key is a plain file on the volume. Continuity
+# is one line in both modes: the sha256 of the CA certificate and of the
+# exported admin key (client-key-data of kubeconfig-external; the hash only)
+# are kept in the harness home and compared with the previous verify's, so a
+# restart, a migration and a rotation are each shown to keep the cluster's
+# identity. Only modes, header lines, counts, names, hashes and log lines are
+# read: no key and no file content is printed or put on a command line. The
+# migration and the rotation happen at boot, so like the encryption ones they
+# are recognised from the log and are one SKIP line each otherwise. The
+# command lines, the plane stopped (`down`) between two boots, WRAPFILE
+# holding the wrap key (a path, so it may be on the command line; the value
+# reaches the supervisor from the file):
+#   wrapped run:  CONTROL_PLANE_PKI_KEY_FILE=WRAPFILE \
+#                   hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE \
+#                   DIGITALOCEAN_TOKENFILE up >FILE 2>&1
+#                 and the same command line with `verify` in place of
+#                 `up >FILE 2>&1` (without the variable verify still runs and
+#                 prints one SKIP line for the two checks that need the key);
+#   migration:    boot and verify a plane without the variable (plain files;
+#                 the verify records the hashes), `down`, then the wrapped
+#                 run's `up` and `verify` on the same state root;
+#   rotation:     CONTROL_PLANE_PKI_KEY_FILE=NEWWRAPFILE \
+#                   CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE=WRAPFILE \
+#                   hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE \
+#                   DIGITALOCEAN_TOKENFILE up >FILE 2>&1
+#                 then verify with CONTROL_PLANE_PKI_KEY_FILE=NEWWRAPFILE;
+#                 pki.sealed is under the new key from then on.
+# The way back (CONTROL_PLANE_PKI_UNWRAP=true, with the key) is not driven
+# from here; a plane that came back that way is verified as one on plain
+# files, its line being the one the unwrapping boot logs.
+# The file format itself (an altered, truncated or extended pki.sealed, another
+# key, an entry that does not belong, the refusals that stop a boot) cannot be
+# shown on a running plane; `selftest` (hack/pki-seal-selftest.sh) proves it
+# against the supervisor's functions with throwaway keys and dummy files.
+# `verify` does not run it.
 #
 # State lives in .work/native (gitignored). Set NATIVE_WORK to relocate.
 # ==============================================================================
@@ -728,12 +788,31 @@ dashboard_generator_identity_ok() {
   done
   return 0
 }
+# plane_pki_dir: the directory the running plane reads its keys and
+# certificates from. The volume's pki/ when they are stored as plain files;
+# when they are stored wrapped (the state root holds pki.sealed, see "Plane
+# keys" in the header) the supervisor's working copy under its run directory,
+# which is where it points CONTROL_PLANE_PKI_DIR for the life of the boot. The
+# one place the harness decides this: every reader of a certificate or a key
+# goes through it (ectl, verify's `pki`), so no check reads a path the plane
+# does not use. Reads exported settings only (export_env; the run directory
+# defaults as in the supervisor), so it also works inside the bash -c probes
+# it is handed to with `declare -f`. Never fails.
+plane_pki_dir() {
+  if [ -f "${CONTROL_PLANE_STATE_DIR}/pki.sealed" ]; then
+    printf '%s' "${CONTROL_PLANE_RUN_DIR:-${CONTROL_PLANE_HOME}/run}/pki"
+  else
+    printf '%s' "${CONTROL_PLANE_STATE_DIR}/pki"
+  fi
+}
 # etcd requires a client certificate from its own CA; verify borrows the
-# supervisor's identity from the state root's PKI.
+# supervisor's identity from the plane's PKI (plane_pki_dir; a bash -c probe
+# that takes ectl with `declare -f` takes plane_pki_dir with it).
 ectl() {
+  local pki; pki="$(plane_pki_dir)"
   "$BIN/etcdctl" --endpoints "https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}" \
-    --cacert "${CONTROL_PLANE_STATE_DIR}/pki/etcd-ca.crt" \
-    --cert "${CONTROL_PLANE_STATE_DIR}/pki/etcd-client-supervisor.crt" --key "${CONTROL_PLANE_STATE_DIR}/pki/etcd-client-supervisor.key" "$@"
+    --cacert "${pki}/etcd-ca.crt" \
+    --cert "${pki}/etcd-client-supervisor.crt" --key "${pki}/etcd-client-supervisor.key" "$@"
 }
 
 # The supervisor shells out to these at boot; fail early instead of dying
@@ -1168,6 +1247,34 @@ functions_probe() {
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 
+# value_on_no_command_line ENV: the value of the exported variable ENV is on
+# the command line of no process of this host. Shared by the provider tokens
+# (token_checks) and the wrap key of the plane's keys (plane_keys_probe); run
+# in a bash -c of its own (`declare -f`), which reads the value from its
+# environment by name, so the check never puts it on a command line itself,
+# and whose own pid ($$) is left out.
+# A failed read is skipped only when the process is gone (it exited after the
+# glob); a command line that cannot be read while /proc/<pid> is still there
+# fails the check. An empty one is normal here (kernel threads, zombies) and
+# holds no value. Group redirection, so a failed open is silenced too: on the
+# command itself, "< file 2>/dev/null" opens the file before stderr is
+# redirected.
+value_on_no_command_line() {
+  local t="${!1}" f p c
+  for f in /proc/[0-9]*/cmdline; do
+    p=${f#/proc/}; p=${p%/cmdline}; [ "$p" = "$$" ] && continue
+    c=$({ tr '\0' ' ' < "$f"; } 2>/dev/null) || {
+      sleep 0.2
+      [ -d "/proc/$p" ] || continue
+      c=$({ tr '\0' ' ' < "$f"; } 2>/dev/null) || { echo "cannot read the command line of live pid $p" >&2; return 1; }
+    }
+    # Only the pid and the kernel's name for the process: no part of the
+    # command line is printed, since the value is somewhere in it.
+    case "$c" in *"${t}"*) echo "pid $p ($(cat "/proc/$p/comm" 2>/dev/null || echo 'name unreadable'))" >&2; return 1;; esac
+  done
+  return 0
+}
+
 # token_checks ENV SECRET PC_RESOURCE CPC_GROUP NS: the B4 assertions for one
 # provider token, shared by RAILWAY_TOKEN and DIGITALOCEAN_TOKEN (the Railway
 # check texts are quoted in the docs, so the wording is parameterised, not
@@ -1225,7 +1332,7 @@ token_checks() {
         *) echo "environ of live pid $p is unreadable or empty (state ${st:-unknown})" >&2; exit 1 ;;
       esac
       if printf "%s\n" "$e" | grep -q "^$1="; then
-        echo "pid $p: $({ tr "\0" " " < "/proc/$p/cmdline"; } 2>/dev/null | cut -c1-80)" >&2; exit 1
+        echo "pid $p ($({ cat "/proc/$p/comm"; } 2>/dev/null))" >&2; exit 1
       fi
     done' _ "$env"
   if [ -n "${!env:-}" ]; then
@@ -1247,22 +1354,8 @@ token_checks() {
     # ClusterProviderConfig/default in the .m. group; it must exist as well.
     check "ClusterProviderConfig/default (${cpc_group}) points at ${secret}" bash -c \
       "'$BIN/kubectl' --kubeconfig '$KC' get 'clusterproviderconfig.${cpc_group}' default -o jsonpath='{.spec.credentials.secretRef.name}' | grep -qx '$secret'"
-    check "${env} value is on no process command line" bash -c '
-      t="${!1}"
-      for f in /proc/[0-9]*/cmdline; do
-        p=${f#/proc/}; p=${p%/cmdline}; [ "$p" = "$$" ] && continue
-        # A failed read is skipped only when the process is gone (it exited
-        # after the glob); a command line that cannot be read while /proc/<pid>
-        # is still there fails the check. An empty one is normal here (kernel
-        # threads, zombies) and holds no token. Group redirection, as above, so
-        # a failed open is silenced too.
-        c=$({ tr "\0" " " < "$f"; } 2>/dev/null) || {
-          sleep 0.2
-          [ -d "/proc/$p" ] || continue
-          c=$({ tr "\0" " " < "$f"; } 2>/dev/null) || { echo "cannot read the command line of live pid $p" >&2; exit 1; }
-        }
-        case "$c" in *"${t}"*) echo "pid $p: ${c:0:80}" >&2; exit 1;; esac
-      done' _ "$env"
+    check "${env} value is on no process command line" bash -c "$(declare -f value_on_no_command_line)"'
+      value_on_no_command_line "$1"' _ "$env"
     check "${env} value appears in no log under CONTROL_PLANE_LOG_DIR (audit log included)" bash -c '
       ! grep -rqF -f <(printf "%s\n" "${!2}") "$1"' _ "${CONTROL_PLANE_LOG_DIR}" "$env"
   else
@@ -4608,6 +4701,407 @@ encryption_probe() {
   [ -z "$prev_traps" ] || eval "$prev_traps"
 }
 
+# ---- plane keys --------------------------------------------------------------
+# Mirror of the supervisor's file format (control-plane.sh, "Step 0a"): the
+# first line of pki.sealed. A format change there changes this.
+PLANE_KEYS_SEAL_VERSION="pki-seal-v1"
+
+# plane_keys_boot_lines SUPLOG: what the supervisor's last boot in SUPLOG
+# logged about the plane's keys, one line each: every "plane keys:" line (how
+# they are kept, a migration, plain copies removed, pki.sealed written again),
+# the line that announces a rotation of the wrap key, the line of a newly
+# generated cluster CA (a new state root), the line of a reissued exported
+# admin certificate, and a bare "UP" when the boot reached its banner. These
+# lines hold paths and key fingerprints, never a key. The last boot: a file
+# appended to across boots holds older ones, so the first such line after an
+# UP banner starts over. A boot that died before its banner therefore reads
+# as one with the boot after it. Never fails.
+plane_keys_boot_lines() {
+  awk '
+    /plane keys: / || /rotating the plane-key wrap \(/ || / generating control-plane-ca/ || / issuing client certificate admin \(/ {
+      if (up) { seg = ""; up = 0 }
+      seg = seg $0 "\n"; next
+    }
+    /control plane UP/ { if (seg != "" && !up) { seg = seg "UP\n"; up = 1 } }
+    END { printf "%s", seg }' "$1" 2>/dev/null || true
+}
+# plane_keys_status LINES: the last line of LINES in which a boot says how it
+# keeps the keys (stored unwrapped, stored wrapped, or unwrapped on request),
+# or nothing. Never fails.
+plane_keys_status() {
+  grep -E 'plane keys: (stored (un)?wrapped on the volume|unwrapped \()' <<<"$1" | tail -n 1 || true
+}
+# plane_keys_status_plain STATUS: that line says the keys are plain files on
+# the volume: the line of every boot without a wrap key, or the line of the
+# boot that unpacked pki.sealed on request.
+plane_keys_status_plain() {
+  case "$1" in
+    *"plane keys: stored unwrapped on the volume"*|*"plane keys: unwrapped (CONTROL_PLANE_PKI_UNWRAP=true)"*) return 0 ;;
+  esac
+  return 1
+}
+# plane_keys_status_wrapped STATUS FP: that line says the keys are stored
+# wrapped under the key with fingerprint FP.
+plane_keys_status_wrapped() {
+  [ -n "$2" ] || return 1
+  case "$1" in *"plane keys: stored wrapped on the volume (pki.sealed), key $2"*) return 0 ;; esac
+  return 1
+}
+# plane_keys_wrapped_without STATUS FP LINES TEXT: the boot LINES are from
+# says the keys are stored wrapped under the key with fingerprint FP (STATUS,
+# from plane_keys_status) and no line of LINES holds TEXT (a fixed string).
+# The first half keeps an absence from passing on lines that are empty or of
+# another kind of boot.
+plane_keys_wrapped_without() {
+  plane_keys_status_wrapped "$1" "$2" && ! encryption_lines_have "$3" "$4"
+}
+# plane_keys_lines_then LINES A B: a line of LINES holding B comes after a
+# line holding A (fixed strings).
+plane_keys_lines_then() {
+  awk -v a="$2" -v b="$3" 'index($0, a) { seen = 1; next } seen && index($0, b) { ok = 1 } END { exit ok ? 0 : 1 }' <<<"$1"
+}
+# plane_keys_boot_ok LINES FP FIRST: the boot LINES are from logged FIRST,
+# then that the keys are stored wrapped under the key with fingerprint FP, and
+# reached its UP banner.
+plane_keys_boot_ok() {
+  [ -n "$2" ] || return 1
+  plane_keys_lines_then "$1" "$3" "plane keys: stored wrapped on the volume (pki.sealed), key $2" && encryption_lines_up "$1"
+}
+# plane_keys_rotation_ok LINES FP OLD NEW: the boot rotated the wrap from OLD
+# to NEW, NEW is the recorded fingerprint FP and not OLD, and the boot then
+# stored the keys under it and reached UP.
+plane_keys_rotation_ok() {
+  [ -n "$2" ] && [ "$4" = "$2" ] && [ "$3" != "$2" ] || return 1
+  plane_keys_boot_ok "$1" "$2" "rotating the plane-key wrap ($3 -> $4); pki.sealed is written again under the new key before anything starts"
+}
+# plane_keys_sealed_shape FILE: FILE is a regular file of mode 600 that starts
+# with the version line and a tag line of 64 lowercase hex characters. Two
+# bounded reads, as in the supervisor: nothing past the tag is read.
+plane_keys_sealed_shape() {
+  local version="" tag=""
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(stat -c %a "$1" 2>/dev/null)" = 600 ] || return 1
+  { IFS= read -r -n 32 version && IFS= read -r -n 80 tag; } 2>/dev/null < "$1" || return 1
+  [ "$version" = "${PLANE_KEYS_SEAL_VERSION}" ] && [[ "$tag" =~ ^[0-9a-f]{64}$ ]]
+}
+# plane_keys_sealed_opaque FILE: no line of FILE holds the marker of a PEM key
+# or certificate. Only the count grep prints is read, never a byte of the
+# file; a file that cannot be read gives no count and fails.
+plane_keys_sealed_opaque() {
+  local n
+  n="$(grep -a -c -e 'PRIVATE KEY' -e 'BEGIN CERTIFICATE' "$1" 2>/dev/null || true)"
+  [ "$n" = 0 ]
+}
+# plane_keys_volume_left DIR: the paths under DIR, one per line, that are not
+# directories and are not DIR/encryption.key (the generated encryption key of
+# a plane booted without CONTROL_PLANE_ENCRYPTION_KEY lives there and is not
+# one of the wrapped files). Nothing when DIR is absent or holds none; a DIR
+# that cannot be listed is reported as a line, so it cannot pass as empty.
+# Names only. Never fails.
+plane_keys_volume_left() {
+  [ -d "$1" ] || return 0
+  if [ ! -r "$1" ] || [ ! -x "$1" ]; then printf '%s (cannot be listed)\n' "$1"; return 0; fi
+  find "$1" -mindepth 1 ! -type d ! -path "$1/encryption.key" 2>/dev/null || true
+}
+# plane_keys_fp KEY: the fingerprint the supervisor records for a wrap key
+# (its key_fp): the first 16 hex characters of the sha256 of the key string.
+# printf is a builtin and sha256sum reads a pipe: the key is an argument of
+# no process.
+plane_keys_fp() { printf '%s' "$1" | sha256sum | cut -c1-16; }
+# plane_keys_file_hash FILE: the sha256 of FILE, or nothing when it cannot be
+# read. Never fails.
+plane_keys_file_hash() {
+  local h
+  h="$({ sha256sum < "$1"; } 2>/dev/null | cut -c1-64)" || h=""
+  printf '%s' "$h"
+}
+# plane_keys_kubeconfig_hash FILE FIELD [decode]: the sha256 of the value of
+# the first `FIELD:` line of kubeconfig FILE, as written or, with `decode`,
+# base64-decoded; nothing when the file or the field is missing. The value
+# goes from awk to sha256sum on a pipe: it is never held in a variable, never
+# an argument and never printed, so this is safe for client-key-data. Never
+# fails.
+plane_keys_kubeconfig_hash() {
+  local h
+  if [ "${3:-}" = decode ]; then
+    h="$({ awk -v f="$2:" '$1 == f { print $2; found = 1; exit } END { if (!found) exit 1 }' "$1"; } 2>/dev/null \
+      | base64 -d 2>/dev/null | sha256sum | cut -c1-64)" || h=""
+  else
+    h="$({ awk -v f="$2:" '$1 == f { print $2; found = 1; exit } END { if (!found) exit 1 }' "$1"; } 2>/dev/null \
+      | sha256sum | cut -c1-64)" || h=""
+  fi
+  printf '%s' "$h"
+}
+# plane_keys_same A B...: every argument is the same non-empty string.
+plane_keys_same() {
+  local a="$1" x
+  [ -n "$a" ] || return 1
+  for x in "$@"; do [ "$x" = "$a" ] || return 1; done
+}
+# plane_keys_unclassified DIR: the names under DIR, dot names included, that
+# are in neither of the supervisor's two lists for the working directory of
+# wrapped keys (PKI_PERSISTENT, what pki.sealed holds, and PKI_PER_BOOT, what
+# every boot makes again), one per line, anything outside [A-Za-z0-9._-] shown
+# as "?"; *.tmp is ignored, as the supervisor's own pki_classify_or_fail
+# ignores it. The lists and the test of a name (pki_name_in) are the
+# supervisor's: control-plane.sh is sourced in a subshell, as one_door_run
+# does, so a name added to bootstrap_pki without a list is found here with no
+# copy of the lists to keep. Nothing is written and no file is opened: names
+# only. Returns 1, printing nothing, when the supervisor cannot be sourced or
+# defines no lists, or DIR cannot be listed, so neither passes as "all
+# classified".
+plane_keys_unclassified() {
+  (
+    export CONTROL_PLANE_HOME="${HOME_DIR}" CONTROL_PLANE_BIN_DIR="${BIN}"
+    # shellcheck source=cluster/images/control-plane/control-plane.sh
+    source "${REPO}/cluster/images/control-plane/control-plane.sh" >/dev/null 2>&1 || exit 1
+    [ -n "${PKI_PERSISTENT:-}" ] && [ -n "${PKI_PER_BOOT:-}" ] && declare -F pki_name_in >/dev/null || exit 1
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 1
+    for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$p" ] || [ -L "$p" ] || continue   # a pattern that matched nothing
+      n="${p##*/}"
+      case "$n" in *.tmp) continue ;; esac
+      pki_name_in "${PKI_PERSISTENT}" "$n" || pki_name_in "${PKI_PER_BOOT}" "$n" || printf '%s\n' "${n//[!A-Za-z0-9._-]/?}"
+    done
+    exit 0
+  )
+}
+
+# plane_keys_probe: how the plane keeps its own keys (the CAs, the service
+# account key, the serving and the exported client certificates, the bearer
+# token file), and that a restart keeps them. Passive, like encryption_probe:
+# verify restarts no supervisor and holds no state of its own beyond one
+# record of hashes, so the kind of the last boot is read from the supervisor's
+# log when `up` was started as `up >FILE 2>&1`.
+#
+# A plane on plain files (no pki.sealed in the state root), three lines:
+#   1. the last boot logged that the keys are plain files on the volume (one
+#      SKIP line when the log cannot be read);
+#   2. one SKIP line that names the wrapped run;
+#   3. the continuity line (below).
+#
+# A plane on wrapped keys (pki.sealed), in this order:
+#   a. pki.sealed is a regular file of mode 600 with the version line and a
+#      64-hex tag line;
+#   b. it holds no PEM marker of a key or a certificate (counts only);
+#   c. the PKI_KEY record is a 16-hex fingerprint and, when verify was given
+#      CONTROL_PLANE_PKI_KEY, the fingerprint of that key;
+#   g. with that key (and CONTROL_PLANE_PKI_KEY_PREVIOUS, when verify has one),
+#      its value is on no process command line (value_on_no_command_line, the
+#      check the provider tokens get); c's comparison and g are one SKIP line
+#      when verify was not given the key;
+#   d. nothing but an optional encryption.key is left under the volume's pki/
+#      (names are printed on a FAIL, never contents);
+#   e. the working directory under the run directory has mode 700 and holds
+#      ca.key;
+#   j. every name in it is in the supervisor's PKI_PERSISTENT (what pki.sealed
+#      holds) or PKI_PER_BOOT (what every boot makes again), *.tmp ignored
+#      (plane_keys_unclassified, which sources control-plane.sh for the two
+#      lists): a file in neither would be gone at the next boot. The names in
+#      neither are printed on a FAIL, never contents;
+#   h. the CA in the exported kubeconfig is the working directory's ca.crt
+#      (both hashed);
+#   f. the last boot logged that the keys are stored wrapped under the
+#      recorded key;
+#   k. that boot did not log 'plane keys: wrapped, but the encryption key is a
+#      plain file on the volume', the line of a wrapped plane booted without
+#      CONTROL_PLANE_ENCRYPTION_KEY. Which of the two the plane is cannot be
+#      read off the plane, so k is checked only when verify was given the
+#      encryption key and its fingerprint is the ENCRYPTION stamp (the state
+#      is under the key from outside, as with
+#      hack/native-cluster-from-files.sh); it is one SKIP line otherwise. The
+#      key is only fingerprinted, in the shell;
+#   then the migration (the boot that found plain files and wrapped them) and
+#   the rotation (the boot that took CONTROL_PLANE_PKI_KEY_PREVIOUS), each
+#   checked when the last boot in the log was one (its own line, then the
+#   stored-wrapped line with the recorded fingerprint, then the UP banner)
+#   and one SKIP line with the commands otherwise. f, k and these two are one
+#   SKIP line when the log cannot be read;
+#   and the continuity line.
+#
+# Continuity, in both modes, one line: the sha256 of the CA certificate in the
+# directory the plane runs on (plane_pki_dir) and of client-key-data in
+# kubeconfig-external are kept in ${HOME_DIR}/plane-keys.sha256 (two hashes;
+# `clean` removes it with the rest of the harness home) and compared with what
+# the previous verify recorded, so a restart, a migration and a rotation are
+# each shown to keep the cluster CA and the exported admin identity. It is a
+# SKIP line when there is no earlier record, or when the last boot in the log
+# generated a new cluster CA (a new state root); when that boot reissued the
+# exported admin certificate (its policy: past half its lifetime, or a changed
+# CONTROL_PLANE_CLIENT_CERT_DAYS), the CA alone is compared. A failed
+# comparison keeps the old record, as its evidence.
+#
+# No secret is read into a variable or printed here except the wrap key and
+# the encryption key verify was handed, which stay in its environment (each is
+# fingerprinted in the shell, and only the fingerprint is compared): the
+# checks read file modes, two header lines, counts, names, hashes and the
+# supervisor's log lines.
+# Runs inside verify (it uses `check` and `fails`).
+plane_keys_probe() {
+  local sealed="${CONTROL_PLANE_STATE_DIR}/pki.sealed" stamp_file="${CONTROL_PLANE_STATE_DIR}/PKI_KEY"
+  local vol="${CONTROL_PLANE_STATE_DIR}/pki" work="${CONTROL_PLANE_RUN_DIR:-${HOME_DIR}/run}/pki"
+  local kc_ext="${HOME_DIR}/kubeconfig-external" record="${HOME_DIR}/plane-keys.sha256"
+  # The wrapper that hands the secrets over from files, beside this script
+  # (the same directory as $0, which is how the wrapper itself finds this
+  # one), and the command line the SKIP lines print for it.
+  local wrapper_script="" wrapper=""
+  local sup="" suplog="" lines="" status="" stamp="" fp="" left="" left_n=0 rot="" rot_old="" rot_new=""
+  local dir="" ca_now="" key_now="" rec_ca="" rec_key="" fresh=0 reissued=0 keep=0
+  local unclassified="" classified=0 unclassified_n=0 enc_stamp="" enc_fp=""
+  local how_log="the supervisor's stderr is not a regular file verify can read; start the plane with: $0 up >FILE 2>&1"
+  # What the supervisor logs, after its stored-wrapped line, on a wrapped
+  # plane whose encryption key is the generated file under the volume's pki/
+  # (seal_pki_store in control-plane.sh; a change of that line changes this).
+  local plain_enc_line="plane keys: wrapped, but the encryption key is a plain file on the volume"
+  wrapper_script="$(dirname "$0")/native-cluster-from-files.sh"
+  wrapper="${wrapper_script} KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE"
+
+  sup="$(sup_pid || true)"
+  if [ -n "$sup" ] && [ -f "/proc/${sup}/fd/2" ] && [ -r "/proc/${sup}/fd/2" ]; then suplog="/proc/${sup}/fd/2"; fi
+  [ -z "$suplog" ] || lines="$(plane_keys_boot_lines "$suplog")"
+  status="$(plane_keys_status "$lines")"
+  dir="$(plane_pki_dir)"
+
+  if [ ! -f "$sealed" ]; then
+    # Plain files under the volume's pki/, as before pki.sealed existed.
+    if [ -n "$suplog" ]; then
+      check "plane keys: supervisor's last boot logged that the plane's keys are plain files on the volume ('plane keys: stored unwrapped on the volume', or 'plane keys: unwrapped (CONTROL_PLANE_PKI_UNWRAP=true)' on the boot that unpacked pki.sealed)" \
+        plane_keys_status_plain "$status"
+    else
+      printf 'SKIP  plane keys: supervisor log line saying that the plane'"'"'s keys are plain files on the volume (%s)\n' "$how_log"
+    fi
+    printf 'SKIP  plane keys stored wrapped: pki.sealed and its PKI_KEY record, no key file left under the volume'"'"'s pki/, the working directory and the classification of its files, the wrap key on no command line, the supervisor'"'"'s log lines, the migration and the rotation (this plane was booted without a wrap key and its state root holds no pki.sealed; to make that run: %s down, then CONTROL_PLANE_PKI_KEY_FILE=<a file holding its own openssl rand -base64 32, not the encryption key> %s up >FILE 2>&1, then the same command line with verify)\n' "$0" "$wrapper"
+  else
+    stamp="$(cat "$stamp_file" 2>/dev/null || true)"
+    [[ "$stamp" =~ ^[0-9a-f]{16}$ ]] || stamp=""
+    # The wrap key verify was handed, trimmed as the supervisor trims it and
+    # exported so the command-line check below reads it by name.
+    if [ -n "${CONTROL_PLANE_PKI_KEY:-}" ]; then
+      CONTROL_PLANE_PKI_KEY="${CONTROL_PLANE_PKI_KEY//[[:space:]]/}"
+      export CONTROL_PLANE_PKI_KEY
+      fp="$(plane_keys_fp "${CONTROL_PLANE_PKI_KEY}")" || fp=""
+    fi
+    if [ -n "${CONTROL_PLANE_PKI_KEY_PREVIOUS:-}" ]; then
+      CONTROL_PLANE_PKI_KEY_PREVIOUS="${CONTROL_PLANE_PKI_KEY_PREVIOUS//[[:space:]]/}"
+      export CONTROL_PLANE_PKI_KEY_PREVIOUS
+    fi
+
+    check "plane keys: pki.sealed in the state root is a regular file of mode 600 whose first line is ${PLANE_KEYS_SEAL_VERSION} and whose second is a tag of 64 lowercase hex characters" \
+      plane_keys_sealed_shape "$sealed"
+    check "plane keys: pki.sealed holds neither the bytes 'PRIVATE KEY' nor 'BEGIN CERTIFICATE' (grep -a -c, the count only)" \
+      plane_keys_sealed_opaque "$sealed"
+    check "plane keys: the PKI_KEY record in the state root is a fingerprint of 16 hex characters" test -n "$stamp"
+    if [ -n "${CONTROL_PLANE_PKI_KEY:-}" ]; then
+      check "plane keys: the PKI_KEY record is the fingerprint of the CONTROL_PLANE_PKI_KEY verify was given (the first 16 hex characters of the sha256 of the key string; verify needs the same wrap key as up)" \
+        plane_keys_same "$fp" "$stamp"
+      check "plane keys: the CONTROL_PLANE_PKI_KEY value (and the CONTROL_PLANE_PKI_KEY_PREVIOUS value, when verify was given one) is on no process command line" bash -c "$(declare -f value_on_no_command_line)"'
+        value_on_no_command_line CONTROL_PLANE_PKI_KEY || exit 1
+        [ -z "${CONTROL_PLANE_PKI_KEY_PREVIOUS:-}" ] || value_on_no_command_line CONTROL_PLANE_PKI_KEY_PREVIOUS'
+    else
+      printf 'SKIP  plane keys: the PKI_KEY record is the fingerprint of the wrap key, and the wrap key value is on no process command line (CONTROL_PLANE_PKI_KEY unset for verify; give verify the same CONTROL_PLANE_PKI_KEY_FILE as up, through %s)\n' "$wrapper_script"
+    fi
+    left="$(plane_keys_volume_left "$vol")"
+    left_n=0; [ -z "$left" ] || left_n="$(printf '%s\n' "$left" | wc -l | tr -d ' ')"
+    check "plane keys: no file is left under the volume's pki/ other than an optional encryption.key (the keys are in pki.sealed alone)" \
+      test -z "$left"
+    [ "${_check_ok}" = 1 ] || printf '%s path(s) under %s besides encryption.key; names, ten at most: %s\n' \
+      "$left_n" "$vol" "$(printf '%s\n' "$left" | head -n 10 | tr '\n' ' ')" >&2
+    check "plane keys: the working directory of the plane's keys (pki under the run directory) has mode 700 and holds ca.key" bash -c \
+      '[ -d "$1" ] && [ "$(stat -c %a "$1")" = 700 ] && [ -f "$1/ca.key" ]' _ "$work"
+    # Every name there against the supervisor's own two lists. The names in
+    # neither are kept for the FAIL's detail; a list that could not be read
+    # is a FAIL too, with its own detail.
+    classified=0; unclassified=""
+    if unclassified="$(plane_keys_unclassified "$work")"; then classified=1; fi
+    unclassified_n=0; [ -z "$unclassified" ] || unclassified_n="$(printf '%s\n' "$unclassified" | wc -l | tr -d ' ')"
+    check "plane keys: every file of the working directory is classified (sealed or per-boot): each name in pki under the run directory is in the supervisor's PKI_PERSISTENT or PKI_PER_BOOT (the two lists read by sourcing control-plane.sh; *.tmp ignored)" \
+      test "${classified}:${unclassified_n}" = 1:0
+    if [ "${_check_ok}" != 1 ]; then
+      if [ "$classified" != 1 ]; then
+        printf 'the names under %s could not be compared with the lists: control-plane.sh could not be sourced or defines no PKI_PERSISTENT and PKI_PER_BOOT, or the directory cannot be listed\n' "$work" >&2
+      else
+        printf '%s name(s) under %s in neither PKI_PERSISTENT nor PKI_PER_BOOT (add each to one of the two lists in control-plane.sh); names, ten at most: %s\n' \
+          "$unclassified_n" "$work" "$(printf '%s\n' "$unclassified" | head -n 10 | tr '\n' ' ')" >&2
+      fi
+    fi
+    check "plane keys: the exported kubeconfig's CA (certificate-authority-data of kubeconfig-external) is the working directory's ca.crt (sha256 of both compared)" \
+      plane_keys_same "$(plane_keys_kubeconfig_hash "$kc_ext" certificate-authority-data decode)" "$(plane_keys_file_hash "${work}/ca.crt")"
+
+    if [ -z "$suplog" ]; then
+      printf 'SKIP  plane keys: supervisor log lines: '"'"'plane keys: stored wrapped on the volume (pki.sealed), key <the PKI_KEY record>'"'"', the absence of '"'"'%s'"'"', and the boots that write pki.sealed anew (the migration of plain keys and the rotation of the wrap key) (%s)\n' "$plain_enc_line" "$how_log"
+    else
+      check "plane keys: supervisor's last boot logged 'plane keys: stored wrapped on the volume (pki.sealed), key <the PKI_KEY record>'" \
+        plane_keys_status_wrapped "$status" "$stamp"
+      # k. The line of a wrapped plane whose encryption key is a file on the
+      # volume must be absent when the state is under the key verify was
+      # given from outside. The key is trimmed as the supervisor trims it and
+      # fingerprinted in the shell (plane_keys_fp: a builtin and a pipe); only
+      # the fingerprint is compared, with the ENCRYPTION stamp. Absence is
+      # asserted beside the stored-wrapped line, which the supervisor logs
+      # just before, so lines that could not be read do not pass.
+      enc_stamp="$(cat "${CONTROL_PLANE_STATE_DIR}/ENCRYPTION" 2>/dev/null || true)"
+      [[ "$enc_stamp" =~ ^[0-9a-f]{16}$ ]] || enc_stamp=""
+      enc_fp=""
+      if [ -n "${CONTROL_PLANE_ENCRYPTION_KEY:-}" ]; then
+        enc_fp="$(plane_keys_fp "${CONTROL_PLANE_ENCRYPTION_KEY//[[:space:]]/}")" || enc_fp=""
+      fi
+      if [ -n "$enc_fp" ] && [ "$enc_fp" = "$enc_stamp" ]; then
+        check "plane keys: supervisor's last boot logged the stored-wrapped line and not '${plain_enc_line}' (the state is under the CONTROL_PLANE_ENCRYPTION_KEY verify was given: its fingerprint is the ENCRYPTION stamp, so the encryption key came from outside the volume)" \
+          plane_keys_wrapped_without "$status" "$stamp" "$lines" "$plain_enc_line"
+      else
+        printf 'SKIP  plane keys: supervisor'"'"'s last boot did not log '"'"'%s'"'"' (verify cannot tell whether this plane was booted with CONTROL_PLANE_ENCRYPTION_KEY from outside: the variable is unset for verify, or its fingerprint is not the ENCRYPTION stamp; give verify the same key file as up, through %s)\n' "$plain_enc_line" "$wrapper_script"
+      fi
+      # The migration: a boot with the wrap key on a state root of plain files.
+      if encryption_lines_have "$lines" "plane keys: wrapped the existing keys under key "; then
+        check "plane keys migration: the last boot logged 'plane keys: wrapped the existing keys under key <the PKI_KEY record>; the plain copies were removed from the volume', then 'plane keys: stored wrapped on the volume (pki.sealed), key <the PKI_KEY record>', and reached 'control plane UP'" \
+          plane_keys_boot_ok "$lines" "$stamp" "plane keys: wrapped the existing keys under key ${stamp:-<no record>}; the plain copies were removed from the volume"
+      else
+        printf 'SKIP  plane keys migration, plain files to pki.sealed (the last boot in the supervisor'"'"'s log was not one; to make it: on a plane booted without CONTROL_PLANE_PKI_KEY_FILE run verify, then %s down, then CONTROL_PLANE_PKI_KEY_FILE=<wrap key file> %s up >FILE 2>&1, then the same command line with verify)\n' "$0" "$wrapper"
+      fi
+      # The rotation: a boot with a new wrap key and the current one as
+      # CONTROL_PLANE_PKI_KEY_PREVIOUS.
+      rot="$(sed -nE 's/.*rotating the plane-key wrap \(([0-9a-f]{16}) -> ([0-9a-f]{16})\).*/\1 \2/p' <<<"$lines" | tail -n 1)"
+      if [ -n "$rot" ]; then
+        rot_old="${rot%% *}"; rot_new="${rot##* }"
+        check "plane keys rotation: the last boot logged 'rotating the plane-key wrap (<old> -> <the PKI_KEY record>)', then 'plane keys: stored wrapped on the volume (pki.sealed), key <the PKI_KEY record>', and reached 'control plane UP'" \
+          plane_keys_rotation_ok "$lines" "$stamp" "$rot_old" "$rot_new"
+      else
+        printf 'SKIP  plane keys rotation of the wrap key (the last boot in the supervisor'"'"'s log was not one; to make it: %s down, then CONTROL_PLANE_PKI_KEY_FILE=<new wrap key file> CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE=<current wrap key file> %s up >FILE 2>&1, then CONTROL_PLANE_PKI_KEY_FILE=<new wrap key file> %s verify; pki.sealed is under the new key from then on)\n' "$0" "$wrapper" "$wrapper"
+      fi
+    fi
+  fi
+
+  # Continuity, in both modes: hashes only, compared with the previous verify.
+  ca_now="$(plane_keys_file_hash "${dir}/ca.crt")"
+  key_now="$(plane_keys_kubeconfig_hash "$kc_ext" client-key-data)"
+  if [ -f "$record" ]; then read -r rec_ca rec_key < "$record" || true; fi
+  if [ -n "$suplog" ]; then
+    if encryption_lines_have "$lines" " generating control-plane-ca"; then fresh=1; fi
+    if encryption_lines_have "$lines" " issuing client certificate admin ("; then reissued=1; fi
+  fi
+  if [ -z "$ca_now" ] || [ -z "$key_now" ]; then
+    printf 'FAIL  plane keys: the plane'"'"'s CA and the exported admin key are the same as at the previous verify (ca.crt in %s or client-key-data in kubeconfig-external could not be read to hash)\n' "$dir"; fails=$((fails+1))
+    keep=1
+  elif [ "$fresh" = 1 ]; then
+    printf 'SKIP  plane keys: the plane'"'"'s CA and the exported admin key are the same as at the previous verify (the last boot in the supervisor'"'"'s log generated the cluster CA: a new state root; their hashes are recorded now, for the verify after the next restart)\n'
+  elif [ -z "$rec_ca" ] || [ -z "$rec_key" ]; then
+    printf 'SKIP  plane keys: the plane'"'"'s CA and the exported admin key are the same as at the previous verify (no earlier verify recorded their hashes in the harness home; recorded now, for the verify after the next restart)\n'
+  elif [ "$reissued" = 1 ]; then
+    check "plane keys: the plane's CA is the same as at the previous verify (sha256 of ca.crt in the directory the plane runs on; the last boot reissued the exported admin certificate, as its lifetime policy asks, so the admin key is not compared)" \
+      plane_keys_same "$rec_ca" "$ca_now"
+    [ "${_check_ok}" = 1 ] || keep=1
+  else
+    check "plane keys: the plane's CA and the exported admin key are the same as at the previous verify (sha256 of ca.crt in the directory the plane runs on and of client-key-data in kubeconfig-external, against the record in the harness home)" \
+      bash -c '[ -n "$1" ] && [ "$1" = "$2" ] && [ -n "$3" ] && [ "$3" = "$4" ]' _ "$rec_ca" "$ca_now" "$rec_key" "$key_now"
+    [ "${_check_ok}" = 1 ] || keep=1
+  fi
+  if [ "$keep" = 1 ] && [ -n "$ca_now" ] && [ -n "$key_now" ]; then
+    printf 'the hashes differ from the ones recorded in %s (CA %s, admin key %s). If the state root was replaced on purpose, or the exported admin certificate was reissued (past half of CONTROL_PLANE_CLIENT_CERT_DAYS, or the setting changed) on a boot whose log verify cannot read, remove that file and run verify again\n' \
+      "$record" "$([ "$rec_ca" = "$ca_now" ] && printf same || printf different)" "$([ "$rec_key" = "$key_now" ] && printf same || printf different)" >&2
+  fi
+  if [ "$keep" = 0 ]; then printf '%s %s\n' "$ca_now" "$key_now" > "$record"; fi
+}
+
 verify() {
   export_env
   local KC="${HOME_DIR}/kubeconfig"
@@ -4633,17 +5127,23 @@ verify() {
   checked() { check "$@"; [ "${_check_ok}" = 1 ]; }
 
   say "verifying"
+  # Where the running plane's keys and certificates are (plane_pki_dir): the
+  # volume's pki/, or the working copy under the run directory when the state
+  # root holds them wrapped. Every check below that reads one reads it there.
+  local pki; pki="$(plane_pki_dir)"
   # B1: the PKI and etcd must share the persistent state root, and the root
-  # must carry the VERSION stamp that guards against image rollback.
+  # must carry the VERSION stamp that guards against image rollback. On the
+  # volume the PKI is either the plain files (ca.crt among them) or the one
+  # file pki.sealed, as in the supervisor's own prepare_state_dir.
   check "state root holds pki, etcd and VERSION" bash -c \
-    "test -f '${CONTROL_PLANE_STATE_DIR}/pki/ca.crt' && test -d '${CONTROL_PLANE_STATE_DIR}/etcd/member' && grep -q '^kubernetes=v' '${CONTROL_PLANE_STATE_DIR}/VERSION'"
+    "{ test -f '${CONTROL_PLANE_STATE_DIR}/pki/ca.crt' || test -f '${CONTROL_PLANE_STATE_DIR}/pki.sealed'; } && test -d '${CONTROL_PLANE_STATE_DIR}/etcd/member' && grep -q '^kubernetes=v' '${CONTROL_PLANE_STATE_DIR}/VERSION'"
   check "state root is private (0700)" bash -c "test \"\$(stat -c %a '${CONTROL_PLANE_STATE_DIR}')\" = 700"
   check "VERSION stamp has non-empty etcd= and kubernetes= values" bash -c \
     "grep -qE '^etcd=[0-9]' '${CONTROL_PLANE_STATE_DIR}/VERSION' && grep -qE '^kubernetes=v[0-9]' '${CONTROL_PLANE_STATE_DIR}/VERSION'"
   # The property B1 exists for: cluster identity survives down/up. The first
   # verify records it; every later verify against the same state compares.
   local ident_file="${HOME_DIR}/identity.sha256" ident_now
-  ident_now="$(cat "${CONTROL_PLANE_STATE_DIR}/pki/ca.crt" "${CONTROL_PLANE_STATE_DIR}/pki/tokens.csv" | sha256sum | cut -c1-64)"
+  ident_now="$(cat "${pki}/ca.crt" "${pki}/tokens.csv" | sha256sum | cut -c1-64)"
   if [ -f "${ident_file}" ]; then
     check "cluster identity (CA + admin token) unchanged since first verify" test "$(cat "${ident_file}")" = "${ident_now}"
   else
@@ -4794,7 +5294,7 @@ verify() {
   kp delete secret "$probe" --ignore-not-found >/dev/null 2>&1 || true
   # Kept beside the whole-keyspace scan of encryption_probe, which covers this
   # key too: a named, readable line for the most sensitive type.
-  check "secrets are encrypted at rest (secretbox) in etcd" bash -c "$(declare -f kp ectl); BIN='$BIN' KC='$KC'
+  check "secrets are encrypted at rest (secretbox) in etcd" bash -c "$(declare -f kp plane_pki_dir ectl); BIN='$BIN' KC='$KC'
     kp create secret generic '$probe' --from-literal=k=v >/dev/null 2>&1 || exit 1
     v=\$(ectl get /registry/secrets/default/$probe --print-value-only | head -c 24)
     case \"\$v\" in k8s:enc:secretbox:v1:*) exit 0;; *) echo \"stored as: \$v\" >&2; exit 1;; esac"
@@ -4805,15 +5305,18 @@ verify() {
   # Every other resource type, the coverage stamp and the supervisor's own
   # lines; the Secret above is in the same read (it is deleted further down).
   encryption_probe
+  # The plane's own keys, stored as plain files or wrapped (pki.sealed), and
+  # their continuity across restarts; passive, like the probe above.
+  plane_keys_probe
   check "audit log records the secret write at Metadata level without a body" bash -c "
     f='${CONTROL_PLANE_AUDIT_LOG_PATH}'; test -s \"\$f\" || exit 1
     l=\$(grep '\"name\":\"$probe\"' \"\$f\" | grep '\"verb\":\"create\"'); [ -n \"\$l\" ] || exit 1
     printf '%s' \"\$l\" | grep -q '\"level\":\"Metadata\"' && ! printf '%s' \"\$l\" | grep -q requestObject"
   # The exported admin cert must not outlive the policy (same predicate the supervisor uses).
   check "exported admin certificate does not outlive CONTROL_PLANE_CLIENT_CERT_DAYS (${CONTROL_PLANE_CLIENT_CERT_DAYS})" bash -c \
-    "! openssl x509 -checkend $(( CONTROL_PLANE_CLIENT_CERT_DAYS * 86400 + 60 )) -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin.crt'"
+    "! openssl x509 -checkend $(( CONTROL_PLANE_CLIENT_CERT_DAYS * 86400 + 60 )) -noout -in '${pki}/admin.crt'"
   check "in-container identity (control-plane-internal) is separate from the exported admin cert" bash -c \
-    "openssl x509 -subject -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin-internal.crt' | grep -q control-plane-internal && openssl x509 -subject -noout -in '${CONTROL_PLANE_STATE_DIR}/pki/admin.crt' | grep -q control-plane-admin"
+    "openssl x509 -subject -noout -in '${pki}/admin-internal.crt' | grep -q control-plane-internal && openssl x509 -subject -noout -in '${pki}/admin.crt' | grep -q control-plane-admin"
   # TLS floor: positive control first (1.2 works), then the refusal.
   check "TLS 1.2 accepted and TLS 1.1 refused by the API server" bash -c \
     "curl -sk --tlsv1.2 --tls-max 1.2 -o /dev/null https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}/ && ! curl -sk --tls-max 1.1 -o /dev/null https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}/"
@@ -4832,7 +5335,7 @@ verify() {
   check "etcd runs with --quota-backend-bytes ${CONTROL_PLANE_ETCD_QUOTA_BYTES}" bash -c '
     p=$(pgrep -f "^$1/bin/etcd " | head -1); [ -n "$p" ] || exit 1
     tr "\0" "\n" < "/proc/$p/cmdline" | grep -A1 -x -- --quota-backend-bytes | grep -qx "$2"' _ "${NATIVE_WORK}" "${CONTROL_PLANE_ETCD_QUOTA_BYTES}"
-  check "etcd has no alarm raised" bash -c "$(declare -f ectl); BIN='$BIN'"'
+  check "etcd has no alarm raised" bash -c "$(declare -f plane_pki_dir ectl); BIN='$BIN'"'
     out=$(ectl alarm list) || exit 1; [ -z "$out" ]'
   if [ -n "${CONTROL_PLANE_MEMORY_LIMIT_BYTES:-}" ]; then
     # Same table as gomemlimit_share in the supervisor (every name in
@@ -4893,7 +5396,7 @@ verify() {
   # TLS only, demand a client certificate, and trust only the etcd CA. The
   # refusals are asserted by cause (curl's TLS alert text), never by a timeout,
   # and each port gets a positive control with the supervisor's identity first.
-  local pki="${CONTROL_PLANE_STATE_DIR}/pki"
+  # The certificates are read from `pki`, set at the top of verify.
   tls_refused() {   # tls_refused URL [curl identity flags...]: a TLS-level refusal, not a timeout
     local url="$1"; shift
     local err; err="$(curl -sS --http1.1 --max-time 5 --cacert "${pki}/etcd-ca.crt" "$@" "$url" 2>&1 >/dev/null)" && return 1
@@ -4917,7 +5420,7 @@ verify() {
       "https://127.0.0.1:$1/members" | grep -q control-plane || { echo "positive control failed" >&2; exit 1; }
     plaintext_dropped "http://127.0.0.1:$1/members" || { echo "plaintext not dropped" >&2; exit 1; }
     tls_refused "https://127.0.0.1:$1/members"' _ "${CONTROL_PLANE_ETCD_PEER_PORT}"
-  check "etcd member record carries the https peer URL" bash -c "$(declare -f ectl); BIN='$BIN'"'
+  check "etcd member record carries the https peer URL" bash -c "$(declare -f plane_pki_dir ectl); BIN='$BIN'"'
     ectl member list | grep ", control-plane, " | grep -q ", https://127.0.0.1:$1, "' _ "${CONTROL_PLANE_ETCD_PEER_PORT}"
   check "etcd server certificate is signed by the etcd CA and not by the cluster CA" bash -c \
     'openssl verify -CAfile "$1/etcd-ca.crt" "$1/etcd-server.crt" >/dev/null 2>&1 && ! openssl verify -CAfile "$1/ca.crt" "$1/etcd-server.crt" >/dev/null 2>&1' _ "$pki"
@@ -4932,8 +5435,8 @@ verify() {
   # exported kubeconfig must point at https://domain:port.
   if [ -n "${railway_sim}" ]; then
     check "serving certificate carries the Railway TCP proxy hostname and the exported kubeconfig points at it" bash -c '
-      openssl x509 -noout -ext subjectAltName -in "$1/pki/apiserver.crt" | tr "," "\n" | grep -qxF " DNS:$2" \
-        && grep -qxF "    server: https://$2:$3" "$4/kubeconfig-external"' _ "${CONTROL_PLANE_STATE_DIR}" "${RAILWAY_TCP_PROXY_DOMAIN}" "${RAILWAY_TCP_PROXY_PORT:-}" "${HOME_DIR}"
+      openssl x509 -noout -ext subjectAltName -in "$1/apiserver.crt" | tr "," "\n" | grep -qxF " DNS:$2" \
+        && grep -qxF "    server: https://$2:$3" "$4/kubeconfig-external"' _ "$pki" "${RAILWAY_TCP_PROXY_DOMAIN}" "${RAILWAY_TCP_PROXY_PORT:-}" "${HOME_DIR}"
   fi
 
   # Owner-reference cascading deletion is the garbage collector's job, and the
@@ -5121,5 +5624,7 @@ case "${1:-up}" in
   verify) harness_dashboard_password read; verify ;;
   down)   down ;;
   clean)  clean ;;
-  *) echo "usage: $0 {build|up|verify|down|clean}" >&2; exit 1 ;;
+  # Through bash, so the script runs whatever its mode in the checkout.
+  selftest) exec bash "${REPO}/hack/pki-seal-selftest.sh" ;;
+  *) echo "usage: $0 {build|up|verify|down|clean|selftest}" >&2; exit 1 ;;
 esac

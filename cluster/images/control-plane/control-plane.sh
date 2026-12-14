@@ -5,6 +5,9 @@
 # Boots, in order, gating every step on the previous one being READY (not merely
 # started):
 #
+#  0a. the plane's own keys        (with CONTROL_PLANE_PKI_KEY: unpacked from
+#                                   pki.sealed into the run directory, and
+#                                   sealed again when one changed; before etcd)
 #   1. etcd                        (then a maintenance pass: defrag, snapshot)
 #   2. kube-apiserver              (own end-to-end TLS on $CONTROL_PLANE_APISERVER_PORT)
 #  2a. the one door                (applier RBAC and a ValidatingAdmissionPolicy:
@@ -103,6 +106,18 @@ CONTROL_PLANE_FORCE_CHOWN="${CONTROL_PLANE_FORCE_CHOWN:-false}"
 # ---- B3: encryption at rest, audit, credential lifetimes ---------------------
 # Rationale and behaviour: docs/architecture/control-plane.md, "Secrets, audit
 # and credential lifetimes". Only what each variable does is noted here.
+# A traced shell (set -x, bash -x, SHELLOPTS=xtrace) prints every value it
+# expands, so with a wrap key (CONTROL_PLANE_PKI_KEY, see below) set it is
+# refused here, before the first line that expands any key, the encryption
+# keys included, and again in take_pki_keys. pki_key_traced itself expands
+# only the word "set", never a key.
+pki_key_traced() {
+  case "$-" in *x*) ;; *) return 1 ;; esac
+  [ -n "${CONTROL_PLANE_PKI_KEY:+set}${CONTROL_PLANE_PKI_KEY_PREVIOUS:+set}" ]
+}
+if pki_key_traced; then
+  printf '%s [control-plane] FATAL: plane keys: refusing to run traced (set -x) with CONTROL_PLANE_PKI_KEY set. Turn tracing off (set +x, bash without -x, no xtrace in SHELLOPTS) and start again\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2; "${SETTING_ABORT}" 1
+fi
 # Secretbox key for everything the API server stores in etcd, every resource
 # type (32 random bytes, base64; openssl rand -base64 32). See prepare_encryption.
 CONTROL_PLANE_ENCRYPTION_KEY="${CONTROL_PLANE_ENCRYPTION_KEY:-}"
@@ -124,6 +139,26 @@ CONTROL_PLANE_ENCRYPTION_REWRITE="${CONTROL_PLANE_ENCRYPTION_REWRITE:-auto}"
 case "${CONTROL_PLANE_ENCRYPTION_REWRITE}" in
   auto|skip) ;;
   *) printf '%s [control-plane] FATAL: CONTROL_PLANE_ENCRYPTION_REWRITE must be auto or skip (got "%s"); skip boots without the rewrite of the stored objects that the state root asks for\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${CONTROL_PLANE_ENCRYPTION_REWRITE}" >&2; "${SETTING_ABORT}" 1 ;;
+esac
+# Wrap key for the plane's own keys (the CAs, the service account signing key,
+# the serving and exported client certificates, the bearer token file): same
+# format as CONTROL_PLANE_ENCRYPTION_KEY (32 random bytes, base64) and never
+# the same value. Set: the keys are kept on the volume as one encrypted and
+# authenticated file, pki.sealed, and unpacked under CONTROL_PLANE_RUN_DIR at
+# boot. Unset: plain files under CONTROL_PLANE_PKI_DIR. See prepare_pki_store.
+CONTROL_PLANE_PKI_KEY="${CONTROL_PLANE_PKI_KEY:-}"
+# The key pki.sealed is currently under, when rotating to CONTROL_PLANE_PKI_KEY.
+CONTROL_PLANE_PKI_KEY_PREVIOUS="${CONTROL_PLANE_PKI_KEY_PREVIOUS:-}"
+# The way back. true, with the key set: pki.sealed is unpacked into
+# CONTROL_PLANE_PKI_DIR as plain files and removed with its key record, and the
+# plane runs on the plain files while it stays true (an image from before
+# pki.sealed existed can then start on this state root). Anything but true or
+# false is refused at boot: a typo must not silently unwrap, nor silently keep
+# wrapping for someone on the way back.
+CONTROL_PLANE_PKI_UNWRAP="${CONTROL_PLANE_PKI_UNWRAP:-false}"
+case "${CONTROL_PLANE_PKI_UNWRAP}" in
+  true|false) ;;
+  *) printf '%s [control-plane] FATAL: CONTROL_PLANE_PKI_UNWRAP must be true or false (got "%s"); true unpacks pki.sealed back into plain files on the volume\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${CONTROL_PLANE_PKI_UNWRAP}" >&2; "${SETTING_ABORT}" 1 ;;
 esac
 CONTROL_PLANE_AUDIT_ENABLED="${CONTROL_PLANE_AUDIT_ENABLED:-true}"
 # "-" sends the audit log to the API server's stdout (CONTROL_PLANE_LOG_DIR/kube-apiserver.log).
@@ -548,6 +583,12 @@ shutdown() {
   # guarded rm of a path built from a variable set at startup; it must not fail
   # or delay the shutdown.
   if [ -n "${DASHBOARD_DIR:-}" ]; then rm -f -- "${DASHBOARD_DIR}/dashboard.password" 2>/dev/null || true; fi
+  # The working copy of the plane's keys, when they are stored wrapped (step
+  # 0a), once nothing reads it any more: pki.sealed on the volume is what the
+  # next boot starts from. The function exists only once the script has been
+  # read that far, checks each path itself and never fails; a plane on plain
+  # files has nothing there to remove.
+  if declare -F pki_work_sweep >/dev/null 2>&1; then pki_work_sweep || true; fi
   exit "$rc"
 }
 
@@ -772,7 +813,7 @@ apply_railway_defaults() {
 # before etcd or the API server get a chance to corrupt it.
 # ------------------------------------------------------------------------------
 # stamp_read FILE -> contents or ""; stamp_write FILE VALUE: atomic. Used by the
-# VERSION, ENCRYPTION and ENCRYPTION_SCOPE stamps in the state root.
+# VERSION, ENCRYPTION, ENCRYPTION_SCOPE and PKI_KEY stamps in the state root.
 stamp_read()  { [ -f "$1" ] && cat "$1" || true; }
 stamp_write() { printf '%s' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 
@@ -827,12 +868,25 @@ prepare_state_dir() {
     log "         A redeploy that keeps one but not the other invalidates every issued kubeconfig."
   fi
 
+  # A state root that recorded wrapped keys and has lost pki.sealed, on a boot
+  # that would wrap: refused here, in the words that name both ways out,
+  # before the more general refusals below and before prepare_pki_store, which
+  # makes the same call (step 0a, pki_refuse_missing_sealed).
+  pki_refuse_missing_sealed
+
   # Partially populated root. etcd data without the PKI that signed what is in
   # it is exactly the B1 failure: refuse rather than mint a new CA over it.
-  if [ -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ] && [ ! -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ]; then
+  # The PKI is either the plain files (ca.crt among them) or, when the keys
+  # are stored wrapped, the one file pki.sealed (prepare_pki_store), so either
+  # stands for it here. A state root that recorded a wrap key and has lost
+  # pki.sealed is told so in its own words.
+  if [ -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ] && [ ! -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ] && [ ! -f "${PKI_SEALED}" ]; then
+    if [ -f "${PKI_KEY_STAMP}" ]; then
+      fail "etcd data exists under ${CONTROL_PLANE_ETCD_DATA_DIR} but ${PKI_SEALED} is missing (${PKI_KEY_STAMP} records that the plane's keys were stored wrapped) and so is ${CONTROL_PLANE_PKI_DIR}/ca.crt. Restore ${PKI_SEALED} from backup, or move the etcd data away to start a fresh cluster"
+    fi
     fail "etcd data exists under ${CONTROL_PLANE_ETCD_DATA_DIR} but ${CONTROL_PLANE_PKI_DIR}/ca.crt is missing. Restore the pki/ directory from backup, or move the etcd data away to start a fresh cluster"
   fi
-  if [ -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ] && [ ! -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ]; then
+  if { [ -f "${CONTROL_PLANE_PKI_DIR}/ca.crt" ] || [ -f "${PKI_SEALED}" ]; } && [ ! -d "${CONTROL_PLANE_ETCD_DATA_DIR}/member" ]; then
     log "PKI present but no etcd data: same cluster identity, fresh (empty) etcd"
   fi
 
@@ -874,7 +928,9 @@ prepare_state_dir() {
 # Written under $CONTROL_PLANE_PKI_DIR in the persistent state root (see CONTROL_PLANE_STATE_DIR).
 # Material found there is reused; the serving certificate is regenerated
 # whenever the requested SAN set changes (e.g. once the Railway TCP proxy
-# hostname is known).
+# hostname is known). With CONTROL_PLANE_PKI_KEY set, $CONTROL_PLANE_PKI_DIR is
+# a working directory under the run dir by the time bootstrap_pki runs, and
+# the state root holds the same material as pki.sealed (step 0a).
 # ------------------------------------------------------------------------------
 # All local addresses, one per line. `hostname -I` is GNU; busybox only has -i.
 host_addrs() {
@@ -899,6 +955,7 @@ san_entry() {
 }
 
 bootstrap_pki() {
+  # A file name that is new here goes into PKI_PERSISTENT or PKI_PER_BOOT (step 0a).
   mkdir -p "${CONTROL_PLANE_PKI_DIR}"
   chmod 700 "${CONTROL_PLANE_PKI_DIR}"
 
@@ -1175,6 +1232,755 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
+# Step 0a: the plane's keys, stored wrapped (CONTROL_PLANE_PKI_KEY)
+#
+# With CONTROL_PLANE_PKI_KEY set, the volume holds the plane's keys as one
+# encrypted and authenticated file and no plain key file:
+#   CONTROL_PLANE_STATE_DIR/pki.sealed   the persistent files of the PKI
+#                                        (PKI_PERSISTENT), mode 600;
+#   CONTROL_PLANE_STATE_DIR/PKI_KEY      the fingerprint of the wrap key
+#                                        pki.sealed was last written under
+#                                        (key_fp, the only form ever logged).
+# The working copy is CONTROL_PLANE_RUN_DIR/pki (mode 700, on the container's
+# ephemeral disk): prepare_pki_store unpacks pki.sealed there and points
+# CONTROL_PLANE_PKI_DIR at it for the rest of the boot, so bootstrap_pki and
+# every reader work on it unchanged; seal_pki_store writes pki.sealed again
+# when bootstrap_pki created or reissued something. A restart therefore keeps
+# the same CAs and identities, and every issued kubeconfig stays valid. The
+# configured directory on the volume (PKI_VOLUME_DIR) stays, empty of the
+# plane's keys; an image from before pki.sealed existed finds etcd data
+# without pki/ca.crt there and refuses to boot by its own check, it does not
+# mint new CAs. CONTROL_PLANE_PKI_UNWRAP=true is the deliberate way back.
+#
+# What the wrap is for: a copy of the volume (a backup, a snapshot, the volume
+# read from outside the container) does not hold the plane's keys in the
+# clear. It is not a defence against writes to the volume, nor against
+# anything running in the container, where the working copy and the wrap key
+# both are while the plane runs. The format is deliberately temporary, in
+# place until a key service holds these keys (Phase 4), and it is versioned
+# (pki-seal-v1, the first line of the file) so that a later image can
+# recognise it and migrate from it.
+#
+# Every file in the PKI directory is in one of two lists (below), and
+# seal_pki_store stops the boot on a name that is in neither:
+#   PKI_PERSISTENT   what must survive a restart: what pki.sealed holds;
+#   PKI_PER_BOOT     what every boot makes again, never stored.
+# encryption.key is in neither and never in the working directory: it stays
+# under PKI_VOLUME_DIR (prepare_encryption).
+#
+# The file, pki-seal-v1: a version line, a tag line of 64 hex characters, then
+# from byte PKI_SEAL_OFFSET the `openssl enc -aes-256-ctr -pbkdf2` ciphertext
+# of a tar of the PKI_PERSISTENT files. How the two subkeys and the tag are
+# derived from the wrap key, and why SHA3-256 and `openssl dgst`, is in
+# docs/architecture/control-plane.md, "Wrapped plane keys"; pki_subkey,
+# pki_tag and pki_seal_write are the reference. What must stay true:
+#   * encrypt-then-MAC: the tag is checked, on a copy of the file under the
+#     run dir, before anything is decrypted; a file whose tag does not match
+#     is never unpacked;
+#   * a file that verifies is unpacked by name into an empty mode 700
+#     directory: only PKI_PERSISTENT names, each once, each a regular file;
+#     anything else in it refuses the boot (pki_sealed_extract);
+#   * no key, subkey or private key is ever an argument of a process, and
+#     none is ever logged (fingerprints only, key_fp). The wrap key and the
+#     subkeys live in shell variables and reach openssl on a pipe (stdin for
+#     dgst, `-pass fd:3` from a process substitution for enc; builtins write
+#     them); a traced shell is refused (pki_key_traced), and main empties the
+#     wrap keys as soon as seal_pki_store has returned;
+#   * the plain tar only ever crosses a pipe between openssl and tar, and
+#     plain key files exist only under the run dir, which must be off the
+#     volume (pki_seal_require_tools).
+#
+# Order, and what a crash leaves (every step before the first component
+# starts, so a boot that fails here has started nothing):
+#   1. prepare_pki_store, before bootstrap_pki. pki.sealed present: check its
+#      tag under CONTROL_PLANE_PKI_KEY, then under
+#      CONTROL_PLANE_PKI_KEY_PREVIOUS (a rotation), and unpack. The tag
+#      decides which key the file is under; the PKI_KEY record only words the
+#      messages, so a crash between step 4 and step 5 costs nothing. Absent,
+#      with plain files in PKI_VOLUME_DIR: they are copied to the working
+#      directory (a migration; they stay on the volume until step 6). Absent
+#      and no plain files: a new plane. Absent although a PKI_KEY record says
+#      the keys were wrapped: refused, plain files or not
+#      (pki_refuse_missing_sealed), so a lost pki.sealed is never answered
+#      with new keys or with whatever plain files happen to be there.
+#      What this step writes on the volume, and nothing else: a stale
+#      pki.sealed.tmp is removed; plain copies that an interrupted boot left
+#      beside pki.sealed are removed (same CA only); a PKI_KEY record without
+#      pki.sealed is removed on a boot that runs on plain files; and with
+#      CONTROL_PLANE_PKI_UNWRAP=true the plain files are written to
+#      PKI_VOLUME_DIR and read back, then the record and pki.sealed are
+#      removed, the record first (a crash between the two leaves pki.sealed
+#      without a record, which boots; the reverse would leave a record
+#      without its file, which is refused).
+#   2. bootstrap_pki works on the working directory.
+#   3. seal_pki_store: when the persistent files differ from what was
+#      unpacked (compared by pki_digest), or the file must be written for
+#      another reason (new, migration, rotation), write pki.sealed.tmp on the
+#      volume and sync it. A crash here leaves the old pki.sealed, or the
+#      plain files of a migration, untouched; the .tmp is removed next boot.
+#   4. Read pki.sealed.tmp back: check its tag, unpack it into a scratch
+#      directory under the run dir and compare with the working directory.
+#      Only then rename it over pki.sealed and sync the directory. The rename
+#      is atomic: the next boot finds the old file or the new one, both
+#      complete. After a rotation the old one needs
+#      CONTROL_PLANE_PKI_KEY_PREVIOUS once more, which is why both keys stay
+#      set until a boot has logged the wrapped line under the new key.
+#   5. Write the PKI_KEY record.
+#   6. Migration only: remove the plain files from PKI_VOLUME_DIR. A crash
+#      between 4 and 6 leaves pki.sealed and plain files of the same CA: the
+#      next boot unpacks pki.sealed and removes them (step 1 compares the CA
+#      certificates first, and stops when they differ instead of choosing).
+# A new plane that crashes before step 4 has no etcd data yet and starts over.
+#
+# Removing a file does not erase it: the plain files of a migrated state root
+# can remain in freed blocks of the volume, and they are in every backup or
+# snapshot of the volume taken before the migration. Rotating what they held
+# is a separate, deliberate step.
+#
+# The working directory is removed at shutdown and at the start of the next
+# boot (pki_work_sweep): in the container the run dir goes with the container
+# anyway; on the native harness it outlives the supervisor.
+# ------------------------------------------------------------------------------
+# The configured PKI directory, on the volume. CONTROL_PLANE_PKI_DIR is the
+# same path unless the keys are stored wrapped (pki_use_work_dir).
+PKI_VOLUME_DIR="${CONTROL_PLANE_PKI_DIR}"
+PKI_SEALED="${CONTROL_PLANE_STATE_DIR}/pki.sealed"
+PKI_KEY_STAMP="${CONTROL_PLANE_STATE_DIR}/PKI_KEY"
+PKI_WORK_DIR="${CONTROL_PLANE_RUN_DIR}/pki"
+# Scratch space of one boot: the copy of pki.sealed that is checked and
+# unpacked, the ciphertext before it gets its header, the read-back.
+PKI_SCRATCH_DIR="${CONTROL_PLANE_RUN_DIR}/pki-seal"
+PKI_SEAL_VERSION="pki-seal-v1"
+# The first byte of the ciphertext, counted from 1 as tail -c + counts: after
+# the version line and the 64-character tag line.
+PKI_SEAL_OFFSET=$(( ${#PKI_SEAL_VERSION} + 1 + 64 + 1 + 1 ))
+# Pinned, so reading a file never depends on a default of the openssl at hand.
+# The passphrase is a 256-bit subkey, not a password; the count is openssl's
+# own default and costs milliseconds.
+PKI_SEAL_ITER=10000
+# The two lists that classify every file of the PKI directory, space
+# separated, names of [A-Za-z0-9._-] only (pki_name_in). A file that
+# bootstrap_pki, or anything else, newly writes there must be added to one of
+# them: seal_pki_store stops the boot on a name that is in neither, because a
+# file in neither would silently be gone at the next boot.
+# PKI_PERSISTENT: what must survive a restart, and exactly what pki.sealed
+# holds: the three CAs, the service account key pair, the serving certificate
+# and its SAN record, the etcd server certificate, the front-proxy client, the
+# exported admin and applier identities, and tokens.csv when the bearer token
+# is on.
+PKI_PERSISTENT="ca.crt ca.key front-proxy-ca.crt front-proxy-ca.key etcd-ca.crt etcd-ca.key sa.key sa.pub apiserver.crt apiserver.key apiserver.sans etcd-server.crt etcd-server.key front-proxy-client.crt front-proxy-client.key admin.crt admin.key applier.crt applier.key tokens.csv"
+# PKI_PER_BOOT: what every boot makes again and pki.sealed never holds: the
+# identities bootstrap_pki issues with "always" (admin-internal,
+# controller-manager, dashboard-reader) and its two etcd clients, and the
+# serial file openssl keeps beside each CA (sign_cert, -CAcreateserial:
+# <ca>.srl; openssl starts from a random serial when the file is absent, and
+# leaving them out means pki.sealed changes only when a persistent file does).
+# ca.srl is also the one file written there after seal_pki_store: by
+# start_provider_helm, whose webhook certificate is signed by the cluster CA.
+# Not listed, because they never outlive the function that writes them:
+# sign_cert's <name>.csr (removed before it returns) and the *.tmp names that
+# ensure_ca and sign_cert move into place (seal_pki_store ignores *.tmp).
+PKI_PER_BOOT="admin-internal.crt admin-internal.key controller-manager.crt controller-manager.key dashboard-reader.crt dashboard-reader.key etcd-client-apiserver.crt etcd-client-apiserver.key etcd-client-supervisor.crt etcd-client-supervisor.key ca.srl front-proxy-ca.srl etcd-ca.srl"
+# true once this boot runs on the working directory.
+PKI_WRAPPED=false
+PKI_WRAP_FP=""
+# Why seal_pki_store must write pki.sealed whatever the comparison says: "new"
+# (a new plane), "migration" (plain files found on the volume) or "rotation"
+# (unpacked with the previous key). Empty: write only when something changed.
+PKI_WRAP_CAUSE=""
+# pki_digest of the working directory as unpacked.
+PKI_UNSEALED_DIGEST=""
+PKI_SEAL_ERROR=""
+
+# A sourced copy (the harness calls one function against its running plane)
+# never runs prepare_pki_store. When that plane stores its keys wrapped, the
+# certificates its functions need (etcdctl, encryption_api, write_kubeconfig)
+# are in the working directory, so point a sourced copy there; it reads them
+# and writes nothing. Before ETCDCTL_TLS is built, further down.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]] && [ "${PKI_WORK_DIR}" != "${PKI_VOLUME_DIR}" ] \
+   && [ -f "${PKI_SEALED}" ] && [ -f "${PKI_WORK_DIR}/ca.crt" ]; then
+  CONTROL_PLANE_PKI_DIR="${PKI_WORK_DIR}"
+fi
+
+# take_pki_keys: move the two wrap keys out of the environment into
+# PKI_WRAP_KEY and PKI_WRAP_KEY_PREVIOUS (locals of main, read by
+# prepare_pki_store and seal_pki_store through bash's dynamic scope, like
+# DASHBOARD_PASSWORD), before any component starts. Whitespace is dropped as
+# prepare_encryption does; a value that is not a key is refused without being
+# printed. Neither wrap key may equal CONTROL_PLANE_ENCRYPTION_KEY or
+# CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS, which are both still set at this
+# point (prepare_encryption takes them later): two keys with two jobs, so
+# that neither stands in for the other, during a rotation of either as well.
+# Compared here, in the shell, and no value is printed. A traced shell is
+# refused before the first key is expanded (pki_key_traced, settings block).
+take_pki_keys() {
+  local enc enc_prev
+  ! pki_key_traced \
+    || fail "plane keys: refusing to run traced (set -x) with CONTROL_PLANE_PKI_KEY set. Turn tracing off (set +x, bash without -x, no xtrace in SHELLOPTS) and start again"
+  PKI_WRAP_KEY="$(printf '%s' "${CONTROL_PLANE_PKI_KEY}" | tr -d '[:space:]')"
+  PKI_WRAP_KEY_PREVIOUS="$(printf '%s' "${CONTROL_PLANE_PKI_KEY_PREVIOUS}" | tr -d '[:space:]')"
+  unset CONTROL_PLANE_PKI_KEY CONTROL_PLANE_PKI_KEY_PREVIOUS
+  enc="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY}" | tr -d '[:space:]')"
+  enc_prev="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS}" | tr -d '[:space:]')"
+  [ -z "${PKI_WRAP_KEY}" ] || key_ok "${PKI_WRAP_KEY}" \
+    || fail "plane keys: CONTROL_PLANE_PKI_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)"
+  [ -z "${PKI_WRAP_KEY_PREVIOUS}" ] || key_ok "${PKI_WRAP_KEY_PREVIOUS}" \
+    || fail "plane keys: CONTROL_PLANE_PKI_KEY_PREVIOUS must be exactly the base64 of 32 random bytes"
+  pki_keys_differ CONTROL_PLANE_PKI_KEY "${PKI_WRAP_KEY}" CONTROL_PLANE_ENCRYPTION_KEY "${enc}"
+  pki_keys_differ CONTROL_PLANE_PKI_KEY "${PKI_WRAP_KEY}" CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS "${enc_prev}"
+  pki_keys_differ CONTROL_PLANE_PKI_KEY_PREVIOUS "${PKI_WRAP_KEY_PREVIOUS}" CONTROL_PLANE_ENCRYPTION_KEY "${enc}"
+  pki_keys_differ CONTROL_PLANE_PKI_KEY_PREVIOUS "${PKI_WRAP_KEY_PREVIOUS}" CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS "${enc_prev}"
+  [ "${PKI_WRAP_KEY_PREVIOUS}" != "${PKI_WRAP_KEY}" ] || PKI_WRAP_KEY_PREVIOUS=""   # same key twice is not a rotation
+}
+
+# pki_keys_differ NAME_A VALUE_A NAME_B VALUE_B: refuse two settings that hold
+# the same key, naming both and printing neither. An unset one equals nothing.
+# The values are arguments of a shell function, not of a process.
+pki_keys_differ() {
+  [ -z "$2" ] || [ -z "$4" ] || [ "$2" != "$4" ] \
+    || fail "plane keys: $1 and $3 hold the same value. They must be two different keys: generate each with its own 'openssl rand -base64 32'"
+}
+
+# pki_private_dir DIR: DIR exists and is mode 700 (a default ACL can beat the
+# umask). pki_sync PATH: PATH has reached the disk; a sync that cannot take a
+# path (busybox) syncs everything instead.
+pki_private_dir() { mkdir -p "$1" && chmod 700 "$1"; }
+pki_sync() { sync "$1" 2>/dev/null || sync; }
+
+# pki_name_in LIST NAME: NAME is one of the space-separated names of LIST
+# (PKI_PERSISTENT, PKI_PER_BOOT). A name with any character outside
+# [A-Za-z0-9._-] is in no list, so a blank or a slash can never make one name
+# pass for another.
+pki_name_in() {
+  case "$2" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case " $1 " in *" $2 "*) return 0 ;; esac
+  return 1
+}
+
+# pki_work_sweep: remove the working directory and the scratch directory.
+# Called at the start of a boot (what an earlier supervisor on this run dir
+# left) and from shutdown. Each path is checked by shape, must sit directly
+# under CONTROL_PLANE_RUN_DIR and must not be the configured PKI directory: an
+# empty or odd value never reaches rm -rf, and a plane configured to keep its
+# plain PKI at that very path keeps it. Never fails.
+pki_work_sweep() {
+  local d
+  for d in "${PKI_WORK_DIR:-}" "${PKI_SCRATCH_DIR:-}"; do
+    case "${d}" in
+      /[!/]*/pki|/[!/]*/pki-seal) ;;
+      *) continue ;;
+    esac
+    [ "${d%/*}" = "${CONTROL_PLANE_RUN_DIR%/}" ] || continue
+    [ "${d}" != "${PKI_VOLUME_DIR:-}" ] || continue
+    rm -rf -- "${d}" 2>/dev/null || true
+  done
+  return 0
+}
+
+# pki_use_work_dir: from here on CONTROL_PLANE_PKI_DIR is the working
+# directory. Everything that reads the variable when it runs follows by
+# itself; ETCDCTL_TLS holds paths fixed when it was built, so it is built
+# again.
+pki_use_work_dir() {
+  CONTROL_PLANE_PKI_DIR="${PKI_WORK_DIR}"
+  etcdctl_tls_set
+}
+
+# pki_seal_require_tools: what storing the keys wrapped needs from the host,
+# checked before anything is read or written, each failure naming the fix.
+# The SHA3-256 check is a known answer (the digest of the empty string), so an
+# openssl that lacks the algorithm, or prints it another way, stops the boot
+# here and never produces a tag that would not verify later.
+pki_seal_require_tools() {
+  [ "$(printf '' | openssl dgst -sha3-256 -r 2>/dev/null | cut -c1-64)" = "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a" ] \
+    || fail "plane keys: the openssl on this host cannot compute SHA3-256 (openssl dgst -sha3-256 -r; OpenSSL 1.1.1 or later), which storing the plane's keys wrapped needs. Use an image or host with it, or unset CONTROL_PLANE_PKI_KEY on a state root that has no pki.sealed"
+  command -v tar >/dev/null 2>&1 \
+    || fail "plane keys: tar is not on PATH, which storing the plane's keys wrapped needs (busybox or GNU tar)"
+  case "${PKI_WORK_DIR}" in
+    /[!/]*/pki) ;;
+    *) fail "plane keys: CONTROL_PLANE_RUN_DIR (${CONTROL_PLANE_RUN_DIR}) must be an absolute path when the plane's keys are stored wrapped; their working directory is ${PKI_WORK_DIR}" ;;
+  esac
+  [ "${PKI_WORK_DIR}" != "${PKI_VOLUME_DIR}" ] \
+    || fail "plane keys: CONTROL_PLANE_PKI_DIR is ${PKI_VOLUME_DIR}, which is the working directory of wrapped keys. Leave CONTROL_PLANE_PKI_DIR at its default (under CONTROL_PLANE_STATE_DIR), or unset CONTROL_PLANE_PKI_KEY"
+  # The working copy is plain key files: on the volume it would undo the wrap.
+  # check_layout already refuses a run dir whose configured path is under the
+  # state root; this follows links (readlink -f) as well. Where a volume is
+  # required (the image), the two must also be different filesystems; the
+  # native harness has one filesystem for both and is held to the path only.
+  local run state dev_run dev_state
+  run="$(readlink -f "${CONTROL_PLANE_RUN_DIR}" 2>/dev/null || printf '%s' "${CONTROL_PLANE_RUN_DIR}")"
+  state="$(readlink -f "${CONTROL_PLANE_STATE_DIR}" 2>/dev/null || printf '%s' "${CONTROL_PLANE_STATE_DIR}")"
+  case "${run%/}/" in
+    "${state%/}/"*) fail "plane keys: CONTROL_PLANE_RUN_DIR (${CONTROL_PLANE_RUN_DIR}) is on the volume; wrapped keys need their working copy off it. It resolves to ${run}, under CONTROL_PLANE_STATE_DIR (${state}). Point CONTROL_PLANE_RUN_DIR at a directory outside the state root (its default is under CONTROL_PLANE_HOME)" ;;
+  esac
+  if [ "${CONTROL_PLANE_REQUIRE_PERSISTENT}" = "true" ]; then
+    dev_run="$(stat -c %d "${CONTROL_PLANE_RUN_DIR}" 2>/dev/null || true)"
+    dev_state="$(stat -c %d "${CONTROL_PLANE_STATE_DIR}" 2>/dev/null || true)"
+    [ -n "${dev_run}" ] && [ -n "${dev_state}" ] \
+      || fail "plane keys: could not tell which filesystem CONTROL_PLANE_RUN_DIR (${CONTROL_PLANE_RUN_DIR}) or CONTROL_PLANE_STATE_DIR (${CONTROL_PLANE_STATE_DIR}) is on (stat -c %d), so not unpacking wrapped keys there; check that both exist"
+    [ "${dev_run}" != "${dev_state}" ] \
+      || fail "plane keys: CONTROL_PLANE_RUN_DIR (${CONTROL_PLANE_RUN_DIR}) is on the volume; wrapped keys need their working copy off it. It is on the same filesystem as CONTROL_PLANE_STATE_DIR (${CONTROL_PLANE_STATE_DIR}), and CONTROL_PLANE_REQUIRE_PERSISTENT=true says that filesystem is the volume. Point CONTROL_PLANE_RUN_DIR at a directory on the container's own disk (its default is under CONTROL_PLANE_HOME)"
+  fi
+}
+
+# pki_subkey LABEL KEY -> 64 hex characters: one of the two subkeys of wrap key
+# KEY (LABEL enc or mac). printf is a builtin and openssl reads stdin. Returns
+# 1 unless the result is 64 hex characters, so no caller checks it again.
+pki_subkey() {
+  local out
+  out="$(printf '%s key %s\n%s\n' "${PKI_SEAL_VERSION}" "$1" "$2" | openssl dgst -sha3-256 -r 2>/dev/null | cut -c1-64)" || return 1
+  [[ "${out}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "${out}"
+}
+
+# pki_tag MACKEY < CIPHERTEXT -> 64 hex characters: the tag of a ciphertext.
+# Returns 1 unless the result is 64 hex characters, like pki_subkey.
+pki_tag() {
+  local out
+  out="$({ printf '%s tag\n%s\n' "${PKI_SEAL_VERSION}" "$1"; cat; } | openssl dgst -sha3-256 -r 2>/dev/null | cut -c1-64)" || return 1
+  [[ "${out}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "${out}"
+}
+
+# pki_sealed_tag FILE -> the tag FILE carries; returns 1 when FILE does not
+# start with the version line and a tag line. Two bounded reads, so a file
+# that is something else entirely costs nothing.
+pki_sealed_tag() {
+  local version="" tag=""
+  { IFS= read -r -n 32 version && IFS= read -r -n 80 tag; } 2>/dev/null < "$1" || return 1
+  [ "${version}" = "${PKI_SEAL_VERSION}" ] || return 1
+  [[ "${tag}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "${tag}"
+}
+
+# pki_sealed_verifies KEY FILE: FILE is a pki-seal-v1 file whose tag is the
+# one KEY gives for its ciphertext. Nothing is decrypted.
+pki_sealed_verifies() {
+  local mk want got
+  want="$(pki_sealed_tag "$2")" || return 1
+  mk="$(pki_subkey mac "$1")" || return 1
+  got="$(tail -c "+${PKI_SEAL_OFFSET}" "$2" | pki_tag "${mk}")" || return 1
+  [ "${got}" = "${want}" ]
+}
+
+# pki_sealed_plain ENCKEY FILE -> the plain tar of FILE on stdout, for a pipe
+# only. ENCKEY is the enc subkey (pki_subkey); it reaches openssl on file
+# descriptor 3, a pipe from a builtin.
+pki_sealed_plain() {
+  tail -c "+${PKI_SEAL_OFFSET}" "$2" \
+    | openssl enc -d -aes-256-ctr -pbkdf2 -md sha256 -iter "${PKI_SEAL_ITER}" -pass fd:3 3< <(printf '%s\n' "$1")
+}
+
+# pki_dir_only_persistent DIR: everything in DIR, dot names included, is a
+# regular file with one link and a PKI_PERSISTENT name: no link of either
+# kind, no directory, no other name.
+pki_dir_only_persistent() {
+  local p
+  for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "${p}" ] || [ -L "${p}" ] || continue   # a pattern that matched nothing
+    [ ! -L "${p}" ] && [ -f "${p}" ] && [ "$(stat -c %h "${p}" 2>/dev/null)" = "1" ] \
+      && pki_name_in "${PKI_PERSISTENT}" "${p##*/}" || return 1
+  done
+  return 0
+}
+
+# pki_scratch_discard DIR: remove a directory this step made under the run
+# dir, after an unpack that is not to be used. Any other path is left alone:
+# an empty or odd value never reaches rm -rf. Never fails.
+pki_scratch_discard() {
+  case "$1" in
+    "${CONTROL_PLANE_RUN_DIR%/}"/?*) rm -rf -- "$1" 2>/dev/null || true ;;
+  esac
+  return 0
+}
+
+# pki_sealed_extract KEY FILE DIR: decrypt FILE and unpack it into DIR, which
+# must be absent or empty and is made mode 700. Callers check the tag first
+# (pki_sealed_verifies). Returns 0 with only PKI_PERSISTENT files in DIR, mode
+# 600; 1 when FILE could not be decrypted or unpacked; 2 when it holds an
+# entry that does not belong. After 1 or 2 nothing unpacked is left (DIR is
+# removed when it is under the run dir, where every caller puts it).
+#
+# By name, in two passes over the decrypted stream, so the plain tar still
+# only ever crosses a pipe:
+#   1. list the members. Every one must be a PKI_PERSISTENT name (so no
+#      slash, no "..", no directory) and appear once (a second member of the
+#      same name could replace a link that the first one made);
+#   2. extract exactly those names, under umask 077, and look at the result
+#      (pki_dir_only_persistent): a listing does not tell a link from a file.
+# A member of pki.sealed that is absent (tokens.csv with the bearer token off,
+# applier.* before that identity existed) is simply not named. No
+# --no-same-owner or --no-same-permissions: not every busybox tar takes the
+# long forms, the plane does not run as root, and the mode is set here.
+pki_sealed_extract() {
+  local ek listing n seen=" "
+  local -a names=()
+  ek="$(pki_subkey enc "$1")" || return 1
+  # rmdir removes an empty directory and nothing else, never through a link.
+  if [ -e "$3" ] || [ -L "$3" ]; then rmdir -- "$3" 2>/dev/null || return 1; fi
+  pki_private_dir "$3" || return 1
+  listing="$(pki_sealed_plain "${ek}" "$2" | tar -tf -)" || { pki_scratch_discard "$3"; return 1; }
+  [ -n "${listing}" ] || { pki_scratch_discard "$3"; return 1; }
+  while IFS= read -r n; do
+    pki_name_in "${PKI_PERSISTENT}" "${n}" || { pki_scratch_discard "$3"; return 2; }
+    case "${seen}" in *" ${n} "*) pki_scratch_discard "$3"; return 2 ;; esac
+    seen+="${n} "; names+=("${n}")
+  done <<< "${listing}"
+  pki_sealed_plain "${ek}" "$2" | ( umask 077; tar -xf - -C "$3" "${names[@]}" ) \
+    || { pki_scratch_discard "$3"; return 1; }
+  pki_dir_only_persistent "$3" || { pki_scratch_discard "$3"; return 2; }
+  for n in "${names[@]}"; do
+    chmod 600 "$3/${n}" || { pki_scratch_discard "$3"; return 1; }
+  done
+  return 0
+}
+
+# pki_unpack_or_fail KEY FILE DIR: pki_sealed_extract for the two places that
+# unpack pki.sealed itself (FILE is its verified copy), with their refusals.
+# The cluster CA pair must be among what was unpacked.
+pki_unpack_or_fail() {
+  local rc=0
+  pki_sealed_extract "$1" "$2" "$3" || rc=$?
+  [ "${rc}" -ne 2 ] \
+    || fail "plane keys: ${PKI_SEALED} verifies but holds an unexpected entry; nothing was unpacked. This image accepts only the files of PKI_PERSISTENT in it, each once and as a regular file. A file that verifies was written with the wrap key: by an image whose list of persistent files differs from this one's (start that image), or by something else that holds the key (restore ${PKI_SEALED} from a backup of the volume and rotate the wrap key)"
+  [ "${rc}" -eq 0 ] && [ -f "$3/ca.crt" ] && [ -f "$3/ca.key" ] \
+    || fail "plane keys: ${PKI_SEALED} verified but could not be unpacked into $3 by uid $(id -u) (tar's or openssl's diagnostics above); check CONTROL_PLANE_RUN_DIR. Nothing on the volume was changed"
+}
+
+# pki_ca_conflict_fail: pki.sealed and plain files of two different cluster
+# CAs are two different clusters' keys. Said the same way wherever it is found.
+pki_ca_conflict_fail() {
+  fail "plane keys: ${PKI_SEALED} and the plain files under ${PKI_VOLUME_DIR} hold two different cluster CAs, and this boot does not choose between them. Keep one: move the plain files out of ${PKI_VOLUME_DIR} to go on with the wrapped keys, or remove ${PKI_SEALED} and ${PKI_KEY_STAMP} to go on with the plain files"
+}
+
+# pki_seal_write KEY DIR OUT: write the persistent files of DIR to OUT as a
+# pki-seal-v1 file and sync it. The ciphertext passes through the scratch
+# directory, because the tag that goes in front of it is computed over it.
+pki_seal_write() {
+  local key="$1" src="$2" out="$3" ek mk tag f ct="${PKI_SCRATCH_DIR}/ciphertext"
+  local -a files=()
+  for f in ${PKI_PERSISTENT}; do
+    [ ! -f "${src}/${f}" ] || files+=("${f}")
+  done
+  [ "${#files[@]}" -gt 0 ] || return 1
+  ek="$(pki_subkey enc "${key}")" || return 1
+  mk="$(pki_subkey mac "${key}")" || return 1
+  tar -cf - -C "${src}" "${files[@]}" \
+    | openssl enc -aes-256-ctr -pbkdf2 -md sha256 -iter "${PKI_SEAL_ITER}" -salt -pass fd:3 3< <(printf '%s\n' "${ek}") > "${ct}" \
+    || return 1
+  tag="$(pki_tag "${mk}" < "${ct}")" || return 1
+  { printf '%s\n%s\n' "${PKI_SEAL_VERSION}" "${tag}"; cat "${ct}"; } > "${out}" || return 1
+  chmod 600 "${out}" || return 1
+  rm -f -- "${ct}"
+  pki_sync "${out}"
+}
+
+# pki_digest DIR -> one SHA-256 over the persistent files of DIR: which exist
+# and what each holds. It tells whether two directories hold the same keys; it
+# stays in a shell variable and is never logged.
+pki_digest() {
+  local dir="$1" f
+  for f in ${PKI_PERSISTENT}; do
+    if [ -f "${dir}/${f}" ]; then
+      printf '%s ' "${f}"
+      sha256sum < "${dir}/${f}"
+    else
+      printf '%s absent\n' "${f}"
+    fi
+  done | sha256sum | cut -c1-64
+}
+
+# pki_plain_present DIR: DIR holds at least one of the persistent files.
+pki_plain_present() {
+  local f
+  for f in ${PKI_PERSISTENT}; do
+    [ ! -f "$1/${f}" ] || return 0
+  done
+  return 1
+}
+
+# pki_copy_persistent SRC DST: copy the persistent files that exist in SRC to
+# DST, each to a temporary name and then moved into place, modes kept.
+pki_copy_persistent() {
+  local f
+  for f in ${PKI_PERSISTENT}; do
+    [ -f "$1/${f}" ] || continue
+    cp -p "$1/${f}" "$2/${f}.tmp" || return 1
+    mv -f "$2/${f}.tmp" "$2/${f}" || return 1
+  done
+  return 0
+}
+
+# pki_same_ca DIR: the cluster CA certificate under PKI_VOLUME_DIR is the one
+# in DIR, or there is none on the volume. pki.sealed and plain files of two
+# different CAs are two different clusters' keys; the callers stop there.
+pki_same_ca() {
+  [ -f "${PKI_VOLUME_DIR}/ca.crt" ] || return 0
+  [ -f "$1/ca.crt" ] || return 1
+  [ "$(sha256sum < "${PKI_VOLUME_DIR}/ca.crt")" = "$(sha256sum < "$1/ca.crt")" ]
+}
+
+# pki_plain_remove: remove the plane's plain key files from PKI_VOLUME_DIR,
+# once pki.sealed holds them: everything bootstrap_pki writes there, by the
+# shape of its names, the identities minted per boot, the serial files and
+# half-written leftovers included. encryption.key stays (prepare_encryption);
+# so does anything of another shape, which this script did not write. Returns
+# 1 when a persistent file is still there afterwards.
+pki_plain_remove() {
+  local f
+  for f in "${PKI_VOLUME_DIR}"/*; do
+    [ -f "${f}" ] || [ -L "${f}" ] || continue
+    case "${f##*/}" in
+      encryption.key) ;;
+      *.key|*.crt|*.srl|*.sans|*.pub|*.csr|*.tmp|tokens.csv) rm -f -- "${f}" || true ;;
+    esac
+  done
+  for f in ${PKI_PERSISTENT}; do
+    [ ! -e "${PKI_VOLUME_DIR}/${f}" ] || return 1
+  done
+  pki_sync "${PKI_VOLUME_DIR}"
+  return 0
+}
+
+# pki_refuse_missing_sealed: stop a boot that would wrap (a wrap key is set,
+# CONTROL_PLANE_PKI_UNWRAP is not true) when the PKI_KEY record holds a
+# fingerprint and pki.sealed is not there. The record says this state root's
+# keys were wrapped, so the file was lost or removed; adopting the plain files
+# that happen to be under pki/, or generating new keys, would answer that with
+# keys nobody chose. Whether plain files are present makes no difference. The
+# record is written after pki.sealed is in place and, on the way back,
+# removed before it (prepare_pki_store, seal_pki_store), so no interrupted
+# boot of this script leaves the record without the file. Without a record
+# (a first migration, a new plane) and without a wrap key this does nothing.
+# Called from prepare_state_dir, so that it comes before that function's more
+# general refusals, and from prepare_pki_store. The key is read from main's
+# local through the dynamic scope and only tested for being set.
+pki_refuse_missing_sealed() {
+  local stamp
+  [ -n "${PKI_WRAP_KEY:-}" ] && [ "${CONTROL_PLANE_PKI_UNWRAP}" != "true" ] && [ ! -f "${PKI_SEALED}" ] || return 0
+  stamp="$(stamp_read "${PKI_KEY_STAMP}")"
+  [[ "${stamp}" =~ ^[0-9a-f]{16}$ ]] || return 0
+  fail "plane keys: ${PKI_KEY_STAMP} records wrapped keys but ${PKI_SEALED} is missing. The record names key ${stamp}. Restore pki.sealed from a backup of the volume; or, to accept the plain files now under ${PKI_VOLUME_DIR} (or new keys, on an empty state root), remove the PKI_KEY file (${PKI_KEY_STAMP}) and boot again"
+}
+
+# prepare_pki_store: step 1 of the order above. After prepare_state_dir (the
+# state root is checked and the privileges are dropped), before bootstrap_pki
+# and before anything reads a certificate.
+prepare_pki_store() {
+  local key="${PKI_WRAP_KEY:-}" prev="${PKI_WRAP_KEY_PREVIOUS:-}" fp="" prev_fp="" stamp recorded
+  local copy="${PKI_SCRATCH_DIR}/sealed" out="${PKI_SCRATCH_DIR}/out" used f
+  [ -z "${key}" ] || fp="$(key_fp "${key}")"
+  [ -z "${prev}" ] || prev_fp="$(key_fp "${prev}")"
+  PKI_WRAP_FP="${fp}"
+  # The record is a file on the volume, not something this boot wrote, so it
+  # is printed only when it has the shape of a fingerprint.
+  stamp="$(stamp_read "${PKI_KEY_STAMP}")"
+  if [[ "${stamp}" =~ ^[0-9a-f]{16}$ ]]; then
+    recorded="key ${stamp}"
+  else
+    stamp=""
+    recorded="a key this state root holds no usable record of (${PKI_KEY_STAMP})"
+  fi
+  # What an earlier supervisor left on this run dir (the native harness; a
+  # container starts with an empty one).
+  pki_work_sweep
+
+  if [ ! -f "${PKI_SEALED}" ]; then
+    if [ -z "${key}" ] || [ "${CONTROL_PLANE_PKI_UNWRAP}" = "true" ]; then
+      # Plain files under CONTROL_PLANE_PKI_DIR, as before pki.sealed existed.
+      # A key record without its file describes nothing any more.
+      [ ! -e "${PKI_KEY_STAMP}" ] || rm -f -- "${PKI_KEY_STAMP}" 2>/dev/null || true
+      [ -z "${prev}" ] || [ -n "${key}" ] \
+        || log "WARNING: plane keys: CONTROL_PLANE_PKI_KEY_PREVIOUS is set without CONTROL_PLANE_PKI_KEY and is ignored; it only names the old key during a rotation"
+      if [ -n "${key}" ]; then
+        log "plane keys: stored unwrapped on the volume (CONTROL_PLANE_PKI_UNWRAP=true, nothing to unwrap); unset CONTROL_PLANE_PKI_UNWRAP to wrap them under CONTROL_PLANE_PKI_KEY"
+      elif [ "${CONTROL_PLANE_REQUIRE_EXTERNAL_KEY}" = "true" ]; then
+        log "WARNING: plane keys: stored unwrapped on the volume; set CONTROL_PLANE_PKI_KEY to wrap them"
+      else
+        log "plane keys: stored unwrapped on the volume; set CONTROL_PLANE_PKI_KEY to wrap them"
+      fi
+      return 0
+    fi
+    # The key is set and pki.sealed is absent. With a record of wrapped keys
+    # that is a lost file, refused before anything is adopted or generated.
+    pki_refuse_missing_sealed
+    # Nothing is wrapped yet: a new plane, or plain files to migrate. Apart
+    # from a stale pki.sealed.tmp, the volume is not written before
+    # seal_pki_store.
+    pki_seal_require_tools
+    rm -f -- "${PKI_SEALED}.tmp"
+    pki_private_dir "${PKI_WORK_DIR}"
+    if pki_plain_present "${PKI_VOLUME_DIR}"; then
+      pki_copy_persistent "${PKI_VOLUME_DIR}" "${PKI_WORK_DIR}" \
+        || fail "plane keys: could not copy the existing keys from ${PKI_VOLUME_DIR} to ${PKI_WORK_DIR} by uid $(id -u) to wrap them; check CONTROL_PLANE_RUN_DIR. Nothing on the volume was changed"
+      PKI_WRAP_CAUSE="migration"
+    else
+      PKI_WRAP_CAUSE="new"
+    fi
+    pki_use_work_dir
+    PKI_WRAPPED=true
+    return 0
+  fi
+
+  # pki.sealed exists: nothing below starts a plane without reading it.
+  [ -n "${key}" ] \
+    || fail "plane keys: stored wrapped under ${recorded}, in ${PKI_SEALED}, but CONTROL_PLANE_PKI_KEY is unset. Set CONTROL_PLANE_PKI_KEY to that key and redeploy"
+  pki_seal_require_tools
+  rm -f -- "${PKI_SEALED}.tmp"
+  pki_private_dir "${PKI_SCRATCH_DIR}"
+  # A copy under the run dir, so what is checked is what is unpacked.
+  { cp -f "${PKI_SEALED}" "${copy}" && chmod 600 "${copy}"; } \
+    || fail "plane keys: could not copy ${PKI_SEALED} to ${copy} by uid $(id -u); check CONTROL_PLANE_RUN_DIR and the mode of ${PKI_SEALED}"
+  pki_sealed_tag "${copy}" >/dev/null \
+    || fail "plane keys: ${PKI_SEALED} is not a ${PKI_SEAL_VERSION} file (cut short, or written in a format this image does not know). Restore it from a backup of the volume, or start the image that wrote it"
+  if pki_sealed_verifies "${key}" "${copy}"; then
+    used="${key}"
+  elif [ -n "${prev}" ] && pki_sealed_verifies "${prev}" "${copy}"; then
+    used="${prev}"
+    PKI_WRAP_CAUSE="rotation"
+  elif [ -n "${stamp}" ] && [ "${stamp}" != "${fp}" ] && [ "${stamp}" != "${prev_fp}" ]; then
+    fail "plane keys: stored wrapped under key ${stamp}, in ${PKI_SEALED}, but CONTROL_PLANE_PKI_KEY has fingerprint ${fp}${prev_fp:+ (and CONTROL_PLANE_PKI_KEY_PREVIOUS ${prev_fp})}. Restore the right key, or pass the old one as CONTROL_PLANE_PKI_KEY_PREVIOUS to rotate"
+  else
+    fail "plane keys: ${PKI_SEALED} does not verify under CONTROL_PLANE_PKI_KEY (fingerprint ${fp})${prev_fp:+ nor under CONTROL_PLANE_PKI_KEY_PREVIOUS (${prev_fp})}; it is recorded as wrapped under ${recorded}. Either it was wrapped under another key (set that key), or the file was changed after it was written (restore it from a backup of the volume). Nothing was unpacked"
+  fi
+
+  if [ "${CONTROL_PLANE_PKI_UNWRAP}" = "true" ]; then
+    # The way back: plain files in PKI_VOLUME_DIR first, read back, and only
+    # then the record and pki.sealed go, the record first. A crash before the
+    # removal leaves both, of the same CA, and the next boot does this again
+    # or, with the setting off, keeps pki.sealed and removes the plain files;
+    # a crash between the two removals leaves pki.sealed without its record,
+    # which either boot handles the same way (the tag decides the key), and
+    # never a record without pki.sealed, which a wrapping boot refuses
+    # (pki_refuse_missing_sealed).
+    pki_unpack_or_fail "${used}" "${copy}" "${out}"
+    pki_same_ca "${out}" || pki_ca_conflict_fail
+    # pki.sealed is what the plane last ran on: a persistent file it does not
+    # hold (tokens.csv with the bearer token off) must not come back from an
+    # older plain copy.
+    for f in ${PKI_PERSISTENT}; do
+      [ -f "${out}/${f}" ] || rm -f -- "${PKI_VOLUME_DIR}/${f}"
+    done
+    pki_copy_persistent "${out}" "${PKI_VOLUME_DIR}" \
+      || fail "plane keys: could not write the unwrapped keys to ${PKI_VOLUME_DIR} by uid $(id -u); ${PKI_SEALED} was left in place"
+    pki_sync "${PKI_VOLUME_DIR}"
+    [ "$(pki_digest "${PKI_VOLUME_DIR}")" = "$(pki_digest "${out}")" ] \
+      || fail "plane keys: the unwrapped keys under ${PKI_VOLUME_DIR} do not read back as written; ${PKI_SEALED} was left in place. Check the volume and redeploy"
+    rm -f -- "${PKI_KEY_STAMP}"
+    [ ! -e "${PKI_KEY_STAMP}" ] || fail "plane keys: could not remove ${PKI_KEY_STAMP} before removing ${PKI_SEALED}; ${PKI_SEALED} was left in place. Check the ownership and mode of ${CONTROL_PLANE_STATE_DIR}"
+    # The record's removal reaches the disk before the sealed file's does: a
+    # record without its file is refused (pki_refuse_missing_sealed).
+    pki_sync "${CONTROL_PLANE_STATE_DIR}"
+    rm -f -- "${PKI_SEALED}"
+    [ ! -e "${PKI_SEALED}" ] || fail "plane keys: could not remove ${PKI_SEALED} after unwrapping it"
+    pki_sync "${CONTROL_PLANE_STATE_DIR}"
+    pki_work_sweep
+    PKI_WRAP_CAUSE=""
+    log "plane keys: unwrapped (CONTROL_PLANE_PKI_UNWRAP=true); they are plain files under ${PKI_VOLUME_DIR} again, and pki.sealed and its key record were removed. The plane runs unwrapped while the setting stays true; unset it, with CONTROL_PLANE_PKI_KEY set, to wrap them again"
+    return 0
+  fi
+
+  # The working directory is made by the unpack itself, which wants it absent
+  # or empty (pki_work_sweep removed an earlier one above).
+  pki_unpack_or_fail "${used}" "${copy}" "${PKI_WORK_DIR}"
+  PKI_UNSEALED_DIGEST="$(pki_digest "${PKI_WORK_DIR}")" \
+    || fail "plane keys: could not read the unpacked keys under ${PKI_WORK_DIR}"
+  rm -f -- "${copy}"
+  # Plain files beside pki.sealed: a migration or an unwrap that was
+  # interrupted after its copy was complete. Same CA: pki.sealed is the copy
+  # that was read back before it was put in place, so the plain ones go.
+  if pki_plain_present "${PKI_VOLUME_DIR}"; then
+    pki_same_ca "${PKI_WORK_DIR}" || pki_ca_conflict_fail
+    pki_plain_remove \
+      || fail "plane keys: could not remove the plain copies of the wrapped keys from ${PKI_VOLUME_DIR} by uid $(id -u); check its ownership and mode"
+    log "plane keys: removed the plain copies that an interrupted boot left under ${PKI_VOLUME_DIR}; pki.sealed holds the same keys"
+  fi
+  pki_use_work_dir
+  PKI_WRAPPED=true
+  [ "${PKI_WRAP_CAUSE}" != "rotation" ] \
+    || log "rotating the plane-key wrap (${prev_fp} -> ${fp}); pki.sealed is written again under the new key before anything starts"
+}
+
+# pki_seal_commit KEY DIGEST: steps 3 and 4 of the order above. Returns 1 with
+# the reason in PKI_SEAL_ERROR, and pki.sealed as it was, on any failure.
+pki_seal_commit() {
+  local key="$1" want="$2" tmp="${PKI_SEALED}.tmp" back="${PKI_SCRATCH_DIR}/readback"
+  PKI_SEAL_ERROR="${PKI_SCRATCH_DIR} could not be prepared by uid $(id -u); check CONTROL_PLANE_RUN_DIR"
+  pki_private_dir "${PKI_SCRATCH_DIR}" || return 1
+  rm -rf -- "${back}" || return 1
+  PKI_SEAL_ERROR="${tmp} could not be written by uid $(id -u) (tar's or openssl's diagnostics above); check the free space under ${CONTROL_PLANE_STATE_DIR}"
+  rm -f -- "${tmp}" || return 1
+  pki_seal_write "${key}" "${CONTROL_PLANE_PKI_DIR}" "${tmp}" || return 1
+  PKI_SEAL_ERROR="${tmp} did not read back as written (its tag, or the files unpacked from it, differ from the working copy); check the volume"
+  pki_sealed_verifies "${key}" "${tmp}" || return 1
+  pki_sealed_extract "${key}" "${tmp}" "${back}" || return 1
+  [ "$(pki_digest "${back}")" = "${want}" ] || return 1
+  rm -rf -- "${back}"
+  PKI_SEAL_ERROR="${tmp} could not be moved over ${PKI_SEALED} by uid $(id -u)"
+  mv -f "${tmp}" "${PKI_SEALED}" || return 1
+  pki_sync "${CONTROL_PLANE_STATE_DIR}"
+  PKI_SEAL_ERROR=""
+  return 0
+}
+
+# pki_classify_or_fail DIR: every entry of the working directory, dot names
+# included, is named in PKI_PERSISTENT or PKI_PER_BOOT; *.tmp is ignored (a
+# name ensure_ca or sign_cert was about to move into place). A file in
+# neither list would not be in pki.sealed and would be gone at the next boot
+# without a word, so it stops this one, before pki.sealed is written. The name
+# is logged with anything outside [A-Za-z0-9._-] shown as "?".
+pki_classify_or_fail() {
+  local dir="$1" p n
+  for p in "${dir}"/* "${dir}"/.[!.]* "${dir}"/..?*; do
+    [ -e "${p}" ] || [ -L "${p}" ] || continue   # a pattern that matched nothing
+    n="${p##*/}"
+    case "${n}" in *.tmp) continue ;; esac
+    pki_name_in "${PKI_PERSISTENT}" "${n}" || pki_name_in "${PKI_PER_BOOT}" "${n}" \
+      || fail "plane keys: ${n//[!A-Za-z0-9._-]/?} in ${dir} is neither in PKI_PERSISTENT nor PKI_PER_BOOT; add it to one before it is lost at the next boot."
+  done
+  return 0
+}
+
+# seal_pki_store: steps 3 to 6 of the order above, right after bootstrap_pki
+# and before anything starts. Does nothing unless this boot runs on the
+# working directory. When nothing bootstrap_pki did changed a persistent file,
+# the volume is not written at all.
+seal_pki_store() {
+  [ "${PKI_WRAPPED}" = "true" ] || return 0
+  local key="${PKI_WRAP_KEY:-}" now
+  [ -n "${key}" ] && [ -n "${PKI_WRAP_FP}" ] \
+    || fail "plane keys: the wrap key is not available to write ${PKI_SEALED} (seal_pki_store must be called from main, after prepare_pki_store)"
+  pki_classify_or_fail "${CONTROL_PLANE_PKI_DIR}"
+  now="$(pki_digest "${CONTROL_PLANE_PKI_DIR}")" \
+    || fail "plane keys: could not read the keys under ${CONTROL_PLANE_PKI_DIR} to wrap them"
+  if [ -n "${PKI_WRAP_CAUSE}" ] || [ "${now}" != "${PKI_UNSEALED_DIGEST}" ]; then
+    if ! pki_seal_commit "${key}" "${now}"; then
+      rm -f -- "${PKI_SEALED}.tmp" 2>/dev/null || true
+      fail "plane keys: could not write ${PKI_SEALED}: ${PKI_SEAL_ERROR}. What was on the volume before this boot is unchanged, and nothing was started"
+    fi
+    [ -n "${PKI_WRAP_CAUSE}" ] \
+      || log "plane keys: pki.sealed written again (a certificate or the token file changed on this boot)"
+  fi
+  [ "$(stamp_read "${PKI_KEY_STAMP}")" = "${PKI_WRAP_FP}" ] || stamp_write "${PKI_KEY_STAMP}" "${PKI_WRAP_FP}"
+  if [ "${PKI_WRAP_CAUSE}" = "migration" ]; then
+    pki_plain_remove \
+      || fail "plane keys: ${PKI_SEALED} holds the keys, but their plain copies could not be removed from ${PKI_VOLUME_DIR} by uid $(id -u); check its ownership and mode. The next boot tries again"
+    log "plane keys: wrapped the existing keys under key ${PKI_WRAP_FP}; the plain copies were removed from the volume"
+  fi
+  rm -rf -- "${PKI_SCRATCH_DIR}" 2>/dev/null || true
+  log "plane keys: stored wrapped on the volume (pki.sealed), key ${PKI_WRAP_FP}"
+  # The other key. Without CONTROL_PLANE_ENCRYPTION_KEY (still in the
+  # environment here; prepare_encryption takes it next) and without
+  # CONTROL_PLANE_REQUIRE_EXTERNAL_KEY, which would refuse the boot,
+  # prepare_encryption keeps or generates encryption.key as a plain file under
+  # PKI_VOLUME_DIR: said once, beside the line above. Only tested for being
+  # empty, in the shell.
+  if [ "${CONTROL_PLANE_REQUIRE_EXTERNAL_KEY}" != "true" ] && [ -z "${CONTROL_PLANE_ENCRYPTION_KEY//[[:space:]]/}" ]; then
+    log "plane keys: wrapped, but the encryption key is a plain file on the volume (${PKI_VOLUME_DIR}/encryption.key); supply CONTROL_PLANE_ENCRYPTION_KEY to keep it off."
+  fi
+}
+
+# ------------------------------------------------------------------------------
 # Step 1a: capacity (B5)
 #
 # etcd's quota must fit the volume; the database is defragmented when it is
@@ -1310,8 +2116,14 @@ ETCD_SNAPSHOT_DIR="${CONTROL_PLANE_STATE_DIR}/snapshots"
 ETCD_ENDPOINT="https://127.0.0.1:${CONTROL_PLANE_ETCD_CLIENT_PORT}"
 ETCD_PEER_URL="https://127.0.0.1:${CONTROL_PLANE_ETCD_PEER_PORT}"
 # The supervisor's own etcd client identity (minted every boot in bootstrap_pki).
-ETCDCTL_TLS=(--cacert="${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt"
-             --cert="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.crt" --key="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.key")
+# Set through a function because the paths are fixed when the array is built:
+# pki_use_work_dir builds it again once CONTROL_PLANE_PKI_DIR points at the
+# working directory of a plane whose keys are stored wrapped.
+etcdctl_tls_set() {
+  ETCDCTL_TLS=(--cacert="${CONTROL_PLANE_PKI_DIR}/etcd-ca.crt"
+               --cert="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.crt" --key="${CONTROL_PLANE_PKI_DIR}/etcd-client-supervisor.key")
+}
+etcdctl_tls_set
 # Long timeouts for the maintenance calls (a defrag or snapshot of a database
 # near the quota), short ones for the probes that gate or poll. etcdctl keeps
 # retrying a refused connection until the command timeout, so a pass against
@@ -1615,7 +2427,14 @@ ENCRYPTION_FAILED=0
 ENCRYPTION_JOBS=()
 
 prepare_encryption() {
-  local key prev keyfile="${CONTROL_PLANE_PKI_DIR}/encryption.key"
+  # PKI_VOLUME_DIR, not CONTROL_PLANE_PKI_DIR: the generated key file stays
+  # where it has always been, under the configured PKI directory on the volume,
+  # also when the plane's own keys are stored wrapped and CONTROL_PLANE_PKI_DIR
+  # points at their working directory (prepare_pki_store). It is not one of
+  # the plane's identity keys and is not in pki.sealed: where it lives is
+  # CONTROL_PLANE_REQUIRE_EXTERNAL_KEY's business. The two paths are the same
+  # whenever the keys are stored as plain files.
+  local key prev keyfile="${PKI_VOLUME_DIR}/encryption.key"
   key="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY}" | tr -d '[:space:]')"
   prev="$(printf '%s' "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS}" | tr -d '[:space:]')"
   # Never let the key material reach the components' environments.
@@ -4136,6 +4955,12 @@ main() {
   # started from here on has it.
   local DASHBOARD_PASSWORD="${CONTROL_PLANE_DASHBOARD_PASSWORD:-}"
   unset CONTROL_PLANE_DASHBOARD_PASSWORD
+  # The wrap keys of the plane's own keys leave the environment here as well
+  # (take_pki_keys, which also refuses a wrap key equal to
+  # CONTROL_PLANE_ENCRYPTION_KEY while that one is still set). These two
+  # locals are what prepare_pki_store and seal_pki_store read.
+  local PKI_WRAP_KEY="" PKI_WRAP_KEY_PREVIOUS=""
+  take_pki_keys
   mkdir -p "${CONTROL_PLANE_HOME}" "${CONTROL_PLANE_LOG_DIR}" "${CONTROL_PLANE_RUN_DIR}" "${CONTROL_PLANE_HOME}/cache"
   # Separate handlers so a platform stop exits 143/130; the EXIT trap then runs
   # shutdown with that status instead of whatever command happened to be running.
@@ -4148,7 +4973,21 @@ main() {
   prepare_state_dir
   check_capacity
   detect_memory_limit
+  # The plane's keys: unpacked from pki.sealed before bootstrap_pki reads or
+  # writes one, and wrapped again right after it, before any component starts
+  # (step 0a). Without CONTROL_PLANE_PKI_KEY and without a pki.sealed the
+  # first logs one line and the second does nothing.
+  prepare_pki_store
   bootstrap_pki
+  seal_pki_store
+  # The wrap keys have done their work: unwrapping, rotating and wrapping all
+  # end with seal_pki_store, and nothing after it reads them (the subkeys were
+  # locals of the pki_* functions and went with them). Emptied here so the
+  # rest of the supervisor's life does not carry them in a shell variable.
+  # As with the tokens above, /proc/<supervisor pid>/environ keeps what the
+  # process was started with.
+  PKI_WRAP_KEY=""
+  PKI_WRAP_KEY_PREVIOUS=""
 
   local external="${CONTROL_PLANE_EXTERNAL_URL}"
   if [ -z "${external}" ]; then
