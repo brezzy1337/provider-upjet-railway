@@ -40,26 +40,33 @@
 # ==============================================================================
 set -euo pipefail
 [ $# -ge 4 ] || { echo "usage: $0 KEYFILE RAILWAY_TOKENFILE DIGITALOCEAN_TOKENFILE <native-cluster.sh arguments>" >&2; exit 2; }
-keyfile="$1" railway_tokenfile="$2" digitalocean_tokenfile="$3"; shift 3
-[ -r "${keyfile}" ]                || { echo "cannot read key file ${keyfile}" >&2; exit 2; }
+KEYFILE="$1" railway_tokenfile="$2" digitalocean_tokenfile="$3"; shift 3
+
+# key_from_file VAR FILEVAR WHAT [required]: read the key in the file whose
+# path the variable FILEVAR holds into the variable VAR and export it, so the
+# value travels to the harness through the environment only: the file's path
+# is the one thing on a command line (cat's), the value is assigned by a
+# builtin and never printed. FILEVAR unset or empty: nothing to do, unless the
+# key is `required`. A file that cannot be read stops the run (exit 2) with
+# WHAT, the path and the name of FILEVAR, before the harness is started.
+key_from_file() {
+  local var="$1" filevar="$2" what="$3" file="${!2:-}" value
+  if [ -z "${file}" ] && [ "${4:-}" != required ]; then return 0; fi
+  [ -r "${file}" ] || { echo "cannot read the ${what} file ${file} (${filevar})" >&2; exit 2; }
+  # Assigned on a line of its own, so a failed read is not masked by `local`.
+  value="$(cat "${file}")"
+  printf -v "${var}" '%s' "${value}"
+  export "${var?}"
+}
+
+# The key file first, then the two token files, as before: all three are
+# checked before the harness starts.
+key_from_file CONTROL_PLANE_ENCRYPTION_KEY KEYFILE "key" required
 [ -r "${railway_tokenfile}" ]      || { echo "cannot read Railway token file ${railway_tokenfile}" >&2; exit 2; }
 [ -r "${digitalocean_tokenfile}" ] || { echo "cannot read DigitalOcean token file ${digitalocean_tokenfile}" >&2; exit 2; }
-CONTROL_PLANE_ENCRYPTION_KEY="$(cat "${keyfile}")";                 export CONTROL_PLANE_ENCRYPTION_KEY
 RAILWAY_TOKEN="$(cat "${railway_tokenfile}")";           export RAILWAY_TOKEN
 DIGITALOCEAN_TOKEN="$(cat "${digitalocean_tokenfile}")"; export DIGITALOCEAN_TOKEN
-if [ -n "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE:-}" ]; then
-  [ -r "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE}" ] \
-    || { echo "cannot read the previous key file ${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE} (CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE)" >&2; exit 2; }
-  CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS="$(cat "${CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE}")"; export CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS
-fi
-if [ -n "${CONTROL_PLANE_PKI_KEY_FILE:-}" ]; then
-  [ -r "${CONTROL_PLANE_PKI_KEY_FILE}" ] \
-    || { echo "cannot read the plane-key wrap key file ${CONTROL_PLANE_PKI_KEY_FILE} (CONTROL_PLANE_PKI_KEY_FILE)" >&2; exit 2; }
-  CONTROL_PLANE_PKI_KEY="$(cat "${CONTROL_PLANE_PKI_KEY_FILE}")"; export CONTROL_PLANE_PKI_KEY
-fi
-if [ -n "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE:-}" ]; then
-  [ -r "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE}" ] \
-    || { echo "cannot read the previous plane-key wrap key file ${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE} (CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE)" >&2; exit 2; }
-  CONTROL_PLANE_PKI_KEY_PREVIOUS="$(cat "${CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE}")"; export CONTROL_PLANE_PKI_KEY_PREVIOUS
-fi
+key_from_file CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS CONTROL_PLANE_ENCRYPTION_KEY_PREVIOUS_FILE "previous key"
+key_from_file CONTROL_PLANE_PKI_KEY                 CONTROL_PLANE_PKI_KEY_FILE                 "plane-key wrap key"
+key_from_file CONTROL_PLANE_PKI_KEY_PREVIOUS        CONTROL_PLANE_PKI_KEY_PREVIOUS_FILE        "previous plane-key wrap key"
 exec "$(dirname "$0")/native-cluster.sh" "$@"

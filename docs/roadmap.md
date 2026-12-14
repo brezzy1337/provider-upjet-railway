@@ -409,7 +409,8 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     must not be used.** Next for this item, decided 2026-12-14: the plane's own keys under `pki/`
     are stored on the volume wrapped (encrypted) with a secret from a Railway service variable,
     so that a volume backup holds no working key. **Wrapped plane keys: built on 2026-12-14 on
-    the branch `fix/wrap-plane-keys`; harness-proven only, not merged, not deployed.** With the
+    the branch `fix/wrap-plane-keys` (PR #49); reviewed by the five lenses and the fix round
+    applied the same day; harness-proven only, not merged, not deployed.** With the
     optional `CONTROL_PLANE_PKI_KEY` set, the volume holds the keys as one encrypted and
     authenticated file, `pki.sealed`; the first boot with the key wraps the existing keys in
     place, `CONTROL_PLANE_PKI_KEY_PREVIOUS` rotates the wrap key, and

@@ -33,6 +33,12 @@ curl, git, tar, unzip, openssl, `ip` (iproute2) and GNU coreutils. `build` fetch
 binaries and compiles Crossplane core (several minutes), `up` boots the plane in the foreground
 (about 15 s), `verify` runs the 17 assertions against it, `down` stops it, `clean` also removes
 the state while keeping the binaries. On this codespace the full cycle was run on 2026-11-21.
+`selftest` (the script `hack/pki-seal-selftest.sh`, 69 cases) needs no plane and none of the
+downloaded binaries: it checks the file format of the
+[wrapped plane keys](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)
+against the supervisor's own functions, with throwaway keys and dummy files. `verify` does not
+run it. The count of `verify` assertions above is the one of 2026-11-21; current figures are in
+the latest [report](../reports/README.md).
 
 Pinned versions. These are read from the `Makefile`; the control-plane image and native harness
 additionally pin Kubernetes (`v1.35.8`), etcd (`v3.6.14`) and the Alpine base in

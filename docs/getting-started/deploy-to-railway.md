@@ -1,8 +1,8 @@
 # Deploy the control plane to Railway
 
 _Last updated 2026-12-14 ([Wrapped plane keys](#wrapped-plane-keys) added: `CONTROL_PLANE_PKI_KEY`,
-its rotation, the way back and the refusal messages; its status is on the
-[roadmap](../roadmap.md); earlier that day the Railway timing of the rewrite); before that 2026-12-13 ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)
+its rotation, the way back, the order before going back to an earlier image and the refusal
+messages; its status is on the [roadmap](../roadmap.md); earlier that day the Railway timing of the rewrite); before that 2026-12-13 ([Encryption at rest and key rotation](#encryption-at-rest-and-key-rotation)
 added: the key covers every resource type and a rotation rewrites every stored object, with the
 steps before the upgrade and the recovery switch `CONTROL_PLANE_ENCRYPTION_REWRITE`; its status is
 on the [roadmap](../roadmap.md)); before that 2026-12-10 (the applier kubeconfig `kubeconfig-applier`, which kubeconfig to use for
@@ -62,7 +62,7 @@ without the original key nothing that is encrypted in etcd can be read (see
 | `CONTROL_PLANE_ONE_DOOR` | not needed (default `true`) | `true` keeps [the one door](#the-one-door) shut: only `kubeconfig-applier` changes `KubernetesCluster`s and `Workload`s. `false` is the recovery switch, which removes the admission policy at the next boot. Any other value fails the boot with a `FATAL` line that names the variable |
 | `CONTROL_PLANE_MANIFESTS_DIR` | not needed (default `${CONTROL_PLANE_HOME}/manifests`, `/var/lib/control-plane/manifests` in the image) | Where the supervisor reads its own manifests: the one door's `applier-guard.yaml`, `applier-publish.yaml`, `applier.yaml` and `one-door.yaml`, and the dashboard's `dashboard-reader.yaml`. The image ships them there; unset and empty both mean the default. A missing file costs the door or the dashboard with a `WARNING`, never the boot. See [The one door](../architecture/control-plane.md#the-one-door) on the Architecture page |
 | `CONTROL_PLANE_ENCRYPTION_REWRITE` | not needed (default `auto`) | `auto` rewrites the stored objects at boot whenever a rewrite is due. Any other value fails the boot. `skip` is the recovery switch for a coverage rewrite that cannot complete: the plane boots without rewriting and logs a `WARNING` ([If the rewrite fails](#encryption-at-rest-and-key-rotation)). `skip` fails the boot with a `FATAL` line on a key rotation, and is ignored with a `WARNING` on a state root that has no key stamp yet |
-| `CONTROL_PLANE_PKI_KEY` | optional; `openssl rand -base64 32`, **sealed**, and backed up elsewhere, beside the encryption key | Wraps the plane's own keys (the CAs, `sa.key`, the serving and exported certificates) into one encrypted file on the volume, `pki.sealed`. It must be a different value from `CONTROL_PLANE_ENCRYPTION_KEY`; the same value fails the boot. Unset, the keys are plain files under `pki/` and the boot logs a `WARNING` that says so. Once `pki.sealed` exists the plane does not boot without this key, and losing it loses the plane's CAs ([Wrapped plane keys](#wrapped-plane-keys)) |
+| `CONTROL_PLANE_PKI_KEY` | optional; `openssl rand -base64 32`, **sealed**, and backed up elsewhere, beside the encryption key and where a backup of the volume cannot reach it | Wraps the plane's own keys (the CAs, `sa.key`, the serving and exported certificates) into one encrypted file on the volume, `pki.sealed`. It must be a different value from `CONTROL_PLANE_ENCRYPTION_KEY`; the same value fails the boot. Unset, the keys are plain files under `pki/` and the boot logs a `WARNING` that says so. Once `pki.sealed` exists the plane does not boot without this key, and losing it loses the plane's CAs ([Wrapped plane keys](#wrapped-plane-keys)) |
 | `CONTROL_PLANE_PKI_KEY_PREVIOUS` | not needed, except for the one boot that rotates the wrap key; **sealed** | The key `pki.sealed` is currently under, while `CONTROL_PLANE_PKI_KEY` holds the new one. Set without `CONTROL_PLANE_PKI_KEY` on a plane that has no `pki.sealed`, it is ignored with a `WARNING` |
 | `CONTROL_PLANE_PKI_UNWRAP` | not needed (default `false`) | `true` is the way back: with the key set, the boot unpacks `pki.sealed` into plain files on the volume and removes it, and the plane stays unwrapped while the value is `true`. Any other value than `true` or `false` fails the boot with a `FATAL` line that names the variable |
 
@@ -227,8 +227,8 @@ expires (`CONTROL_PLANE_CLIENT_CERT_DAYS`, default 90 days, renewed at boot past
 because every certificate is checked only against the cluster CA, and the supervisor has no
 procedure for rotating that CA. Deleting `/var/lib/control-plane/state/pki/applier.crt` on the
 volume makes the next boot issue a new certificate, but the old one stays valid (with
-[wrapped plane keys](#wrapped-plane-keys) that file is inside `pki.sealed`, not on the volume, so
-the plane has to be unwrapped first). Deleting the
+[wrapped plane keys](#wrapped-plane-keys) that file is inside `pki.sealed`, not a file on the
+volume: see **Deleting a file under `pki/` on a wrapped plane** in that section). Deleting the
 ClusterRoleBinding `control-plane-applier` with the admin kubeconfig removes the rights of every
 applier certificate, the new one included, until the next boot applies it again. Neither has
 been run.
@@ -498,25 +498,45 @@ and deployed is on the [roadmap](../roadmap.md); how it works and what it does n
 against, under **Wrapped plane keys** in
 [Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)
 on the Architecture page; what was run and what was not, in
-[Session 2 of the 2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys).
-The runs were on the native harness only, none on Railway, and the report lists the cases that
-were not run._
+[Session 2 of the 2026-12-14 report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys)._
 
-**What the key covers.** `CONTROL_PLANE_PKI_KEY` wraps the plane's own keys: the three CAs, the
-service-account signing key, the serving and etcd server certificates, the `admin` and `applier`
-identities. With it set, the volume holds them as one encrypted file,
-`/var/lib/control-plane/state/pki.sealed`, and no plain key file; the working keys are unpacked
-into the container's ephemeral run directory at each boot. It is a second key beside
-`CONTROL_PLANE_ENCRYPTION_KEY`, which covers the objects in etcd, and it must be a different
-value.
+**What the key covers.** `CONTROL_PLANE_PKI_KEY` wraps the plane's own keys: its certificate
+authorities, the service-account signing key, and the certificates and identities that must
+survive a restart (the list is on the Architecture page, linked above). With it set, the volume
+holds them as one encrypted file, `/var/lib/control-plane/state/pki.sealed`, and no plain key
+file; the working keys are unpacked into the container's ephemeral run directory at each boot.
+It is a second key beside `CONTROL_PLANE_ENCRYPTION_KEY`, which covers the objects in etcd, and
+it must be a different value.
 
-**The line to look for at every boot.** One of the two, with the key's 16-hex fingerprint and
-never the key:
+**Before going back to an earlier image: unwrap first.** An image from before this change does
+not know `pki.sealed`. On a wrapped state root it refuses to start, and its message suggests
+moving the etcd data away (`etcd data exists under ... but .../pki/ca.crt is missing. Restore
+the pki/ directory from backup, or move the etcd data away to start a fresh cluster`). **Do not
+do that.** Nothing is lost: the keys are in `pki.sealed`. The order is:
+
+1. Boot **this** image with `CONTROL_PLANE_PKI_UNWRAP=true` and `CONTROL_PLANE_PKI_KEY` still
+   set.
+2. Confirm the line that starts `plane keys: unwrapped (CONTROL_PLANE_PKI_UNWRAP=true)` in the
+   boot log.
+3. Only then deploy the earlier image.
+
+This applies to Railway's redeploy or rollback of an earlier deployment as well. The steps in
+full are under **Going back**, below.
+
+**The line to look for at every boot.** One of three, with the key's 16-hex fingerprint and never
+the key:
 
 ```
 plane keys: stored wrapped on the volume (pki.sealed), key <fingerprint>
 WARNING: plane keys: stored unwrapped on the volume; set CONTROL_PLANE_PKI_KEY to wrap them
+plane keys: stored unwrapped on the volume (CONTROL_PLANE_PKI_UNWRAP=true, nothing to unwrap); unset CONTROL_PLANE_PKI_UNWRAP to wrap them under CONTROL_PLANE_PKI_KEY
 ```
+
+The first is a wrapped plane. The second is a plane without the key. The third is a plane that
+has the key and is left on `CONTROL_PLANE_PKI_UNWRAP=true`: its keys are plain files on the
+volume, and the line is a plain one, not a `WARNING`, so nothing else in the log points at it.
+The one boot that does the unwrapping logs the `plane keys: unwrapped (...)` line of **Going
+back** instead.
 
 **Turning it on.**
 
@@ -525,11 +545,13 @@ WARNING: plane keys: stored unwrapped on the volume; set CONTROL_PLANE_PKI_KEY t
    first boot that has both; setting it afterwards is the better order, because an image from
    before this change does not know the variable and leaves it in the environment of every
    component it starts.
-2. Generate the key locally with `openssl rand -base64 32`. Do not reuse the encryption key: the
-   same value in both variables fails the boot.
-3. Keep a copy outside Railway, beside the copy of the encryption key. A sealed variable cannot
-   be read back, and without this key the plane's CAs cannot be recovered
-   ([If the key is lost](#wrapped-plane-keys)).
+2. Generate the key locally with `openssl rand -base64 32`, and in no other way: the supervisor
+   checks the value's shape, not its randomness. Do not reuse the encryption key: the same value
+   in both variables fails the boot.
+3. Keep a copy outside Railway, beside the copy of the encryption key, and where a backup of the
+   volume cannot reach it: a backup that holds both `pki.sealed` and the key is a backup of
+   plain keys. A sealed variable cannot be read back, and without this key the plane's CAs
+   cannot be recovered (see **If the key is lost**, below).
 4. In the Railway dashboard (service, Variables), add `CONTROL_PLANE_PKI_KEY` with that value and
    seal it. Never pass it on a command line.
 5. Redeploy and read the boot log. The first boot with the key wraps the existing keys in place
@@ -542,8 +564,8 @@ WARNING: plane keys: stored unwrapped on the volume; set CONTROL_PLANE_PKI_KEY t
 
 6. Nothing has to be downloaded again. The keys are the same ones, so `kubeconfig-external` and
    `kubeconfig-applier` issued before the change keep working.
-7. From here on, do not redeploy an earlier deployment without going back first (**Going back**,
-   below): an image from before this change refuses to boot on a wrapped state root.
+7. From here on, do not redeploy an earlier deployment without unwrapping first (the order at
+   the top of this section).
 
 The plain files that were removed can remain in freed blocks of the volume, and volume backups
 taken before step 5 hold them until they age out or are deleted
@@ -558,12 +580,15 @@ is under does.
 3. Redeploy and read the boot log. It names the two fingerprints (`rotating the plane-key wrap
    (<old> -> <new>); pki.sealed is written again under the new key before anything starts`) and
    then logs the `stored wrapped` line with the new fingerprint.
-4. Only after a boot has logged that line with the new fingerprint, remove
-   `CONTROL_PLANE_PKI_KEY_PREVIOUS`. Keep the old key in the backup for as long as a volume
-   backup from before the rotation may still be restored: its `pki.sealed` is under the old key.
+4. Keep both keys set until a boot has logged the `stored wrapped` line with the new
+   fingerprint: a rotation that was interrupted leaves `pki.sealed` under the old key, which the
+   next boot needs once more. Only then remove `CONTROL_PLANE_PKI_KEY_PREVIOUS`. Keep the old
+   key in the backup for as long as a volume backup from before the rotation may still be
+   restored: its `pki.sealed` is under the old key.
 
 **Going back.** `CONTROL_PLANE_PKI_UNWRAP=true` returns the keys to plain files. Do this before
-redeploying a deployment from before this change, never after.
+redeploying a deployment from before this change, never after (the order at the top of this
+section).
 
 1. Leave `CONTROL_PLANE_PKI_KEY` set (the boot needs it to read `pki.sealed`), set
    `CONTROL_PLANE_PKI_UNWRAP` to `true`, and redeploy the current image.
@@ -571,11 +596,28 @@ redeploying a deployment from before this change, never after.
    plain files under /var/lib/control-plane/state/pki again, and pki.sealed and its key record
    were removed`.
 3. The earlier deployment can now be redeployed. The plane stays unwrapped for as long as the
-   variable is `true`; later boots of the current image log `plane keys: stored unwrapped on the
-   volume (CONTROL_PLANE_PKI_UNWRAP=true, nothing to unwrap); unset CONTROL_PLANE_PKI_UNWRAP to
-   wrap them under CONTROL_PLANE_PKI_KEY`.
+   variable is `true`, and later boots of the current image log the third line of **The line to
+   look for at every boot**, which is not a `WARNING`: do not leave the variable set by
+   accident.
 4. To wrap again, remove `CONTROL_PLANE_PKI_UNWRAP` (or set it to `false`) with the key still
    set, and redeploy: that boot wraps the keys as in **Turning it on**, step 5.
+
+**Deleting a file under `pki/` on a wrapped plane.** Two procedures delete a file under
+`/var/lib/control-plane/state/pki` so that the next boot reissues it: a new `applier` certificate
+([Which kubeconfig for what](#which-kubeconfig-for-what)) and the rotation of the etcd CA (under
+**etcd client authentication** in
+[Secrets, audit and credential lifetimes](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)).
+On a wrapped plane those files are inside `pki.sealed`, and a file deleted from the working
+directory comes back from it at the next boot. So the deletion is made on plain files:
+
+1. Unwrap: **Going back**, steps 1 and 2.
+2. Delete the file under `/var/lib/control-plane/state/pki`.
+3. Redeploy, with `CONTROL_PLANE_PKI_UNWRAP` still `true`. That boot reissues what is missing.
+4. Wrap again: **Going back**, step 4.
+
+Between steps 1 and 4 the keys are plain files on the volume, and a volume backup taken then
+holds them. The sequence is in the not-run list of the
+[report](../reports/2026-12-14.md#session-2-2026-12-14-wrapped-plane-keys).
 
 **When the boot is refused.** Each of these is a `FATAL` line, logged before any component
 starts. A boot that fails this way
@@ -583,30 +625,37 @@ restarts until Railway's retry cap, so read the deploy log, not the deployment s
 
 | The `FATAL` line starts | Meaning | What to do |
 |-------------------------|---------|------------|
-| `The plane's keys are stored wrapped under key <fingerprint>, in /var/lib/control-plane/state/pki.sealed, and CONTROL_PLANE_PKI_KEY is unset.` | The volume holds `pki.sealed` and the service has no wrap key. | Set `CONTROL_PLANE_PKI_KEY` to the key with that fingerprint, from the owner's copy, and redeploy. |
-| `The plane's keys in /var/lib/control-plane/state/pki.sealed are wrapped under key <fingerprint>, but CONTROL_PLANE_PKI_KEY has fingerprint <fingerprint>` | The key that is set is not the one the state root recorded. | Set the recorded key. If this is a rotation, pass the old key as `CONTROL_PLANE_PKI_KEY_PREVIOUS`. |
+| `plane keys: stored wrapped under key <fingerprint>, in /var/lib/control-plane/state/pki.sealed, but CONTROL_PLANE_PKI_KEY is unset.` When the `PKI_KEY` record is missing or unreadable, `key <fingerprint>` reads `a key this state root holds no usable record of (/var/lib/control-plane/state/PKI_KEY)` | The volume holds `pki.sealed` and the service has no wrap key. | Set `CONTROL_PLANE_PKI_KEY` to the key with that fingerprint (without a fingerprint, the key last used), from the owner's copy, and redeploy. |
+| `plane keys: stored wrapped under key <fingerprint>, in /var/lib/control-plane/state/pki.sealed, but CONTROL_PLANE_PKI_KEY has fingerprint <fingerprint>` | The key that is set is not the one the state root recorded. | Set the recorded key. If this is a rotation, pass the old key as `CONTROL_PLANE_PKI_KEY_PREVIOUS`. |
 | `plane keys: /var/lib/control-plane/state/pki.sealed does not verify under CONTROL_PLANE_PKI_KEY (fingerprint <fingerprint>)` | The file's tag matches no key that is set: either it was wrapped under another key, or the file was changed after it was written. The message cannot tell which. | Set the right key; if the key is right, restore the volume from a backup. |
 | `plane keys: /var/lib/control-plane/state/pki.sealed is not a pki-seal-v1 file` | The file is cut short, or in a format this image does not know. | Restore the volume from a backup, or start the image that wrote the file. |
+| `plane keys: /var/lib/control-plane/state/pki.sealed verifies but holds an unexpected entry; nothing was unpacked.` | The file was written with the wrap key, but it holds something this image does not accept: a name outside its list of persistent files, a link or a directory, or a name twice. | If an image with a different list wrote it, start that image. Otherwise something else holds the key: restore `pki.sealed` from a backup of the volume and rotate the wrap key. |
 | `plane keys: /var/lib/control-plane/state/pki.sealed and the plain files under /var/lib/control-plane/state/pki hold two different cluster CAs` | Both forms are on the volume and they are not the same plane's keys; the boot does not choose. | Keep one, as the message says: move the plain files out of `pki/`, or remove `pki.sealed` and `PKI_KEY`. |
-| `etcd data exists under /var/lib/control-plane/state/etcd but /var/lib/control-plane/state/pki.sealed is missing` | The state root recorded wrapped keys (`PKI_KEY`) and holds neither `pki.sealed` nor `pki/ca.crt`. | Restore `pki.sealed` from a backup, or move the etcd data away to start a fresh cluster. |
+| `plane keys: /var/lib/control-plane/state/PKI_KEY records wrapped keys but /var/lib/control-plane/state/pki.sealed is missing.` | The state root recorded wrapped keys and `pki.sealed` is gone. The boot adopts neither the plain files that may be under `pki/` nor new keys. | Restore `pki.sealed` from a backup of the volume. Or, to accept the plain files now under `pki/` (or new keys, on an empty state root), remove the `PKI_KEY` file and boot again. |
+| `etcd data exists under /var/lib/control-plane/state/etcd but /var/lib/control-plane/state/pki.sealed is missing` | The same loss, met by a boot without a wrap key or with `CONTROL_PLANE_PKI_UNWRAP=true`: the state root recorded wrapped keys (`PKI_KEY`) and holds neither `pki.sealed` nor `pki/ca.crt`. | Restore `pki.sealed` from a backup. Moving the etcd data away, which the message also names, starts a fresh cluster and gives up this one. |
 | `plane keys: could not write /var/lib/control-plane/state/pki.sealed:` | The new file could not be written or did not read back as written; what was on the volume before the boot is unchanged. | Follow the reason the line gives (free space, the volume). |
-| `CONTROL_PLANE_PKI_KEY and CONTROL_PLANE_ENCRYPTION_KEY hold the same value.` | One key was pasted into both variables. | Set each variable to its own key. When turning the feature on, generate a new key for `CONTROL_PLANE_PKI_KEY` with its own `openssl rand -base64 32`; never change `CONTROL_PLANE_ENCRYPTION_KEY` to fix this. |
-| `CONTROL_PLANE_PKI_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)` | The value is not a key (the same message exists for `CONTROL_PLANE_PKI_KEY_PREVIOUS`). The value is not printed. | Paste the key again, alone. |
+| `plane keys: CONTROL_PLANE_PKI_KEY and CONTROL_PLANE_ENCRYPTION_KEY hold the same value.` The two names are those of the pair that matches: either wrap key, current or `_PREVIOUS`, against either encryption key, current or `_PREVIOUS` | One key was pasted into two variables. | Set each variable to its own key. When turning the feature on, generate a new key for `CONTROL_PLANE_PKI_KEY` with its own `openssl rand -base64 32`; never change `CONTROL_PLANE_ENCRYPTION_KEY` to fix this. |
+| `plane keys: CONTROL_PLANE_PKI_KEY must be exactly the base64 of 32 random bytes (openssl rand -base64 32)` | The value is not a key (`plane keys: CONTROL_PLANE_PKI_KEY_PREVIOUS must be exactly the base64 of 32 random bytes` for the other variable). The value is not printed. | Paste the key again, alone. |
 | `CONTROL_PLANE_PKI_UNWRAP must be true or false` | A typo in the way-back switch. | Set it to `true` or `false`, or remove it. |
+| `plane keys: CONTROL_PLANE_RUN_DIR (<path>) is on the volume; wrapped keys need their working copy off it.` | The run directory resolves to a path under the state root, or, in the image, is on the same filesystem as the state root, so the unpacked keys would land on the volume. | Leave `CONTROL_PLANE_RUN_DIR` at its default, or point it at a directory on the container's own disk, outside the state root. |
+| `plane keys: <name> in <run directory>/pki is neither in PKI_PERSISTENT nor PKI_PER_BOOT` | A file in the working directory that the image's two lists do not name; it would be lost at the next boot. Nothing was written. | Not a setting: the image's lists in `control-plane.sh` need the name. Deploy an image that names it. |
+| `plane keys: refusing to run traced (set -x) with CONTROL_PLANE_PKI_KEY set.` | The supervisor was started under a shell trace, which would print the key. | Turn tracing off (no `bash -x`, no `xtrace` in `SHELLOPTS`) and start again. |
+| Any other line that starts `plane keys:` | The host or a tool could not do its part: an `openssl` without SHA3-256, `tar` not on `PATH`, a `CONTROL_PLANE_RUN_DIR` or `CONTROL_PLANE_PKI_DIR` the wrap cannot use, a copy, an unpack or a removal that failed, or unwrapped keys that did not read back as written. | Follow the message: each names its cause and what to check. |
 
 **If the key is lost.** With `pki.sealed` on the volume and no copy of the wrap key, the plane's
-keys cannot be recovered from that volume. What is left:
+keys cannot be recovered from that volume (why, and what remains readable, is under the limits of
+**Wrapped plane keys** on the
+[Architecture page](../architecture/control-plane.md#secrets-audit-and-credential-lifetimes)).
+The choices:
 
-- **A volume backup from before the keys were wrapped**, if one still exists, holds them as
-  plain files; so does a backup taken while the plane was unwrapped.
-- **Otherwise the plane's identities are gone**: its CAs, the service-account signing key and
-  every kubeconfig issued from them. The objects in etcd are still readable with
-  `CONTROL_PLANE_ENCRYPTION_KEY`, but the supervisor refuses etcd data without the cluster CA,
-  and it has no procedure for giving existing data a new CA. Its message names the two ways out:
-  restore the keys from a backup, or move the etcd data away and start a fresh cluster.
+- **Restore a volume backup that holds the keys as plain files**, if one still exists: one from
+  before the keys were wrapped, or from a time the plane ran unwrapped.
+- **Otherwise start a fresh cluster**: move the etcd data, `pki.sealed` and `PKI_KEY` away and
+  boot (with `pki.sealed` left in place the boot is still refused). The plane gets new CAs, what
+  the old etcd data declared is no longer on the plane, and every kubeconfig issued before is
+  void.
 
-Neither has been run. This is why the key is copied outside Railway in step 3 before the first
-wrapped boot.
+Both are in the report's not-run list.
 
 ## The one door
 
