@@ -205,22 +205,27 @@ So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 to
 7; `status.objects` says which. A last document of the XR's own type with no composition-resource-name annotation
 updates the XR's status (function-go-templating v0.13.3 README, "Updating status").
 
-**The Hermes Secret.** Nothing sensitive passes through the Composition: the endpoint URL of
+**The Hermes Secret.** The template writes no secret value, and the `Workload` holds only a
+reference: the endpoint URL of
 `spec.publish` is the only value the template writes itself, and it is not a credential (it is
 already in `status.endpoint`). The `secret` Object's
-manifest has no `data`; its `spec.references[]` carries `patchesFrom: {apiVersion: v1, kind: Secret,
+manifest is rendered without `data`; its `spec.references[]` carries `patchesFrom: {apiVersion: v1, kind: Secret,
 name: <spec.hermes.secretRef.name>, namespace: <XR namespace>, fieldPath: data}` with
 `toFieldPath: data`. provider-kubernetes (`internal/controller/namespaced/object/object.go`,
 `resolveReferencies`) reads the referenced Secret from the control plane with its local client on
-every reconcile and sets `spec.forProvider.manifest.data` from it in memory before applying the
+every reconcile and sets `spec.forProvider.manifest.data` from it before applying the
 Secret to the target cluster, so a key change in the source Secret reaches the cluster on the next
 poll (between 2 and 4.5 minutes on the live run of 2026-12-05, and the pod is not restarted; see
-[What the live run showed](#what-the-live-run-showed)). Two consequences: the source Secret carries a finalizer
+[What the live run showed](#what-the-live-run-showed)). Three consequences: the source Secret carries a finalizer
 (`kubernetes.crossplane.io/referred-by-object-<Object UID>`) while the Object exists, so deleting it
 before the Workload hangs until the Workload is gone;
-and the copy would be visible on the plane in the Object's `status.atProvider.manifest` if
+the Object on the plane holds the copied values once it has reconciled, because the provider
+writes them, base64, into the Object's own `spec.forProvider.manifest.data` (seen on the harness),
+so an Object that copies a Secret is to be treated as that Secret (see
+[Tenancy and ordering](#tenancy-and-ordering));
+and the copy would also be visible in the Object's `status.atProvider.manifest` if
 provider-kubernetes ran without `--sanitize-secrets`; on this plane the supervisor passes that flag,
-so Secret `data` is redacted from Object status (see [Tenancy and ordering](#tenancy-and-ordering)).
+so Secret `data` is redacted from Object status, and from status only.
 If the source Secret is missing, the Object stays `Synced=False` with `cannot get referenced
 resource` and the Deployment's pod waits in `CreateContainerConfigError` until it appears.
 
@@ -272,7 +277,8 @@ became Ready. An image set through `spec.hermes.image` gets the same `securityCo
 `Workload`, in the rendered objects or in git: the pod pulls them at start from a context bundle
 served over HTTPS with a bearer token. Theurgy is the first user. A hermes `Workload` without the
 block renders exactly as before. Written on 2026-12-11 from the image's source at tag v0.23.4;
-nothing in this section has been run, on the harness or live.
+on 2026-12-14 the rendering and the script were run on the native harness (the script on the
+host, against a local HTTPS stub); no pod has run the init container, on the harness or live.
 
 **The URL.** `contextBundle.url` is the bundle's base URL, a plain field: it is not a secret, it
 is checked at admission and it is readable in the `Workload` and in the rendered Deployment. The
@@ -294,8 +300,9 @@ container.
 **What it adds.** One more composed `Object`, `<xr name>-context-secret` (resource name
 `context-secret`), which manages `v1 Secret <name>-context` in the target namespace. It is copied
 like the env Secret (see "The Hermes Secret" above): `patchesFrom` at reconcile time, no data in
-the template, a finalizer on the source Secret while the Object exists, redacted from Object
-status by `--sanitize-secrets`. The Deployment gets a `dependsOn` on that Object and one init
+the template, the token (base64) in the Object's `spec.forProvider.manifest.data` on the plane
+once it has reconciled, a finalizer on the source Secret while the Object exists, redacted from
+Object status by `--sanitize-secrets`. The Deployment gets a `dependsOn` on that Object and one init
 container, `context-bundle`. `status.objects` counts one more. The `hermes` container is
 unchanged and does not name the context Secret.
 
@@ -830,10 +837,16 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   Object after the Deployment. Crossplane creates all composed resources in one pass, so an Object
   whose namespace does not exist yet fails its first apply and succeeds on a retry; readiness is
   eventual.
-- **Secret data stays out of Object status.** The supervisor runs provider-kubernetes with
+- **Secret data stays out of Object status, not out of Object spec.** The supervisor runs provider-kubernetes with
   `--sanitize-secrets` on this plane, so the `data` of a Secret an Object manages (the `-env`
-  Secret of a hermes or openclaw workload) is redacted from `status.atProvider.manifest`. Reading Objects therefore does not reveal
-  the copied Secret; reading the source Secret itself still needs Secret read in the namespace.
+  Secret of a hermes or openclaw workload, the `-context` Secret of a context bundle) is redacted from `status.atProvider.manifest`. The
+  flag does not cover the spec: provider-kubernetes writes the copied values, base64, into the
+  Object's `spec.forProvider.manifest.data` when it reconciles (seen on the harness), so reading
+  such an Object reveals the copied Secret. Treat it as that Secret. It is encrypted at rest in
+  etcd like every resource type, and reading it takes the right to read
+  `objects.kubernetes.m.crossplane.io` in the namespace: the admin kubeconfig has it, the applier
+  identity and the dashboard's read-only identity do not. Reading the source Secret itself still
+  needs Secret read in the namespace.
 
 ## Trying it
 

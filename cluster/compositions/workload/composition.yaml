@@ -38,12 +38,20 @@
 # which is right for everything here but the Deployment, so only the Deployment
 # sets a readiness block (DeriveFromCelQuery on its Available condition).
 #
-# Nothing sensitive passes through this template: the env Secret of a hermes
-# or openclaw workload is copied by provider-kubernetes at reconcile time
-# (spec.references[].patchesFrom from the Secret in the composite's namespace
-# into the Object's manifest data), so
-# the Object's spec on the plane holds no data. The copy is visible in the
-# Object's status.atProvider.manifest, in the same namespace as the source.
+# This template writes no secret value, and the Workload holds only a
+# reference: the env Secret of a hermes or openclaw workload is copied by
+# provider-kubernetes at reconcile time (spec.references[].patchesFrom from
+# the Secret in the composite's namespace into the Object's manifest data).
+# The Object on the plane does hold the copy afterwards: provider-kubernetes
+# writes the values, base64, into the Object's own
+# spec.forProvider.manifest.data (seen on the harness), and
+# status.atProvider.manifest shows the target's copy (its data redacted when
+# provider-kubernetes runs with --sanitize-secrets, which covers status only).
+# So treat an Object that copies a Secret as holding that Secret: it is
+# encrypted at rest in etcd like every resource type, and reading it takes the
+# right to read objects.kubernetes.m.crossplane.io in the namespace, which the
+# admin kubeconfig has and the applier and the dashboard's read-only identity
+# do not.
 # The Secret of spec.hermes.contextBundle (the bundle's bearer token) is
 # copied the same way, into a Secret of its own from which only the init
 # container reads, and only the key HERMES_CONTEXT_BUNDLE_TOKEN. The bundle's
@@ -308,8 +316,10 @@ spec:
           # The agent's environment. No data in this template: patchesFrom makes
           # provider-kubernetes read the Secret spec.hermes.secretRef names, in the
           # composite's namespace on the plane, and set the manifest's data from
-          # it at reconcile time (fieldPath data -> toFieldPath data). The source
-          # Secret gets a finalizer while this Object exists.
+          # it at reconcile time (fieldPath data -> toFieldPath data). The
+          # provider writes that data into this Object's spec on the plane, so
+          # the Object holds the Secret's values (base64) once reconciled. The
+          # source Secret gets a finalizer while this Object exists.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
@@ -347,7 +357,9 @@ spec:
           # Copied exactly as the env Secret above: no data in this
           # template, patchesFrom reads the Secret
           # spec.hermes.contextBundle.secretRef names in the composite's
-          # namespace at reconcile time, and that source Secret gets a
+          # namespace at reconcile time and writes its data into this
+          # Object's spec on the plane (so the Object holds the token,
+          # base64, once reconciled), and that source Secret gets a
           # finalizer while this Object exists. The whole data of the source
           # Secret is copied, but only one key of the copy is read: the init
           # container names HERMES_CONTEXT_BUNDLE_TOKEN with secretKeyRef, so
@@ -987,6 +999,8 @@ spec:
           # provider-kubernetes read the Secret spec.openclaw.secretRef names, in
           # the composite's namespace on the plane, and set the manifest's data
           # from it at reconcile time (fieldPath data -> toFieldPath data). The
+          # provider writes that data into this Object's spec on the plane, so
+          # the Object holds the Secret's values (base64) once reconciled. The
           # source Secret gets a finalizer while this Object exists.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object

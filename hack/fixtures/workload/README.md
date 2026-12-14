@@ -180,14 +180,15 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `status.endpoint` to be `http://hermes.probe.invalid` (the fixture sets `host` and no
    `tlsSecretName`, so the Ingress serves plain HTTP and the endpoint says so).
 
-   **With a context bundle** (`workload_context_bundle_probe`; 30 check lines, or 20 and one SKIP
-   line when `python3` or `openssl` is not installed on the host). `probe-hermes` stays as it is
+   **With a context bundle** (`workload_context_bundle_probe`; 34 check lines, or 24 and one SKIP
+   line when `python3` or `openssl` is not installed on the host; one line fewer and one SKIP
+   line more when the supervisor starts no dashboard). `probe-hermes` stays as it is
    and a second Workload, `probe-hermes-bundle`, sets `spec.hermes.contextBundle` (`url` and
-   `secretRef`). Added on 2026-12-11; no harness run with these checks is recorded in this file
-   yet. Before the first line `verify` reads the fixture's `url` with `sed`; a fixture without
+   `secretRef`). Added on 2026-12-11; a full `verify` with these checks passed on 2026-12-14
+   (435 PASS, 0 FAIL, 6 SKIP, fake tokens, an unwrapped plane). Before the first line `verify` reads the fixture's `url` with `sed`; a fixture without
    exactly one such `https://` line is one FAIL that ends this part.
 
-   Admission and rendering, 20 lines. `secret-hermes-context.yaml` applies (one key,
+   Admission and rendering, 24 lines. `secret-hermes-context.yaml` applies (one key,
    `HERMES_CONTEXT_BUNDLE_TOKEN`). Then five server-side dry runs of `workload-hermes-bundle.yaml`
    with one thing wrong, each a create (no such XR exists yet): with the bundle's `secretRef` name
    changed to `hermes-probe-env` (the env Secret), refused with
@@ -202,9 +203,12 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `workload-probe/hermes-context-probe` and be exactly `HERMES_CONTEXT_BUNDLE_TOKEN` (the name
    only). Then, read after that copy so the provider has
    reconciled it, the Object `probe-hermes-bundle-context-secret` must carry an `Opaque` `v1
-   Secret` `probe-hermes-bundle-context` for `workload-hermes-bundle` with no `data` and no
-   `stringData` in the Object's spec, one `patchesFrom` reference (Secret `hermes-context-probe`
-   in `workload-probe`, `data` to `data`) and one `dependsOn`, on `probe-hermes-bundle-namespace`.
+   Secret` `probe-hermes-bundle-context` for `workload-hermes-bundle` with no `stringData`, one
+   `patchesFrom` reference (Secret `hermes-context-probe` in `workload-probe`, `data` to `data`)
+   and one `dependsOn`, on `probe-hermes-bundle-namespace`; and its own
+   `spec.forProvider.manifest.data` must hold exactly one key, `HERMES_CONTEXT_BUNDLE_TOKEN` (key
+   names only). The Composition renders no `data` there: provider-kubernetes writes what it copies
+   by `patchesFrom` into the Object's spec on the plane, base64, when it reconciles.
    The key list of `probe-hermes-bundle-env` must equal that of `hermes-probe-env` and hold no
    `HERMES_CONTEXT_BUNDLE` key. The Deployment's Object must list
    `probe-hermes-bundle-context-secret` among its `dependsOn` references. The Deployment must have
@@ -213,10 +217,21 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    order, `HERMES_HOME=/opt/data`, `HERMES_CONTEXT_BUNDLE_URL` with the fixture's `url` as a plain
    value, and `HERMES_CONTEXT_BUNDLE_TOKEN` with no value of its own and a `secretKeyRef` on
    Secret `probe-hermes-bundle-context`, key `HERMES_CONTEXT_BUNDLE_TOKEN`; and it must have no
-   `envFrom`. The specs of all Objects composed from `probe-hermes-bundle`, read in one piece,
-   must name `HERMES_CONTEXT_BUNDLE_TOKEN` (so the Deployment's manifest was read) and hold
-   neither the fixture's token value nor its base64 form; the URL is in the Deployment Object's
-   manifest by design. On the init container,
+   `envFrom`. The token's scope among the Objects composed from `probe-hermes-bundle`, each read
+   on its own: the spec of `probe-hermes-bundle-context-secret` must hold the base64 form of the
+   fixture's token, no other Object's spec may hold it plain or base64, no spec may hold the plain
+   form, and the Deployment's Object must name `HERMES_CONTEXT_BUNDLE_TOKEN` (so its manifest was
+   read); the URL is in the Deployment Object's manifest by design. Four lines on what protects
+   that one Object: the value of its etcd key
+   `/registry/kubernetes.m.crossplane.io/objects/workload-probe/probe-hermes-bundle-context-secret`
+   must start with `k8s:enc:secretbox:v1:` and hold neither form of the token (encrypted at rest
+   with every other resource type); its `status.atProvider.manifest` must be there, of kind
+   `Secret`, and hold neither form (provider-kubernetes runs with `--sanitize-secrets`); and
+   `kubectl auth can-i` must answer `no` to `get` and to `list` of
+   `objects.kubernetes.m.crossplane.io` in `workload-probe` for the applier
+   (`kubeconfig-applier`) and for the dashboard's read-only identity (`kubeconfig-dashboard`; one
+   SKIP line when the supervisor starts no dashboard). The token's value is compared inside the
+   shell and never printed. On the init container,
    `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `capabilities.add: [CHOWN,
    DAC_OVERRIDE]` and seccomp `RuntimeDefault`; requests `50m`/`64Mi`, limits `250m`/`128Mi` and
    the one mount, `data` at `/opt/data`. The `hermes` container's `envFrom` must name
@@ -806,12 +821,16 @@ container that cannot escalate privileges and holds only the five capabilities l
 provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
-is set without `tlsSecretName`, hermes only); deletion cascades. For the hermes context bundle,
-once a harness run with its checks has passed: the API server refuses a bundle Secret that is the
+is set without `tlsSecretName`, hermes only); deletion cascades. For the hermes context bundle
+(its checks passed on 2026-12-14): the API server refuses a bundle Secret that is the
 env Secret, a `contextBundle` without a `url`, and a `url` that is `http://`, has a query string
 or has user info (one value each; the rest of the pattern is not tried); the bundle's token is
-copied into a Secret of its own that only the init container names, by one key, from an Object
-whose spec does not hold it, and no composed Object's spec holds its value; the bundle's URL
+copied into a Secret of its own that only the init container names, by one key; the copy also
+lands, base64, in the spec of the one Object that makes it (`<name>-context-secret`, written
+there by provider-kubernetes) and in no other composed Object's spec, that Object is encrypted
+at rest in etcd with every other resource type and does not repeat the value in its status, and
+it can be read through the API only by an identity that may read Objects, which neither the
+applier nor the dashboard's read-only identity is; the bundle's URL
 reaches the init container as a plain value, equal to the Workload's field; and the init
 container's script, as
 rendered, fetches the four files with the bearer token and writes them with the marker, writes

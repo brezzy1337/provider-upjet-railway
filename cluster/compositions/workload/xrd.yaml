@@ -227,7 +227,9 @@ spec:
                       least API_SERVER_KEY (the bearer token of the agent's API) and one model key
                       such as ANTHROPIC_API_KEY or OPENROUTER_API_KEY, optionally channel tokens such
                       as TELEGRAM_BOT_TOKEN. provider-kubernetes copies its data into the target
-                      cluster at reconcile time; the Composition never sees it. The Secret carries a
+                      cluster at reconcile time; the Composition's template never sees it, but the
+                      composed Object <name>-secret holds the copy (base64) in its spec once
+                      reconciled, so treat that Object as the Secret. The Secret carries a
                       finalizer while the Workload exists.
                     properties:
                       name:
@@ -270,8 +272,11 @@ spec:
                           The token reaches only the init container, never the agent container,
                           so this must not be the Secret of spec.hermes.secretRef (a CEL rule).
                           provider-kubernetes copies the Secret's data into the target cluster at
-                          reconcile time, as the Secret <name>-context; the Composition never
-                          sees it. The Secret carries a finalizer while the Workload exists.
+                          reconcile time, as the Secret <name>-context; the Composition's
+                          template never sees it, but the composed Object <name>-context-secret
+                          holds the copy (base64) in its spec once reconciled, so treat that
+                          Object as the Secret. The Secret carries a finalizer while the
+                          Workload exists.
                         properties:
                           name:
                             type: string
@@ -374,8 +379,10 @@ spec:
                       OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY). Nothing checks the
                       keys at admission: every key of the Secret becomes an environment variable
                       of the gateway container. provider-kubernetes copies its data into the
-                      target cluster at reconcile time, as the Secret <name>-env; the Composition
-                      never sees it. The Secret carries a finalizer while the Workload exists.
+                      target cluster at reconcile time, as the Secret <name>-env; the Composition's
+                      template never sees it, but the composed Object <name>-secret holds the copy
+                      (base64) in its spec once reconciled, so treat that Object as the Secret.
+                      The Secret carries a finalizer while the Workload exists.
                     properties:
                       name:
                         type: string

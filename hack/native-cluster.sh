@@ -172,11 +172,16 @@
 # Secret, a block without its url, and a url that is not https://, has a
 # query string or has user info; and the preset must render a second copied
 # Secret, <name>-context, holding the one key HERMES_CONTEXT_BUNDLE_TOKEN,
-# from an Object that holds no data, an init container context-bundle that
-# alone reads it (same image, the url as a plain env value, the token by
-# secretKeyRef and no envFrom, CHOWN and DAC_OVERRIDE added back after drop
-# ALL), no token value in any composed Object's spec and status.objects one
-# higher, while the hermes Workload without the
+# an init container context-bundle that alone reads it (same image, the url as
+# a plain env value, the token by secretKeyRef and no envFrom, CHOWN and
+# DAC_OVERRIDE added back after drop ALL) and status.objects one higher. The
+# copy goes through the Object <name>-context-secret, and provider-kubernetes
+# writes what it copies by patchesFrom into that Object's own
+# spec.forProvider.manifest.data on the plane, base64: so the token is in that
+# one Object's spec and in no other composed Object's, the Object is stored
+# encrypted in etcd like every other resource type, and neither the applier
+# nor the dashboard's read-only identity may read Objects through the API.
+# The hermes Workload without the
 # block gets none of it. The init container's script is then taken from the
 # rendered Deployment and run with the host's python3 against a local HTTPS
 # stub that verify starts on 127.0.0.1:18099 (VERIFY_CONTEXT_BUNDLE_PORT;
@@ -2264,17 +2269,26 @@ workload_context_deployment_is() {
 }
 
 # workload_context_object_is NS XR TARGET_NS SOURCE: the Object
-# <XR>-context-secret as the Composition promises it: composed from XR under
-# the name context-secret, its manifest an Opaque v1 Secret <XR>-context in
-# TARGET_NS with no data and no stringData (the Object's spec never holds the
-# token), one patchesFrom reference that copies `data` from Secret
-# SOURCE in NS, and one dependsOn, on <XR>-namespace. The reference fields are
-# read with [*], which prints only the entries that have them.
+# <XR>-context-secret, in two reads. First as the Composition renders it:
+# composed from XR under the name context-secret, its manifest an Opaque v1
+# Secret <XR>-context in TARGET_NS with no stringData, one patchesFrom
+# reference that copies `data` from Secret SOURCE in NS, and one dependsOn, on
+# <XR>-namespace. The reference fields are read with [*], which prints only the
+# entries that have them. Then as provider-kubernetes leaves it once it has
+# reconciled: it writes the value it copied into the Object's own
+# spec.forProvider.manifest.data (the Composition renders no data there), so
+# that map must hold exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN. Key names
+# only, by a go-template over the map: the value is never read. A failed read
+# or an empty map is false (the Object has not been reconciled yet; the caller
+# waits).
 workload_context_object_is() {
-  local got
+  local got keys
   got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
-    -o 'jsonpath={.metadata.labels.crossplane\.io/composite}|{.metadata.annotations.crossplane\.io/composition-resource-name}|{.spec.forProvider.manifest.apiVersion}/{.spec.forProvider.manifest.kind}|{.spec.forProvider.manifest.metadata.name}|{.spec.forProvider.manifest.metadata.namespace}|{.spec.forProvider.manifest.type}|{.spec.forProvider.manifest.data}|{.spec.forProvider.manifest.stringData}|{.spec.references[*].patchesFrom.kind}/{.spec.references[*].patchesFrom.name}/{.spec.references[*].patchesFrom.namespace}/{.spec.references[*].patchesFrom.fieldPath}>{.spec.references[*].toFieldPath}|{.spec.references[*].dependsOn.name}' 2>/dev/null)" || return 1
-  [ "$got" = "$2|context-secret|v1/Secret|$2-context|$3|Opaque|||Secret/$4/$1/data>data|$2-namespace" ]
+    -o 'jsonpath={.metadata.labels.crossplane\.io/composite}|{.metadata.annotations.crossplane\.io/composition-resource-name}|{.spec.forProvider.manifest.apiVersion}/{.spec.forProvider.manifest.kind}|{.spec.forProvider.manifest.metadata.name}|{.spec.forProvider.manifest.metadata.namespace}|{.spec.forProvider.manifest.type}|{.spec.forProvider.manifest.stringData}|{.spec.references[*].patchesFrom.kind}/{.spec.references[*].patchesFrom.name}/{.spec.references[*].patchesFrom.namespace}/{.spec.references[*].patchesFrom.fieldPath}>{.spec.references[*].toFieldPath}|{.spec.references[*].dependsOn.name}' 2>/dev/null)" || return 1
+  [ "$got" = "$2|context-secret|v1/Secret|$2-context|$3|Opaque||Secret/$4/$1/data>data|$2-namespace" ] || return 1
+  keys="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'go-template={{range $k, $v := .spec.forProvider.manifest.data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null)" || return 1
+  [ "$keys" = "HERMES_CONTEXT_BUNDLE_TOKEN" ]
 }
 
 # workload_context_deployment_waits NS XR: the Object that carries XR's
@@ -2313,29 +2327,123 @@ workload_context_init_env() {
   workload_context_deployment_is "$1" "$2" "${c}.envFrom}" ""
 }
 
-# workload_context_spec_clean NS XR SECRET_FIXTURE: the token is in no
-# composed Object's spec. The spec of every Object composed from XR, read in
-# one piece as kubectl prints it (the Deployment's manifest, with the init
-# container's environment, is in there: the read must mention the variable's
-# name, so an empty or cut-off answer does not pass), holds neither the
-# fixture's token value nor its base64 form (what a Secret's data would hold).
-# The URL is in that manifest by design and is not looked for. Read off the
-# spec only: status.atProvider.manifest of the context-secret Object holds the
-# copied data, which is the provider's observation of the target, not
-# something the Composition wrote. The value comes from SECRET_FIXTURE by sed
-# into a shell variable and is compared with builtins, so it is never an
-# argument of a process and never printed; base64 reads it on stdin.
-workload_context_spec_clean() {
-  local specs tok b64
-  tok="$(sed -n 's/^  HERMES_CONTEXT_BUNDLE_TOKEN: //p' "$3")" || return 1
-  [ -n "$tok" ] || return 1
-  b64="$(printf '%s' "$tok" | base64 | tr -d '\n')" || return 1
-  [ -n "$b64" ] || return 1
-  specs="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io -l "crossplane.io/composite=$2" \
-    -o 'jsonpath={.items[*].spec}' 2>/dev/null)" || return 1
-  case "$specs" in *HERMES_CONTEXT_BUNDLE_TOKEN*) ;; *) return 1 ;; esac
-  case "$specs" in *"$tok"*|*"$b64"*) return 1 ;; esac
+# The fixture's token and its base64 form (what a Secret's data holds), set by
+# workload_context_token for the helpers below. Never printed and never an
+# argument of a process.
+_workload_context_tok="" _workload_context_b64=""
+# workload_context_token SECRET_FIXTURE: read the token from SECRET_FIXTURE by
+# sed into _workload_context_tok and its base64 form into
+# _workload_context_b64 (base64 reads the value on stdin, from a builtin). A
+# fixture without the line, or an empty value, is false.
+workload_context_token() {
+  _workload_context_tok=""; _workload_context_b64=""
+  _workload_context_tok="$(sed -n 's/^  HERMES_CONTEXT_BUNDLE_TOKEN: //p' "$1")" || return 1
+  [ -n "${_workload_context_tok}" ] || return 1
+  _workload_context_b64="$(printf '%s' "${_workload_context_tok}" | base64 | tr -d '\n')" || return 1
+  [ -n "${_workload_context_b64}" ]
+}
+
+# workload_context_spec_scoped NS XR SECRET_FIXTURE: where the token is among
+# the Objects composed from XR. provider-kubernetes writes the value it copies
+# by patchesFrom into the copying Object's own spec.forProvider.manifest.data,
+# base64, so the token cannot be absent from every spec; what is asserted is
+# its scope. Each composed Object (names from composed_resources) is read on
+# its own, its spec in one piece as kubectl prints it:
+#   - <XR>-context-secret holds the base64 form (it is the one copy on the
+#     plane outside the two Secrets);
+#   - no other Object (the Deployment's manifest, the env Secret's Object, the
+#     namespace, the pvc, the service) holds the base64 form;
+#   - no Object at all holds the plain form;
+#   - the Deployment's Object names HERMES_CONTEXT_BUNDLE_TOKEN (the variable,
+#     with its secretKeyRef), so an empty or cut-off read does not pass.
+# The URL is in the Deployment's manifest by design and is not looked for. A
+# failed or empty read of any Object, or a list without the context-secret or
+# the deployment Object, is false. The values are compared with builtins
+# (workload_context_token), never printed.
+workload_context_spec_scoped() {
+  local list name crn spec holder=0 dep=0
+  workload_context_token "$3" || return 1
+  list="$(composed_resources "$BIN/kubectl" "$KC" "$1" "$2" object.kubernetes.m.crossplane.io)" || return 1
+  [ -n "$list" ] || return 1
+  while read -r name crn; do
+    [ -n "$name" ] || continue
+    spec="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$name" -o 'jsonpath={.spec}' 2>/dev/null)" || return 1
+    [ -n "$spec" ] || return 1
+    case "$spec" in *"${_workload_context_tok}"*) return 1 ;; esac
+    if [ "$name" = "$2-context-secret" ]; then
+      case "$spec" in *"${_workload_context_b64}"*) holder=1 ;; *) return 1 ;; esac
+    else
+      case "$spec" in *"${_workload_context_b64}"*) return 1 ;; esac
+    fi
+    if [ "$crn" = deployment ]; then
+      case "$spec" in *HERMES_CONTEXT_BUNDLE_TOKEN*) dep=1 ;; *) return 1 ;; esac
+    fi
+  done <<<"$list"
+  [ "$holder" = 1 ] && [ "$dep" = 1 ]
+}
+
+# What workload_context_object_encrypted read, for the caller's message after
+# a FAIL (check silences the helper): the first 24 bytes of the stored value,
+# unprintable bytes shown as '?', or nothing when the key could not be read.
+_workload_context_stored=""
+# workload_context_object_encrypted NS XR SECRET_FIXTURE: the Object
+# <XR>-context-secret, whose spec holds the token, is encrypted at rest. Its
+# etcd key, /registry/kubernetes.m.crossplane.io/objects/NS/<XR>-context-secret
+# (group, plural, namespace, name: the layout of every namespaced custom
+# resource), is read once with ectl; the value must start with
+# k8s:enc:secretbox:v1: and hold neither the token nor its base64 form.
+# The value is binary and a shell variable cannot hold it, so the one read is
+# kept as base64 (never written to a file): 21 bytes are seven groups of three,
+# so a value starts with the header exactly when its base64 starts with the
+# header's base64, and the search for the two forms is made on the decoded
+# bytes, the patterns handed to grep through a file descriptor from a builtin.
+# grep -c, not -q: it reads its whole input, so no pipe is closed early under
+# pipefail. A key that is missing or cannot be read is false.
+workload_context_object_encrypted() {
+  local key="/registry/kubernetes.m.crossplane.io/objects/$1/$2-context-secret" val pre n
+  _workload_context_stored=""
+  workload_context_token "$3" || return 1
+  val="$(ectl get "$key" --print-value-only 2>/dev/null | base64 | tr -d '\n')" || return 1
+  [ -n "$val" ] || return 1
+  _workload_context_stored="$(printf '%s' "${val:0:32}" | base64 -d 2>/dev/null | LC_ALL=C tr -c '[:print:]' '?')" || _workload_context_stored=""
+  pre="$(printf 'k8s:enc:secretbox:v1:' | base64 | tr -d '\n')" || return 1
+  case "$val" in "$pre"*) ;; *) return 1 ;; esac
+  n="$(printf '%s' "$val" | base64 -d 2>/dev/null \
+    | LC_ALL=C grep -caF -f <(printf '%s\n' "${_workload_context_tok}" "${_workload_context_b64}"))" || true
+  [ "$n" = 0 ]
+}
+
+# workload_context_status_clean NS XR SECRET_FIXTURE: what the Object
+# <XR>-context-secret reports of the target's copy. status.atProvider.manifest
+# must be there and be a Secret (an Object that has no observation yet, or a
+# failed read, is false: the caller waits), and, read in one piece, must hold
+# neither the token nor its base64 form: the supervisor starts
+# provider-kubernetes with --sanitize-secrets, which is expected to redact the
+# data of an observed Secret in the status (and does nothing for the spec, see
+# workload_context_spec_scoped). Compared with builtins, never printed.
+workload_context_status_clean() {
+  local kind st
+  workload_context_token "$3" || return 1
+  kind="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'jsonpath={.status.atProvider.manifest.kind}' 2>/dev/null)" || return 1
+  [ "$kind" = Secret ] || return 1
+  st="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'jsonpath={.status.atProvider.manifest}' 2>/dev/null)" || return 1
+  [ -n "$st" ] || return 1
+  case "$st" in *"${_workload_context_tok}"*|*"${_workload_context_b64}"*) return 1 ;; esac
   return 0
+}
+
+# workload_context_objects_unreadable KUBECONFIG NS [KUBECTL ARGS...]: the
+# identity of KUBECONFIG may neither get nor list provider-kubernetes Objects
+# in NS, asked with its own credentials (reader_can_i: a "no" is read from the
+# answer, so an unreachable API server or an unreadable kubeconfig is false).
+# The Object <xr>-context-secret holds the bundle token in its spec, so this
+# is what keeps the token from an identity that cannot read Secrets either.
+workload_context_objects_unreadable() {
+  local kc="$1" ns="$2"; shift 2
+  reader_can_i no "$BIN/kubectl" "$kc" "$@" get objects.kubernetes.m.crossplane.io -n "$ns" \
+    && reader_can_i no "$BIN/kubectl" "$kc" "$@" list objects.kubernetes.m.crossplane.io -n "$ns"
 }
 
 # workload_context_agent_clean NS DEPLOYMENT ENV_SECRET CONTEXT_SECRET: the
@@ -2630,12 +2738,17 @@ workload_context_show() {
 #
 # Rendering, on the plane itself as for probe-hermes: six Objects without a
 # host; the copied Secret <xr>-context with exactly the one key
-# HERMES_CONTEXT_BUNDLE_TOKEN; the Object <xr>-context-secret with no data in
-# its spec; the Deployment waiting for it; the init container context-bundle
+# HERMES_CONTEXT_BUNDLE_TOKEN; the Object <xr>-context-secret as rendered
+# and, once reconciled, with the copy's one key in its own spec (the provider
+# writes what it copies by patchesFrom there, base64); the Deployment waiting
+# for it; the init container context-bundle
 # as the Composition promises it, its environment the fixture's url as a
-# plain value and the token by secretKeyRef, with no envFrom; no composed
-# Object's spec holding the token's value (the url is in the Deployment
-# Object's manifest by design); a
+# plain value and the token by secretKeyRef, with no envFrom; the token in
+# that one Object's spec and in no other composed Object's (the url is in the
+# Deployment Object's manifest by design); that Object encrypted at rest in
+# etcd, its status.atProvider.manifest without the value, and Objects
+# readable by neither the applier nor the dashboard's read-only identity
+# (one SKIP line for the latter when the supervisor starts no dashboard); a
 # hermes container that knows nothing of the bundle; status.objects 6; and
 # probe-hermes, which has no contextBundle, with none of it. No Pod runs on
 # the plane, so none of this shows the init container running in the image.
@@ -2712,9 +2825,10 @@ workload_context_bundle_probe() {
       [ "$b" = "HERMES_CONTEXT_BUNDLE_TOKEN" ]' \
     _ "$BIN/kubectl" "$KC" "$ns" "$ctx_secret" "$ns_hb" "$hb_ctx" "$keys"
   # After the copy on purpose: by now provider-kubernetes has reconciled the
-  # Object, so "no data in its spec" is read off an Object the copy went
-  # through, not off one nothing has touched yet.
-  check "Object ${xr_hb}-context-secret carries an Opaque Secret ${hb_ctx} for namespace ${ns_hb} with no data and no stringData in the Object's spec, copies data from Secret ${ctx_secret} in ${ns} through references.patchesFrom, and depends on ${xr_hb}-namespace" \
+  # Object, and reconciling is what writes the copied data into the Object's
+  # own spec; the key list is read off an Object the copy went through, not
+  # off one nothing has touched yet.
+  check "Object ${xr_hb}-context-secret carries an Opaque Secret ${hb_ctx} for namespace ${ns_hb} with no stringData, copies data from Secret ${ctx_secret} in ${ns} through references.patchesFrom, depends on ${xr_hb}-namespace, and, once provider-kubernetes has reconciled it, holds the copy in its own spec.forProvider.manifest.data with exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN (key names only; the value never read)" \
     wait_until 60 workload_context_object_is "$ns" "$xr_hb" "$ns_hb" "$ctx_secret"
   # The other half of the separation: the env Secret is still the copy of
   # hermes-probe-env and nothing more, so the bundle's token key did not ride
@@ -2740,11 +2854,40 @@ workload_context_bundle_probe() {
   # Secret, and there is no envFrom, so nothing else of that Secret arrives.
   check "init container context-bundle has exactly the env HERMES_HOME=/opt/data, HERMES_CONTEXT_BUNDLE_URL=${hb_url} (the Workload's contextBundle.url, a plain value) and HERMES_CONTEXT_BUNDLE_TOKEN from secretKeyRef ${hb_ctx}/HERMES_CONTEXT_BUNDLE_TOKEN, in that order, and no envFrom" \
     wait_until 60 workload_context_init_env "$ns_hb" "$xr_hb" "$hb_url" "$hb_ctx"
-  # The URL is in the Deployment Object's manifest by design; the token must
-  # be in no Object's spec, in either form. Not awaited: the Objects are
-  # rendered by now, and waiting cannot make a value go away.
-  check "no Object composed from ${xr_hb} holds the bundle token in its spec, plain or base64 (the rendered Deployment manifest names the variable and its secretKeyRef only; the fixture's value is compared, never printed)" \
-    workload_context_spec_clean "$ns" "$xr_hb" "$src"
+  # Where the token is on the plane besides the two Secrets. The URL is in the
+  # Deployment Object's manifest by design; the token is in the spec of the
+  # one Object that copies it (provider-kubernetes writes it there, base64)
+  # and must be in no other. Awaited for the presence in that one Object only:
+  # waiting cannot make a value go away from another.
+  check "the bundle token is in the spec of exactly one Object composed from ${xr_hb}: ${xr_hb}-context-secret holds its base64 form (the copy provider-kubernetes writes by patchesFrom), no other composed Object's spec holds it plain or base64 (the rendered Deployment manifest names the variable and its secretKeyRef only), and no spec holds the plain form (each Object read on its own; the fixture's value is compared, never printed)" \
+    wait_until 60 workload_context_spec_scoped "$ns" "$xr_hb" "$src"
+  # That one Object is therefore as sensitive as the Secret it copies. Three
+  # things protect it: it is stored encrypted like every resource type (its
+  # own key read here; encryption_probe scans the whole keyspace), its status
+  # does not repeat the value, and the two non-admin identities of the plane
+  # cannot read Objects.
+  check "Object ${xr_hb}-context-secret is encrypted at rest: the value of its etcd key /registry/kubernetes.m.crossplane.io/objects/${ns}/${xr_hb}-context-secret starts with k8s:enc:secretbox:v1: and holds neither the bundle token nor its base64 form (one read, never printed)" \
+    workload_context_object_encrypted "$ns" "$xr_hb" "$src"
+  [ "${_check_ok}" = 1 ] || printf 'stored as (first 24 bytes): %s\n' "${_workload_context_stored:-<the key could not be read, or holds no value>}" >&2
+  check "Object ${xr_hb}-context-secret reports the target's copy in status.atProvider.manifest (kind Secret) without the bundle token, plain or base64 (provider-kubernetes runs with --sanitize-secrets; the fixture's value is compared, never printed)" \
+    wait_until 60 workload_context_status_clean "$ns" "$xr_hb" "$src"
+  # Asked with each identity's own kubeconfig, as dashboard_reader_probe and
+  # one_door_probe do. The applier has no off switch (one_door_probe runs on
+  # every plane), so a missing kubeconfig-applier is a FAIL; the dashboard's
+  # identity exists only when the supervisor starts a dashboard. With the
+  # Railway proxy simulated the applier kubeconfig points at a hostname that
+  # does not resolve here, so its question goes to the loopback API server.
+  local ctx_srv=() ctx_off
+  if [ -n "${railway_sim:-}" ]; then ctx_srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
+  check "the applier (kubeconfig-applier) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in ${ns}, where ${xr_hb}-context-secret holds the bundle token: kubectl auth can-i answers no to both" \
+    workload_context_objects_unreadable "${HOME_DIR}/kubeconfig-applier" "$ns" ${ctx_srv[@]+"${ctx_srv[@]}"}
+  ctx_off="$(dashboard_off_reason)"
+  if [ -n "$ctx_off" ]; then
+    printf 'SKIP  the dashboard'"'"'s read-only kubeconfig (kubeconfig-dashboard) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in %s (%s)\n' "$ns" "$ctx_off"
+  else
+    check "the dashboard's read-only kubeconfig (kubeconfig-dashboard) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in ${ns}, where ${xr_hb}-context-secret holds the bundle token: kubectl auth can-i answers no to both" \
+      workload_context_objects_unreadable "${KC_READER}" "$ns"
+  fi
   check "init container context-bundle has allowPrivilegeEscalation=false, drops ALL capabilities and adds exactly CHOWN and DAC_OVERRIDE (to write into a volume uid 10000 owns and hand the files over), with seccomp RuntimeDefault" \
     wait_until 60 workload_context_deployment_is "$ns_hb" "$xr_hb" \
       '{.spec.template.spec.initContainers[0].securityContext.allowPrivilegeEscalation}|{.spec.template.spec.initContainers[0].securityContext.capabilities.drop[*]}|{.spec.template.spec.initContainers[0].securityContext.capabilities.add[*]}|{.spec.template.spec.initContainers[0].securityContext.seccompProfile.type}' \
