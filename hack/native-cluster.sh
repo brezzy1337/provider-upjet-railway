@@ -181,32 +181,30 @@
 # one Object's spec and in no other composed Object's, the Object is stored
 # encrypted in etcd like every other resource type, and neither the applier
 # nor the dashboard's read-only identity may read Objects through the API.
-# The hermes Workload without the
-# block gets none of it. The init container's script is then taken from the
-# rendered Deployment and run with the host's python3 against a local HTTPS
-# stub that verify starts on 127.0.0.1:18099 (VERIFY_CONTEXT_BUNDLE_PORT;
-# hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate
-# made with openssl) and stops by its pid: a first fetch that writes the four
-# files and the marker (a timestamp and the sha256 of the URL), a 404 on a
-# first boot, a wrong token over kept files, a 302 that is not followed, an
-# http:// URL (the script's own refusal, behind the XRD's), a failed fetch
-# from another URL over files it must not keep, a second fetch that replaces
-# the files, three symbolic links planted in its way (context, SOUL.md, a
-# temporary name) that must not take a write outside the home, and no token
-# value in any output. VERIFY_SLOW_CONTEXT_BUNDLE=1 adds a body that drips
-# past the script's 30 s deadline (about 100 s for its three attempts, so it
-# is opt-in and otherwise one SKIP line). Nothing is pinned for that: without
-# python3 or openssl on the host those runs are one SKIP line. The
-# openclaw preset must pass its admission cases, refuse a host or a
-# trustedProxies list changed after creation, and apply its seven objects
+# The hermes Workload without the block gets none of it. The init container's
+# script is then taken from the rendered Deployment and run with the host's
+# python3 against a local HTTPS stub that verify starts on 127.0.0.1:18099
+# (VERIFY_CONTEXT_BUNDLE_PORT; hack/fixtures/workload/context-bundle-stub.py,
+# a self-signed certificate made with openssl) and stops by its pid: a first
+# fetch that writes the four files and the marker (a timestamp and the sha256
+# of the URL), a 404 on a first boot, a wrong token over kept files, a 302
+# that is not followed, an http:// URL (the script's own refusal, behind the
+# XRD's), a failed fetch from another URL over files it must not keep, a
+# second fetch that replaces the files, three symbolic links planted in its
+# way (context, SOUL.md, a temporary name) that must not take a write outside
+# the home, and no token value in any output. VERIFY_SLOW_CONTEXT_BUNDLE=1
+# adds a body that drips past the script's 30 s deadline (about 100 s for its
+# three attempts, so it is opt-in and otherwise one SKIP line). Nothing is
+# pinned for that: without python3 or openssl on the host those runs are one
+# SKIP line. The openclaw preset must pass its admission cases, refuse a host
+# or a trustedProxies list changed after creation, and apply its seven objects
 # with a host (section 3b of workload_probe, whose comments own the list of
 # cases); without a host it must apply six, with no Ingress, no allowed origin
-# and no trusted proxy (section 3c); the helm
-# preset must render its Release, which is installed only with
-# VERIFY_LIVE_HELM=1 (provider-helm pulls the chart from the internet); and
-# deleting the XRs must remove Objects, Releases and target namespaces by
-# themselves. Harness only: `local` hands the plane's admin identity to anyone
-# who can create a Workload in workload-probe.
+# and no trusted proxy (section 3c); the helm preset must render its Release,
+# which is installed only with VERIFY_LIVE_HELM=1 (provider-helm pulls the
+# chart from the internet); and deleting the XRs must remove Objects, Releases
+# and target namespaces by themselves. Harness only: `local` hands the plane's
+# admin identity to anyone who can create a Workload in workload-probe.
 #
 # Workload publish (Phase 3 item 4): a Workload with spec.publish.railway names
 # a RailwayPublishTarget (targetRef.name), the cluster-scoped, operator-owned
@@ -2537,23 +2535,49 @@ workload_context_absent() {
 # comparison: one line per entry below it, sorted by path: a symbolic link
 # with its target (listed, never followed), a regular file with its mode and
 # sha256, a directory with its mode. Paths are relative to DIR, so two copies
-# of one tree print the same. False when DIR cannot be entered or a file
-# cannot be read. Only find options every find has (the one on this host has
-# no -printf), with stat and readlink for the rest.
+# of one tree print the same. Only find options every find has (the one on
+# this host has no -printf), with stat and readlink for the rest.
+#
+# All or nothing: the listing is built in a variable and printed only once it
+# is whole, so no caller compares a partial one. False, with nothing on stdout
+# and the reason (a path, never a content) on stderr, when DIR cannot be
+# entered; when find or sort fails (their output is collected and their status
+# read before the loop: a pipeline into the loop would report the loop's
+# status and hide theirs); when readlink, stat or sha256sum fails or answers
+# something that is not a target, a mode or a digest; or when an entry is gone
+# by the time it is looked at. An empty DIR is an empty listing and true: the
+# callers are the ones that refuse an empty .before.
 workload_context_tree() {
-  ( cd "$1" || exit 1
-    find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+  ( bad() { printf 'workload_context_tree: %s\n' "$*" >&2; exit 1; }
+    cd "$1" || exit 1
+    found="$(find . -mindepth 1)" || bad "find failed in $1"
+    [ -n "$found" ] || exit 0
+    sorted="$(LC_ALL=C sort <<< "$found")" || bad "sort failed on the entries of $1"
+    [ -n "$sorted" ] || bad "sort printed nothing for the entries of $1"
+    out=""
+    while IFS= read -r p; do
       if [ -L "$p" ]; then
-        printf 'l %s -> %s\n' "$p" "$(readlink "$p")"
+        t="$(readlink "$p")" || bad "readlink failed on $1/$p"
+        [ -n "$t" ] || bad "readlink printed no target for $1/$p"
+        out+="l $p -> $t"$'\n'
       elif [ -f "$p" ]; then
-        h="$(sha256sum < "$p")" || exit 1
-        printf 'f %s %s %s\n' "$(stat -c %a "$p")" "$p" "${h%% *}"
+        h="$(sha256sum < "$p")" || bad "sha256sum failed on $1/$p"
+        h="${h%% *}"
+        [[ "$h" =~ ^[0-9a-f]{64}$ ]] || bad "sha256sum printed no digest for $1/$p"
+        m="$(stat -c %a "$p")" || bad "stat failed on $1/$p"
+        [[ "$m" =~ ^[0-7]+$ ]] || bad "stat printed no mode for $1/$p"
+        out+="f $m $p $h"$'\n'
       elif [ -d "$p" ]; then
-        printf 'd %s %s\n' "$(stat -c %a "$p")" "$p"
+        m="$(stat -c %a "$p")" || bad "stat failed on $1/$p"
+        [[ "$m" =~ ^[0-7]+$ ]] || bad "stat printed no mode for $1/$p"
+        out+="d $m $p"$'\n'
+      elif [ -e "$p" ]; then
+        out+="o $p"$'\n'
       else
-        printf 'o %s\n' "$p"
+        bad "$1/$p was listed by find and is gone"
       fi
-    done )
+    done <<< "$sorted"
+    printf '%s' "$out" )
 }
 
 # workload_context_bundle_runs CTX PORT STUB SECRET_FIXTURE [SLOW]: start the
@@ -2786,21 +2810,26 @@ workload_context_untouched() { [ -d "$1" ] && [ -z "$(ls -A "$1")" ]; }
 # workload_context_tree_same CTX DIR: CTX/DIR is what it was when the runs
 # listed it into CTX/DIR.before (workload_context_tree: every entry with its
 # type, mode and link target, every file's sha256), so nothing in it was
-# changed, added or removed. A listing that is missing or empty is false.
+# changed, added or removed. A listing that is missing or empty, on either
+# side, or that could not be made or read in full, is false.
 workload_context_tree_same() {
-  local now
+  local now before
   [ -s "$1/$2.before" ] || return 1
+  before="$(cat "$1/$2.before" 2>/dev/null)" || return 1
   now="$(workload_context_tree "$1/$2" 2>/dev/null)" || return 1
-  [ "$now" = "$(cat "$1/$2.before")" ]
+  [ -n "$before" ] && [ -n "$now" ] && [ "$now" = "$before" ]
 }
 
 # workload_context_outside_intact CTX DIR: the directory CTX/DIR, which is
 # under no home, is unchanged and gained no entry (workload_context_tree_same)
 # and holds nothing of what the stub served in the symbolic-link runs (the
-# label bundle-two, in any file below it).
+# label bundle-two, in any file below it). grep must answer 1, "read it all,
+# no match": a 2 (a file it could not read) is false, not "no match".
 workload_context_outside_intact() {
+  local rc=0
   workload_context_tree_same "$1" "$2" || return 1
-  ! grep -rqF bundle-two "$1/$2"
+  grep -rqF bundle-two "$1/$2" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ]
 }
 
 # The verdicts on the runs of workload_context_bundle_runs, one per check of

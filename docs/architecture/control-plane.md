@@ -1322,10 +1322,12 @@ the Composition README has the contract, the [2026-12-05 report](../reports/2026
 account of the run). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
 
-**How a Secret is copied, and where the copy rests.** The template writes no secret value and the
-`Workload` holds only a reference. The `secret` Object is rendered without `data`; its
-`spec.references[]` carries a `patchesFrom` on the Secret that `spec.hermes.secretRef` names in
-the XR's namespace (`fieldPath: data`, `toFieldPath: data`). provider-kubernetes reads that
+### How a Secret is copied, and where the copy rests
+
+The template writes no secret value and the `Workload` holds only a reference. The `secret`
+Object is rendered without `data`; its `spec.references[]` carries a `patchesFrom` on the Secret
+that `spec.hermes.secretRef` names in the XR's namespace (`fieldPath: data`,
+`toFieldPath: data`). provider-kubernetes reads that
 Secret on every reconcile and sets the manifest's `data` from it before it applies the Secret to
 the target cluster. It writes the result into the Object itself: once reconciled, the Object on
 the plane holds the copied values, base64, in its own `spec.forProvider.manifest.data` (seen on
@@ -1349,7 +1351,9 @@ the Composition README has the contract).
 **The hermes context bundle** (`spec.hermes.contextBundle`, optional; its status is on the
 [roadmap](../roadmap.md)). With the block set, the template renders one more Object,
 `<name>-context-secret`, which copies the Secret that `contextBundle.secretRef` names into the
-target namespace as `<name>-context`, by the mechanism above, and the Hermes Deployment gets one
+target namespace as `<name>-context`, by the mechanism above
+([How a Secret is copied, and where the copy rests](#how-a-secret-is-copied-and-where-the-copy-rests)),
+and the Hermes Deployment gets one
 init container, `context-bundle`, which fetches the agent's identity files over HTTPS with a
 bearer token before the agent starts. A hermes `Workload` without the block renders as before.
 The token has a Secret of its own because the agent container takes the env Secret with
@@ -1366,9 +1370,12 @@ directory is root-owned on a fresh volume and owned by `hermes` (uid 10000) afte
 boot, so root needs it to write into a used volume. `CHOWN`: it gives the files to 10000:10000,
 which the image's entrypoint does not do for them. The Deployment Object gets a `dependsOn` on
 the `context-secret` Object, which orders deletion, not creation: the Secret Object is removed
-after the Deployment. A successful fetch records the bundle URL in its marker, so a failed fetch
-keeps the files on the volume, and lets the agent start, only when they came from the same URL;
-after a change of `url` a failed first fetch keeps nothing and the pod waits.
+after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
+never the URL itself, so a failed fetch keeps the files on the volume, and lets the agent start,
+only when they came from the same URL; after a change of `url` a failed first fetch keeps
+nothing and the pod waits. What that means for a running agent (the agent is down while the pod
+waits, how long a failing start takes, what reverting `url` does) is under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
 
 The fetch rules, the timeouts and the init container's rights in full are in
 [The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)

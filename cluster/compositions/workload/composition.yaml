@@ -539,10 +539,22 @@ spec:
                       # both of those cases the container exits 1, deleting
                       # nothing, and the kubelet restarts it.
                       #
-                      # Time: every socket operation has a 10 s timeout and
-                      # every attempt a 30 s deadline by the clock, checked
-                      # between two reads of the body, so a slow server
-                      # cannot hold the pod in Init indefinitely.
+                      # Time: every socket operation has a 10 s timeout
+                      # (TIMEOUT in the script) and every attempt a 30 s
+                      # deadline by the clock (DEADLINE). The deadline bounds
+                      # the body only: it is checked between two reads of the
+                      # body, each of which waits at most TIMEOUT, so a slow
+                      # body ends an attempt after 30 to 40 s. Connecting, TLS
+                      # and the response headers are not under the deadline;
+                      # they are bounded per socket operation by TIMEOUT. (The
+                      # script's own comment in fetch_once says a dripping
+                      # server "cannot stretch an attempt much past DEADLINE":
+                      # read that as the body.) A failing start stops at the
+                      # first file that fails, after its three attempts 2 s
+                      # apart: with a slow body about a minute and a half,
+                      # two minutes at the outside (3 x 30 to 40 s plus 4 s),
+                      # before the container exits; the kubelet's restart
+                      # back-off comes on top of that.
                       #
                       # The files are fetched at pod start only: a changed
                       # bundle arrives at the next restart of the pod. Stock

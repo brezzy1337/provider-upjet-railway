@@ -353,10 +353,13 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    one line; the output is withheld if it holds a token value. The four runs that fail on a 404
    or a 302 take about 4 s each (three attempts, 2 s apart).
 
-   What was run: on 2026-12-15 a `verify` without the token variables (so its token-dependent
-   groups were SKIP lines) and without the opt-in ended with "all checks passed"; lines 1 to 14
-   and 16 passed and line 15 was its SKIP line. The deadline run of line 15 and its `drip` mode
-   in the stub have not been run yet.
+   What was run: on 2026-12-15, with the documented fake tokens and an unwrapped plane,
+   `VERIFY_SLOW_CONTEXT_BUNDLE=1 hack/native-cluster-from-files.sh KEYFILE RAILWAY_TOKENFILE
+   DIGITALOCEAN_TOKENFILE verify` ended with 441 PASS, 0 FAIL, 6 SKIP for the whole of `verify`.
+   Lines 1 to 16 passed, the deadline run of line 15 among them (`SOUL.md: failed: deadline (3
+   attempts)`, exit 1), which is also the one run of the stub's `drip` mode. The 441 includes
+   that opt-in line: a default run is 440 PASS, 0 FAIL, 7 SKIP, run the same day with the
+   tokens after the re-review's corrections to the harness (the opt-in run again 441 / 0 / 6).
 4. **openclaw preset.** 37 check lines (29 for `probe-openclaw`, 8 for `probe-openclaw-min`).
    Admission first, seven server-side dry runs of
    `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
@@ -819,8 +822,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    those six and for `probe-hostpath`, deleted in step 2: no Object or Release labelled with any of
    the seven composite names, none of the seven XRs, and none of their seven target namespaces
    (`workload-target`, `workload-hermes`, `workload-hermes-bundle`, `workload-openclaw`,
-   `workload-openclaw-min`, `workload-helm`, `workload-hostpath`; the plane's namespace controller runs, so they do go). The publish XRs
-   are not in this set: step 7
+   `workload-openclaw-min`, `workload-helm`, `workload-hostpath`; the plane's namespace controller
+   runs, so they do go). The publish XRs are not in this set: step 7
    deletes them (with the fallback above). No finalizer fallback here: this step is the proof that
    deletion cascades by itself. Only after a FAIL of that check does the probe finish the cleanup
    with the finalizer fallback, and then `workload-probe` is deleted with `--wait=false`. Deleting
@@ -911,12 +914,14 @@ That last part is the host's `python3` running the script as the user who runs `
 a stub on loopback: not the image's Python, not root in a container with `CHOWN` and
 `DAC_OVERRIDE` (the chown to uid 10000 runs only if `verify` itself is root, and a root process
 is what the link refusals are for), not a volume the agent has used, and not a real bundle
-server. Not exercised: a body over 1 MiB, the 30 s deadline unless `VERIFY_SLOW_CONTEXT_BUNDLE=1`
-is set (not run yet), a socket timeout, a missing or empty variable, the script's own refusal of
+server. Not exercised: the script as root (the harness runs it as an ordinary user, so the chown
+path and the two capabilities are unexercised), a body over 1 MiB, the socket timeout as
+distinct from the 30 s deadline (the deadline ran on 2026-12-15, and runs only with
+`VERIFY_SLOW_CONTEXT_BUNDLE=1`), a missing or empty variable, the script's own refusal of
 a URL with a query string or a fragment (admission refuses the query string; the script is not
-handed one), a rejected URL over a marker, a marker that is itself a symbolic link or has no
-`url-sha256:` line, a link planted as one of the three context files or as the marker, and
-whether Hermes reads the files. For the openclaw preset: the API
+handed one), a rejected URL over an existing marker, a marker that is itself a symbolic link or
+has no `url-sha256:` line, a link planted as one of the three `context/` files or as the marker,
+any run in a pod, and whether Hermes reads the files. For the openclaw preset: the API
 server refuses the seven malformed creates of step 4 (among them a `host` without
 `trustedProxies` and an empty `image`), the three updates that change, remove or add `host` on an
 existing Workload and the one that changes `trustedProxies`; the seven objects are rendered and

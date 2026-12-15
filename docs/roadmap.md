@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-14._
+_Last updated 2026-12-15._
 
 ## End goal
 
@@ -214,17 +214,23 @@ Decided 2026-11-26. In order:
        UI in a browser, the variant without `host`, memory over a long run.
    - `spec.hermes.contextBundle`, an optional block of the `hermes` preset: the pod fetches the
      agent's identity files at start from an HTTPS server, with a bearer token from a Secret of
-     its own. **Built on the branch `phase-3/hermes-context-bundle` and harness-proven only; not
-     merged, not deployed, and no pod has run its init container.** The harness plane has no
-     nodes, so the fetch script was run on the host against a local HTTPS stub; nothing was run
-     on a real cluster. The block adds one composed Object, which copies the token's Secret, and
-     one init container, `context-bundle`. The same branch corrects the docs on where a copied
-     Secret rests: the composed Object that copies it holds its values in its spec on the plane,
-     encrypted at rest and out of reach of the applier and the dashboard's read-only identity.
-     How to use it is under [The context bundle](platform/workload.md#the-context-bundle); the
-     mechanism is in [The Workload API](architecture/control-plane.md#the-workload-api); the run
-     and what was not run are in
-     [Session 4 of the 2026-12-14 report](reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle).
+     its own. **Built on the branch `phase-3/hermes-context-bundle`, PR #51 open, and
+     harness-proven only; not merged, not deployed, and no pod has run its init container.**
+     The five lenses reviewed it on 2026-12-14 (approve with notes). The fix round followed on
+     2026-12-15: the marker of a fetch is tied to the bundle URL, each download has a deadline,
+     and the harness runs the script for a change of URL and for the symbolic-link cases. The
+     harness plane has no nodes, so the fetch script was run on the host against a local HTTPS
+     stub; nothing was run on a real cluster. The block adds one composed Object, which copies
+     the token's Secret, and one init container, `context-bundle`. The same branch corrects the
+     docs on where a copied Secret rests: the composed Object that copies it holds its values
+     in its spec on the plane, encrypted at rest and out of reach of the applier and the
+     dashboard's read-only identity. How to use it is under
+     [The context bundle](platform/workload.md#the-context-bundle); the mechanism is in
+     [The Workload API](architecture/control-plane.md#the-workload-api); the first run and what
+     was not run are in
+     [Session 4 of the 2026-12-14 report](reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle),
+     the review, the fix round and its runs in the
+     [2026-12-15 report](reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51).
      Open: a pod run of the init container on a real cluster, then the merge and the deploy.
    - Optional later: a thin `HermesAgent` XRD that composes a `Workload` with `preset: hermes`, so
      both front doors exist on one implementation.
@@ -430,10 +436,10 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
     the volume holds `pki.sealed` and nothing under `pki/`, and the kubeconfig exported before
     the wrap still works. **A deployment older than `bf062314` must not be redeployed without
     unwrapping first** (one boot of the current image with `CONTROL_PLANE_PKI_UNWRAP=true`): an
-    older image refuses a wrapped state root. Deployment `6ee58059` (the
-    merge of PR #50) was the first restart of the wrapped plane on Railway and came up wrapped.
-    Not run on Railway: a rotation of the wrap key and the way back (both harness-proven), and
-    a restore from a copied `pki.sealed` (not run anywhere)
+    older image refuses a wrapped state root. Deployment `6ee58059` (the merge of PR #50) was
+    the first restart of the wrapped plane on Railway and came up wrapped. Not run on Railway:
+    a rotation of the wrap key and the way back (both harness-proven), and a restore from a
+    copied `pki.sealed` (not run anywhere)
     ([Session 3 of the 2026-12-14 report](reports/2026-12-14.md#session-3-2026-12-14-pr-49-merged-the-keys-wrapped-on-railway)).
     With the optional `CONTROL_PLANE_PKI_KEY` set, the volume holds the keys as one encrypted and
     authenticated file, `pki.sealed`; the first boot with the key wraps the existing keys in

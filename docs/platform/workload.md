@@ -255,6 +255,11 @@ The rules on the URL and the rule that the two Secrets differ are checked at adm
 checks at admission that the Secret holds the key: without it the init container is expected to
 wait in `CreateContainerConfigError` (expected Kubernetes behaviour, not run).
 
+The `url` is not a secret and must not carry one. It is in the `Workload` and in the pod
+template of the rendered Deployment, and its SHA-256 is written to the data volume after a
+fetch. A `url` that the rules refuse cannot pass admission; the init container's script checks
+the value again, and treats one it refuses as a failed fetch (below).
+
 **What happens at pod start.** The Deployment gets one init container, `context-bundle`, which
 runs before the agent on the same image. It requests `SOUL.md`, `soul.md`, `system_prompt.md`
 and `doctrine.md` under the URL, with the bearer token, and writes them to the data volume only
@@ -277,6 +282,19 @@ where the files on the volume came from:
   the init container fails and the kubelet restarts it until a fetch succeeds. The pod waits and
   the agent does not start meanwhile. After a change of `url`, the files of the earlier URL stay
   on the volume, and the agent is not started with them.
+
+Three consequences after a change of `url`, none of them run in a pod:
+
+- **The agent is down while the pod waits.** The Deployment's strategy is `Recreate`, so the
+  earlier pod is removed before the new one starts. While the new pod waits in `Init` after a
+  change of `url`, no old pod is still serving.
+- **A failing start can take about a minute and a half before the init container exits.** The
+  first file that fails gets three attempts, each with a deadline of 30 seconds, and the
+  remaining files are not requested. Kubernetes' restart back-off between two starts of the
+  init container comes on top. The figures are in the Composition README linked above.
+- **Reverting `url` to its previous value restores the kept-files behaviour.** As long as no
+  fetch from the new URL has succeeded, the files and the marker of the earlier URL are still
+  on the volume, so a failed fetch from that URL keeps them again and the agent starts.
 
 The init container logs each file's outcome by HTTP status or error class. It logs neither the
 token, the URL nor any file content.
@@ -303,11 +321,10 @@ the next fetch fails, the files are kept and the agent starts with them.
   its spec;
 - the Secret `<name>-context` in the target namespace, on the cluster.
 
-How the copy is made, how it rests and who can read the `Object` is under "How a Secret is
-copied, and where the copy rests" in
-[The Workload API](../architecture/control-plane.md#the-workload-api). The `Workload` itself
-holds only the Secret's name. In the pod, only the init container receives the token; the agent
-container does not name the context Secret.
+How the copy is made, how it rests and who can read the `Object` is under
+[How a Secret is copied, and where the copy rests](../architecture/control-plane.md#how-a-secret-is-copied-and-where-the-copy-rests)
+on the Architecture page. The `Workload` itself holds only the Secret's name. In the pod, only
+the init container receives the token; the agent container does not name the context Secret.
 
 **Security notes for the init container.** It runs as root with two capabilities, `CHOWN` and
 `DAC_OVERRIDE`; its security context and the reason for it are under "The hermes context
@@ -900,8 +917,9 @@ the Composition README has the contract.
   finalizer, so deleting it before the Workload hangs until the Workload is gone. If it is missing,
   the agent's pod waits in `CreateContainerConfigError` until it appears.
 - **The composed `Object` that copies a Secret holds that Secret's values**, in its spec on the
-  plane; how it rests and who can read it is under "How a Secret is copied, and where the copy
-  rests" in [The Workload API](../architecture/control-plane.md#the-workload-api).
+  plane; how it rests and who can read it is under
+  [How a Secret is copied, and where the copy rests](../architecture/control-plane.md#how-a-secret-is-copied-and-where-the-copy-rests)
+  on the Architecture page.
 - **An `openclaw` `host` needs `tlsSecretName` and `trustedProxies`, and is fixed at creation.**
   See "The rules for `host`" under [openclaw](#openclaw).
 - **`openclaw` needs a node with about 3 GiB of memory allocatable.** `s-1vcpu-2gb` is too small.

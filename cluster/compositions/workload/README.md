@@ -211,16 +211,16 @@ document of the XR's own type with no composition-resource-name annotation updat
 reference: the endpoint URL of
 `spec.publish` is the only value the template writes itself, and it is not a credential (it is
 already in `status.endpoint`). The `secret` Object's
-manifest is rendered without `data`; its `spec.references[]` carries `patchesFrom: {apiVersion: v1, kind: Secret,
-name: <spec.hermes.secretRef.name>, namespace: <XR namespace>, fieldPath: data}` with
-`toFieldPath: data`. provider-kubernetes (`internal/controller/namespaced/object/object.go`,
+manifest is rendered without `data`; its `spec.references[]` carries `patchesFrom: {apiVersion:
+v1, kind: Secret, name: <spec.hermes.secretRef.name>, namespace: <XR namespace>, fieldPath:
+data}` with `toFieldPath: data`. provider-kubernetes (`internal/controller/namespaced/object/object.go`,
 `resolveReferencies`) reads the referenced Secret from the control plane with its local client on
 every reconcile and sets `spec.forProvider.manifest.data` from it before applying the
 Secret to the target cluster, so a key change in the source Secret reaches the cluster on the next
 poll (between 2 and 4.5 minutes on the live run of 2026-12-05, and the pod is not restarted; see
-[What the live run showed](#what-the-live-run-showed)). Three consequences: the source Secret carries a finalizer
-(`kubernetes.crossplane.io/referred-by-object-<Object UID>`) while the Object exists, so deleting it
-before the Workload hangs until the Workload is gone;
+[What the live run showed](#what-the-live-run-showed)). Three consequences: the source Secret
+carries a finalizer (`kubernetes.crossplane.io/referred-by-object-<Object UID>`) while the Object
+exists, so deleting it before the Workload hangs until the Workload is gone;
 the Object on the plane holds the copied values once it has reconciled, because the provider
 writes them, base64, into the Object's own `spec.forProvider.manifest.data` (seen on the harness),
 so an Object that copies a Secret is to be treated as that Secret (see
@@ -285,9 +285,10 @@ The URL digest in the marker and the 30 second deadline were added after that ru
 round of PR #51, and were run on the harness on 2026-12-15, the deadline through the opt-in
 `VERIFY_SLOW_CONTEXT_BUNDLE=1`.
 
-**The URL.** `contextBundle.url` is the bundle's base URL, a plain field: it is not a secret, it
-is checked at admission and it is readable in the `Workload` and in the rendered Deployment. The
-schema's pattern (in the field table above) admits `https://` only, a host of lower-case DNS
+**The URL.** `contextBundle.url` is the bundle's base URL, a plain field, checked at admission.
+It is not a secret and must not carry one: it is readable in the `Workload` and in the pod
+template of the rendered Deployment, and its SHA-256 is in the marker on the data volume, which
+the agent can read. The schema's pattern (in the field table above) admits `https://` only, a host of lower-case DNS
 labels (an IPv4 address has the same shape), an optional port and an optional path, at most 2048
 characters in all; user info, a query string, a fragment and whitespace are refused (no `@`, `?`
 or `#` anywhere), and a trailing slash is allowed and ignored. The script checks the value again
@@ -307,8 +308,8 @@ container.
 like the env Secret (see "The Hermes Secret" above): `patchesFrom` at reconcile time, no data in
 the template, the token (base64) in the Object's `spec.forProvider.manifest.data` on the plane
 once it has reconciled, a finalizer on the source Secret while the Object exists, redacted from
-Object status by `--sanitize-secrets`. The Deployment gets a `dependsOn` on that Object and one init
-container, `context-bundle`. `status.objects` counts one more. The `hermes` container is
+Object status by `--sanitize-secrets`. The Deployment gets a `dependsOn` on that Object and one
+init container, `context-bundle`. `status.objects` counts one more. The `hermes` container is
 unchanged and does not name the context Secret.
 
 **The init container.** Same image as the agent, so there is no second pin; `command: [python3,
@@ -337,9 +338,13 @@ clock; only status 200 counts, a redirect is a failure (it is not followed, so t
 one host), and so is a body over 1 MiB. The deadline is checked between two reads of the body,
 each of which waits at most the 10 seconds, so a slow body cannot stretch an attempt past about
 40 seconds; an attempt past the deadline fails with the reason `deadline` in the file's failure
-line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. Until the
-response headers have arrived only the socket timeout applies, and the deadline is noticed at
-the first read of the body. Once a file has failed, the remaining ones are not requested. `SOUL.md` goes to
+line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. The deadline
+bounds the body only: connecting, TLS and the response headers are bounded by the 10 second
+socket timeout on each operation, not by the deadline, which is first noticed at the first read
+of the body. Once a file has failed, the remaining ones are not requested, so a failing start
+costs one file's three attempts: with a slow body about a minute and a half, two minutes at the
+outside (3 times 30 to 40 seconds, plus 2 pauses of 2 seconds), before the container exits. The
+kubelet's restart back-off comes on top of that. `SOUL.md` goes to
 `/opt/data/SOUL.md`, the other three to `/opt/data/context/`. `SOUL.md` and `soul.md` are two
 different files of the bundle by design: both names are served by the bundle, and they are
 written to different directories (`/opt/data/SOUL.md` and `/opt/data/context/soul.md`). Stock
@@ -354,7 +359,8 @@ destination and a rename, mode 0644, never through a symlink (a symlinked destin
 SHA-256 of the bundle URL as the script requests from it (surrounding whitespace and trailing
 slashes removed). Only the digest is written, never the URL. A failed download (a missing or
 empty variable, a URL that is not `https://`, a failed fetch) and a refused write replace no
-file. A failed write can leave a mixed set: the four renames and the marker's are five separate
+file. A `url` the script itself rejects is a failed fetch like any other, decided by the marker
+below; it cannot occur through admission, which refuses such a value first. A failed write can leave a mixed set: the four renames and the marker's are five separate
 steps, so a write that fails midway (a full volume) leaves the files renamed so far beside the
 older ones; the marker is renamed last, so it still describes the earlier fetch.
 
@@ -389,8 +395,12 @@ Secret is copied on provider-kubernetes's next poll (minutes) and does not resta
 for the env Secret: the new token is used at the next pod start. A changed `contextBundle.url`
 is different: it changes the Deployment's pod template, so the pod is replaced and the init
 container fetches from the new URL (expected Deployment behaviour, not run). If that first fetch
-fails, the marker records the old URL's digest, so nothing is kept and the pod waits in `Init`;
-the old pod is already gone (strategy `Recreate`). Revoking the token does not stop an agent
+fails, the marker records the old URL's digest, so nothing is kept and the pod waits in `Init`.
+The Deployment's strategy is `Recreate`, so the old pod is already gone and the agent is down
+for as long as the pod waits. To recover from a `url` that cannot be fetched, set `url` back to
+its previous value: the pod is replaced once more, the marker matches again, and the agent
+starts on a fresh fetch or, if that fails too, on the files kept (what the marker rule and a
+Deployment are expected to do; this recovery was not run as a whole). Revoking the token does not stop an agent
 that already has files from the same URL: the next fetch fails, the marker matches, and the
 agent starts on the files kept.
 
@@ -853,8 +863,9 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   own namespace, and that is where the `KubernetesCluster` Composition writes the per-cluster
   ProviderConfigs. A Workload in another namespace finds no ProviderConfig and stays `Synced=False`.
 - **The namespace is the tenancy boundary.** `create workloads` in a namespace is, in effect, read
-  of every Secret in it (`hermes.secretRef`, `hermes.contextBundle.secretRef` and `openclaw.secretRef` make provider-kubernetes copy
-  any Secret the provider can read in that namespace into the target cluster) and admin on every cluster whose
+  of every Secret in it (`hermes.secretRef`, `hermes.contextBundle.secretRef` and
+  `openclaw.secretRef` make provider-kubernetes copy any Secret the provider can read in that
+  namespace into the target cluster) and admin on every cluster whose
   ProviderConfigs live there (the Objects and Releases run with the cluster-admin kubeconfig). Keep
   Workload RBAC apart from view RBAC: a user who may only read Workloads must not be able to create
   them, and a namespace that holds a `KubernetesCluster` is for the operators of that cluster.
@@ -879,9 +890,10 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
   Object after the Deployment. Crossplane creates all composed resources in one pass, so an Object
   whose namespace does not exist yet fails its first apply and succeeds on a retry; readiness is
   eventual.
-- **Secret data stays out of Object status, not out of Object spec.** The supervisor runs provider-kubernetes with
-  `--sanitize-secrets` on this plane, so the `data` of a Secret an Object manages (the `-env`
-  Secret of a hermes or openclaw workload, the `-context` Secret of a context bundle) is redacted from `status.atProvider.manifest`. The
+- **Secret data stays out of Object status, not out of Object spec.** The supervisor runs
+  provider-kubernetes with `--sanitize-secrets` on this plane, so the `data` of a Secret an
+  Object manages (the `-env` Secret of a hermes or openclaw workload, the `-context` Secret of a
+  context bundle) is redacted from `status.atProvider.manifest`. The
   flag does not cover the spec: provider-kubernetes writes the copied values, base64, into the
   Object's `spec.forProvider.manifest.data` when it reconciles (seen on the harness), so reading
   such an Object reveals the copied Secret. Treat it as that Secret. It is encrypted at rest in
