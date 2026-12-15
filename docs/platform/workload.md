@@ -288,7 +288,8 @@ Three consequences after a change of `url`, none of them run in a pod:
 - **The agent is down while the pod waits.** The Deployment's strategy is `Recreate`, so the
   earlier pod is removed before the new one starts. While the new pod waits in `Init` after a
   change of `url`, no old pod is still serving.
-- **A failing start can take about a minute and a half before the init container exits.** The
+- **A failing start with a slow server can take about a minute and a half before the init
+  container exits** (a plain refusal such as a 404 fails within seconds). The
   first file that fails gets three attempts, each with a deadline of 30 seconds, and the
   remaining files are not requested. Kubernetes' restart back-off between two starts of the
   init container comes on top. The figures are in the Composition README linked above.
@@ -322,7 +323,7 @@ the next fetch fails, the files are kept and the agent starts with them.
 - the Secret `<name>-context` in the target namespace, on the cluster.
 
 How the copy is made, how it rests and who can read the `Object` is under
-[How a Secret is copied, and where the copy rests](../architecture/control-plane.md#how-a-secret-is-copied-and-where-the-copy-rests)
+[How a Secret is copied, and where the copy rests](../architecture/control-plane.md#the-workload-api)
 on the Architecture page. The `Workload` itself holds only the Secret's name. In the pod, only
 the init container receives the token; the agent container does not name the context Secret.
 
@@ -918,7 +919,7 @@ the Composition README has the contract.
   the agent's pod waits in `CreateContainerConfigError` until it appears.
 - **The composed `Object` that copies a Secret holds that Secret's values**, in its spec on the
   plane; how it rests and who can read it is under
-  [How a Secret is copied, and where the copy rests](../architecture/control-plane.md#how-a-secret-is-copied-and-where-the-copy-rests)
+  [How a Secret is copied, and where the copy rests](../architecture/control-plane.md#the-workload-api)
   on the Architecture page.
 - **An `openclaw` `host` needs `tlsSecretName` and `trustedProxies`, and is fixed at creation.**
   See "The rules for `host`" under [openclaw](#openclaw).

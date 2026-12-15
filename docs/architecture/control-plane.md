@@ -1322,9 +1322,7 @@ the Composition README has the contract, the [2026-12-05 report](../reports/2026
 account of the run). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
 
-### How a Secret is copied, and where the copy rests
-
-The template writes no secret value and the `Workload` holds only a reference. The `secret`
+**How a Secret is copied, and where the copy rests.** The template writes no secret value and the `Workload` holds only a reference. The `secret`
 Object is rendered without `data`; its `spec.references[]` carries a `patchesFrom` on the Secret
 that `spec.hermes.secretRef` names in the XR's namespace (`fieldPath: data`,
 `toFieldPath: data`). provider-kubernetes reads that
@@ -1352,7 +1350,7 @@ the Composition README has the contract).
 [roadmap](../roadmap.md)). With the block set, the template renders one more Object,
 `<name>-context-secret`, which copies the Secret that `contextBundle.secretRef` names into the
 target namespace as `<name>-context`, by the mechanism above
-([How a Secret is copied, and where the copy rests](#how-a-secret-is-copied-and-where-the-copy-rests)),
+([How a Secret is copied, and where the copy rests](#the-workload-api)),
 and the Hermes Deployment gets one
 init container, `context-bundle`, which fetches the agent's identity files over HTTPS with a
 bearer token before the agent starts. A hermes `Workload` without the block renders as before.
@@ -1383,7 +1381,9 @@ of the Composition README; the fields, an example and what a user sees are under
 [The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; the
 harness checks are under check 3, "With a context bundle", of
 [`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md), and the runs in
-[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle).
+[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)
+and, for the fix round, in the
+[2026-12-15 report](../reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51).
 
 **The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
 `6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on
