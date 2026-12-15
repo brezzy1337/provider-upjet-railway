@@ -16,7 +16,7 @@ verify` applies the same directory.
 
 | File               | What it is                                                                                                                                                                   |
 |--------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, twelve CEL rules on `spec`, two at the schema root, two on `spec.openclaw` and one on `spec.publish.railway.variableName` (seventeen in all). |
+| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, CEL rules on `spec`, at the schema root, on `spec.openclaw` and on `spec.publish.railway.variableName` (the file holds the literal rules). |
 | `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset, the publish block and the XR status), `ready` (function-auto-ready). |
 | `README.md`        | This file.                                                                                                                                                                   |
 
@@ -37,20 +37,20 @@ verify` applies the same directory.
 
 `spec.hermes`:
 
-| Field              | Type    | Required | Default                              | Meaning                                                                                                                                                                                                                   |
-|--------------------|---------|----------|--------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `image`            | string  | no       | `nousresearch/hermes-agent:v0.23.4`  | The agent image. The default is a pinned release (v0.23.5 was pushed on 2026-11-28, inside the 7-day cooldown); bumping it is a deliberate change here.                                                                   |
-| `replicas`         | integer | no       | `1`                                  | Fixed at 1 (`minimum: 1`, `maximum: 1`): the data volume is ReadWriteOnce.                                                                                                                                                 |
-| `volumeSize`       | string  | no       | `10Gi`                               | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity.                                                                                                                                                    |
-| `storageClassName` | string  | no       | unset                                | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS).                                                                                                                             |
-| `secretRef.name`   | string  | yes      |                                      | A Secret in the XR's namespace whose keys are Hermes environment variables: at least `API_SERVER_KEY` and one model key (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, ...), optionally channel tokens such as `TELEGRAM_BOT_TOKEN`. |
-| `contextBundle.url` | string | no (required inside `contextBundle`) | unset | Optional block. The bundle's base URL: an init container fetches the agent's identity files from `<url>/SOUL.md`, `<url>/soul.md`, `<url>/system_prompt.md` and `<url>/doctrine.md` before the agent starts. Not a secret. At most 2048 characters, pattern `^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$`: `https://`, a host written as `host` below, an optional port and path; no user info, query string, fragment or whitespace. See [The hermes context bundle](#the-hermes-context-bundle). |
-| `contextBundle.secretRef.name` | string | no (required inside `contextBundle`) | unset | A Secret in the XR's namespace whose key `HERMES_CONTEXT_BUNDLE_TOKEN` is the bundle's bearer token; only that key is used. Same pattern and length as `secretRef.name`, and a CEL rule refuses the same name as `secretRef.name`. |
-| `host`             | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear. A DNS-1123 subdomain of at most 253 characters (a bare host name: no scheme, user info, port, path or query), because the endpoint URL is built from it. |
-| `ingressClassName` | string  | no       | `nginx`                              | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                                         |
-| `tlsSecretName`    | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
-| `resources.cpu`    | string  | no       | `"2"`                                | CPU, as both request and limit. The default does not schedule on one `s-1vcpu-2gb` node (see [What the live run showed](#what-the-live-run-showed)).                                                                       |
-| `resources.memory` | string  | no       | `4Gi`                                | Memory, as both request and limit. Same remark.                                                                                                                                                                           |
+| Field                          | Type    | Required | Default                              | Meaning                                                                                                                                                                                                                   |
+|--------------------------------|---------|----------|--------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `image`                        | string  | no       | `nousresearch/hermes-agent:v0.23.4`  | The agent image. The default is a pinned release (v0.23.5 was pushed on 2026-11-28, inside the 7-day cooldown); bumping it is a deliberate change here.                                                                   |
+| `replicas`                     | integer | no       | `1`                                  | Fixed at 1 (`minimum: 1`, `maximum: 1`): the data volume is ReadWriteOnce.                                                                                                                                                 |
+| `volumeSize`                   | string  | no       | `10Gi`                               | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity.                                                                                                                                                    |
+| `storageClassName`             | string  | no       | unset                                | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS).                                                                                                                             |
+| `secretRef.name`               | string  | yes      |                                      | A Secret in the XR's namespace whose keys are Hermes environment variables: at least `API_SERVER_KEY` and one model key (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, ...), optionally channel tokens such as `TELEGRAM_BOT_TOKEN`. |
+| `contextBundle.url`            | string  | no       | unset                                | The block `contextBundle` is optional; inside it this field is required. The bundle's base URL: an init container fetches the agent's identity files from `<url>/SOUL.md`, `<url>/soul.md`, `<url>/system_prompt.md` and `<url>/doctrine.md` before the agent starts. Not a secret. At most 2048 characters, pattern `^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$`: `https://`, a host written as `host` below, an optional port and path; no user info, query string, fragment or whitespace. A change restarts the pod. See [The hermes context bundle](#the-hermes-context-bundle). |
+| `contextBundle.secretRef.name` | string  | no       | unset                                | Required inside `contextBundle`. A Secret in the XR's namespace whose key `HERMES_CONTEXT_BUNDLE_TOKEN` is the bundle's bearer token; only that key is used, but the Secret is copied whole, so it should hold only that key. Same pattern and length as `secretRef.name`, and a CEL rule refuses the same name as `secretRef.name`. |
+| `host`                         | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear. A DNS-1123 subdomain of at most 253 characters (a bare host name: no scheme, user info, port, path or query), because the endpoint URL is built from it. |
+| `ingressClassName`             | string  | no       | `nginx`                              | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                                         |
+| `tlsSecretName`                | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
+| `resources.cpu`                | string  | no       | `"2"`                                | CPU, as both request and limit. The default does not schedule on one `s-1vcpu-2gb` node (see [What the live run showed](#what-the-live-run-showed)).                                                                       |
+| `resources.memory`             | string  | no       | `4Gi`                                | Memory, as both request and limit. Same remark.                                                                                                                                                                           |
 
 `spec.openclaw` (there is no `replicas` field: the Deployment always has one replica):
 
@@ -93,7 +93,7 @@ verify` applies the same directory.
 | `targetRef.name` | string | yes      |                            | Name of a [`RailwayPublishTarget`](../railwaypublishtarget/README.md), the cluster-scoped, operator-owned object that holds the Railway service and environment IDs and lists the namespaces and variable names allowed to publish to them. A DNS-1123 subdomain. The Workload carries no Railway ID of its own. |
 | `variableName`   | string | no       | `<METADATA_NAME>_ENDPOINT` | Name of the variable. The default is `metadata.name` upper-cased with dashes replaced by underscores, plus `_ENDPOINT` (`hermes-dev` gives `HERMES_DEV_ENDPOINT`). Set or defaulted, the name must be listed in the target's `spec.variableNames`. Pattern `^[A-Z][A-Z0-9_]*(_ENDPOINT\|_URL)$`, at most 255 characters; a CEL rule refuses names starting with `RAILWAY_` and the database URLs (`DATABASE_URL`, `DATABASE_PUBLIC_URL`, `DATABASE_PRIVATE_URL`, `REDIS_URL`, `REDIS_PUBLIC_URL`, `REDIS_PRIVATE_URL`, `MONGO_URL`, `MONGO_PUBLIC_URL`, `MYSQL_URL`, `MYSQL_PUBLIC_URL`, `POSTGRES_URL`). |
 
-The twelve CEL rules on `spec` (copied by Crossplane into the generated CRD, evaluated after
+The CEL rules on `spec` (copied by Crossplane into the generated CRD, evaluated after
 defaulting), in words: `spec.hermes` is present if and only if `preset` is `hermes`; the same for
 `openclaw` (`(self.preset == 'openclaw') == has(self.openclaw)`, message `spec.openclaw is
 required when preset is openclaw and not allowed otherwise`), `helm` and `manifests`; every
@@ -120,21 +120,22 @@ unset`); and `spec.hermes.contextBundle.secretRef.name` differs from `spec.herme
 self.hermes.contextBundle.secretRef.name != self.hermes.secretRef.name`, message
 `spec.hermes.contextBundle.secretRef.name must differ from spec.hermes.secretRef.name (every key
 of the env Secret reaches the agent's environment, and the bundle token must reach only the init
-container); put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own`). Two rules sit on `spec.openclaw` and are transition rules (they read `oldSelf`, so they
-run on updates only, when the block exists before and after). `host` is the same as before, an
-absent `host` counting as empty (`(has(oldSelf.host) ? oldSelf.host : '') == (has(self.host) ?
-self.host : '')`, message `spec.openclaw.host cannot be changed after creation: the Control UI's
-allowed origin is written to the state volume on first boot only; recreate the Workload, or keep
-the host`). `trustedProxies` is the same as before, an absent list counting as the empty list
+container); put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own`). The rules on `spec.openclaw`
+are transition rules (they read `oldSelf`, so they run on updates only, when the block exists
+before and after). `host` is the same as before, an absent `host` counting as empty
+(`(has(oldSelf.host) ? oldSelf.host : '') == (has(self.host) ? self.host : '')`, message
+`spec.openclaw.host cannot be changed after creation: the Control UI's allowed origin is written
+to the state volume on first boot only; recreate the Workload, or keep the host`).
+`trustedProxies` is the same as before, an absent list counting as the empty list
 (`(has(oldSelf.trustedProxies) ? oldSelf.trustedProxies : []) == (has(self.trustedProxies) ?
 self.trustedProxies : [])`, message `spec.openclaw.trustedProxies cannot be changed after
 creation: the list is written to the state volume on first boot only; recreate the Workload, or
-keep the list`). One rule sits on `spec.publish.railway.variableName` (the reserved
-names). Two more rules sit at the schema root, the only place that can read `metadata.name`, and
-apply when `spec.publish` is set without `variableName`: `metadata.name` must then match
-`^[a-z]([-a-z0-9]*[a-z0-9])?$` (a name with a dot or a leading digit would derive an invalid
-variable name) and must not start with `railway-` (it would derive a reserved one). That is
-seventeen rules; the literal rules are in `xrd.yaml`.
+keep the list`). The rule on `spec.publish.railway.variableName` refuses the reserved names. The
+rules at the schema root, the only place that can read `metadata.name`, apply when `spec.publish`
+is set without `variableName`: `metadata.name` must then match `^[a-z]([-a-z0-9]*[a-z0-9])?$` (a
+name with a dot or a leading digit would derive an invalid variable name) and must not start with
+`railway-` (it would derive a reserved one). The literal rules, and so their number, are in
+`xrd.yaml`.
 
 `status`:
 
@@ -201,9 +202,10 @@ does not order). The Release's `metadata.name` is `spec.helm.releaseName` or the
 | `openclaw`  | `service`                 | `Object`  | `v1 Service <name>`, ClusterIP, port `gateway` 18789 to 18789, selecting the labels.                                                                                                                                                  | default (`SuccessfulCreate`)                                    |
 | `openclaw`  | `ingress`                 | `Object`  | Only when `host` is set: `networking.k8s.io/v1 Ingress <name>`, `ingressClassName`, one rule `host` -> service `<name>:18789`, path `/` Prefix; always `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` (`host` requires `tlsSecretName`); annotations `nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"` and `nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"`. | default (`SuccessfulCreate`)                                    |
 
-So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 to 7 (one more with `host`, one more with `contextBundle`), `openclaw` 6 or
-7; `status.objects` says which. A last document of the XR's own type with no composition-resource-name annotation
-updates the XR's status (function-go-templating v0.13.3 README, "Updating status").
+So `manifests` composes `1 + len(items)` resources, `helm` 1 or 2, `hermes` 5 to 7 (one more with
+`host`, one more with `contextBundle`), `openclaw` 6 or 7; `status.objects` says which. A last
+document of the XR's own type with no composition-resource-name annotation updates the XR's status
+(function-go-templating v0.13.3 README, "Updating status").
 
 **The Hermes Secret.** The template writes no secret value, and the `Workload` holds only a
 reference: the endpoint URL of
@@ -279,6 +281,9 @@ served over HTTPS with a bearer token. Theurgy is the first user. A hermes `Work
 block renders exactly as before. Written on 2026-12-11 from the image's source at tag v0.23.4;
 on 2026-12-14 the rendering and the script were run on the native harness (the script on the
 host, against a local HTTPS stub); no pod has run the init container, on the harness or live.
+The URL digest in the marker and the 30 second deadline were added after that run, in the fix
+round of PR #51, and were run on the harness on 2026-12-15, the deadline through the opt-in
+`VERIFY_SLOW_CONTEXT_BUNDLE=1`.
 
 **The URL.** `contextBundle.url` is the bundle's base URL, a plain field: it is not a secret, it
 is checked at admission and it is readable in the `Workload` and in the rendered Deployment. The
@@ -326,31 +331,68 @@ Both are allowed by Pod Security `baseline`. An image set through `spec.hermes.i
 `python3` and start as root for this to work.
 
 **What it fetches.** `GET <url>/<file>` with `Authorization: Bearer <token>` for `SOUL.md`,
-`soul.md`, `system_prompt.md` and `doctrine.md`. Per file: a 10 second timeout, up to 3 attempts
-2 seconds apart, only status 200 counts, a redirect is a failure (it is not followed, so the
-token goes to one host), and so is a body over 1 MiB. Once a file has failed, the remaining ones
-are not requested. `SOUL.md` goes to `/opt/data/SOUL.md`, the other three to
-`/opt/data/context/`. Stock Hermes reads only `SOUL.md`; the three files under `context/` are
-there for whatever else reads them.
+`soul.md`, `system_prompt.md` and `doctrine.md`. Per file: up to 3 attempts 2 seconds apart; a
+10 second timeout on each socket operation and a 30 second deadline on the whole attempt, by the
+clock; only status 200 counts, a redirect is a failure (it is not followed, so the token goes to
+one host), and so is a body over 1 MiB. The deadline is checked between two reads of the body,
+each of which waits at most the 10 seconds, so a slow body cannot stretch an attempt past about
+40 seconds; an attempt past the deadline fails with the reason `deadline` in the file's failure
+line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. Until the
+response headers have arrived only the socket timeout applies, and the deadline is noticed at
+the first read of the body. Once a file has failed, the remaining ones are not requested. `SOUL.md` goes to
+`/opt/data/SOUL.md`, the other three to `/opt/data/context/`. `SOUL.md` and `soul.md` are two
+different files of the bundle by design: both names are served by the bundle, and they are
+written to different directories (`/opt/data/SOUL.md` and `/opt/data/context/soul.md`). Stock
+Hermes reads only `SOUL.md`; the three files under `context/` are there for whatever else reads
+them.
 
-**The failure rule.** All or nothing: the four files are downloaded into memory first and
-written only when all four succeeded, each through a temporary file beside its destination and a
-rename, mode 0644, never through a symlink (a symlinked destination or `context` is refused).
-`context/` is created with mode 0755. Last comes the marker `context/.bundle-fetched`, holding a
-UTC timestamp. On any failure (a missing or empty variable, a URL that is not `https://`, a
-failed fetch, a refused or failed write) no file is replaced by the fetch. Then the marker
-decides: with it on the volume, the script says the files already there are kept and exits 0, so
-the agent starts with the bundle of an earlier boot; without it, this is a first boot with
-nothing to keep, the script exits 1 and the kubelet restarts the init container until a fetch
-succeeds. The four renames and the marker's are five separate steps, so a write that fails
-midway (a full volume) can leave a mixed set; the marker is renamed last.
+**The failure rule.** All or nothing for the download: the four files are downloaded into memory
+first and written only when all four succeeded, each through a temporary file beside its
+destination and a rename, mode 0644, never through a symlink (a symlinked destination or
+`context` is refused). `context/` is created with mode 0755. Last comes the marker
+`context/.bundle-fetched`, holding two lines: a UTC timestamp, and `url-sha256: <hex>`, the
+SHA-256 of the bundle URL as the script requests from it (surrounding whitespace and trailing
+slashes removed). Only the digest is written, never the URL. A failed download (a missing or
+empty variable, a URL that is not `https://`, a failed fetch) and a refused write replace no
+file. A failed write can leave a mixed set: the four renames and the marker's are five separate
+steps, so a write that fails midway (a full volume) leaves the files renamed so far beside the
+older ones; the marker is renamed last, so it still describes the earlier fetch.
+
+Then the marker decides, and nothing is deleted in any case:
+
+- **A marker that records the digest of the current URL.** The script prints `context-bundle:
+  fetch failed; the files already on the volume are kept` and exits 0, so the agent starts with
+  the files a previous fetch from the same URL wrote.
+- **No marker.** A first boot with nothing to keep: the script prints `context-bundle: first
+  fetch failed and there is nothing to keep`, exits 1, and the kubelet restarts the init
+  container until a fetch succeeds.
+- **A marker that records another digest or none, or that cannot be read safely.** The files
+  belong to another bundle URL: the script prints `context-bundle: fetch failed and the files on
+  the volume are from another bundle URL; nothing is kept`, exits 1 and leaves the files where
+  they are; the pod waits in `Init` until a fetch from the current URL succeeds. A marker
+  written before the digest existed (a timestamp alone) counts as recording none.
+
+The marker is read as carefully as the files are written: opened with `O_NOFOLLOW`, refused
+unless it is a regular file (and when `context` is a symlink), and only its first 4096 bytes
+are read. It guards against a stale bundle after a change of `url`, not against the agent: the
+agent owns `context/` and the marker file (the script gives both to uid 10000), so it can
+rewrite the marker.
+
+**Where a start on kept files shows.** Only in the init container's log: `kubectl logs <pod> -c
+context-bundle` in the target cluster shows the "kept" line above. The init container exited 0,
+so the pod runs and the `Workload` still reports Ready; nothing on the plane says the fetch
+failed (expected Kubernetes behaviour, not run).
 
 **When a change arrives.** The files are fetched at pod start only: a changed bundle reaches the
 agent at the pod's next restart (`kubectl rollout restart` on the target cluster). A changed
 Secret is copied on provider-kubernetes's next poll (minutes) and does not restart the pod, as
-for the env Secret. A changed `contextBundle.url` is different: it changes the Deployment's pod
-template, so the pod is replaced and the init container fetches from the new URL (expected
-Deployment behaviour, not run). A revoked token makes the next fetch fail, and the files on the volume stay.
+for the env Secret: the new token is used at the next pod start. A changed `contextBundle.url`
+is different: it changes the Deployment's pod template, so the pod is replaced and the init
+container fetches from the new URL (expected Deployment behaviour, not run). If that first fetch
+fails, the marker records the old URL's digest, so nothing is kept and the pod waits in `Init`;
+the old pod is already gone (strategy `Recreate`). Revoking the token does not stop an agent
+that already has files from the same URL: the next fetch fails, the marker matches, and the
+agent starts on the files kept.
 
 ### What the live run showed
 

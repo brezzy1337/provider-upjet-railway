@@ -187,10 +187,15 @@
 # stub that verify starts on 127.0.0.1:18099 (VERIFY_CONTEXT_BUNDLE_PORT;
 # hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate
 # made with openssl) and stops by its pid: a first fetch that writes the four
-# files and the marker, a 404 on a first boot, a wrong token over kept files,
-# a 302 that is not followed, an http:// URL (the script's own refusal, behind
-# the XRD's), a second fetch that replaces the
-# files, and no token value in any output. Nothing is pinned for that: without
+# files and the marker (a timestamp and the sha256 of the URL), a 404 on a
+# first boot, a wrong token over kept files, a 302 that is not followed, an
+# http:// URL (the script's own refusal, behind the XRD's), a failed fetch
+# from another URL over files it must not keep, a second fetch that replaces
+# the files, three symbolic links planted in its way (context, SOUL.md, a
+# temporary name) that must not take a write outside the home, and no token
+# value in any output. VERIFY_SLOW_CONTEXT_BUNDLE=1 adds a body that drips
+# past the script's 30 s deadline (about 100 s for its three attempts, so it
+# is opt-in and otherwise one SKIP line). Nothing is pinned for that: without
 # python3 or openssl on the host those runs are one SKIP line. The
 # openclaw preset must pass its admission cases, refuse a host or a
 # trustedProxies list changed after creation, and apply its seven objects
@@ -1943,12 +1948,35 @@ workload_publish_value() {
 # workload_publish_value_is NS NAME VALUE: publish Secret NAME holds VALUE.
 workload_publish_value_is() { [ "$(workload_publish_value "$1" "$2")" = "$3" ]; }
 
-# workload_jsonpath_is NS XR JSONPATH WANT: one field of a Workload, compared
-# exactly. A failed read is false, never an empty match.
-workload_jsonpath_is() {
+# workload_resource_jsonpath_is RESOURCE NS NAME JSONPATH WANT: one jsonpath
+# read of a namespaced object, compared exactly. A failed read is false, never
+# an empty match.
+workload_resource_jsonpath_is() {
   local got
-  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o "jsonpath=$3" 2>/dev/null)" || return 1
-  [ "$got" = "$4" ]
+  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$2" get "$1" "$3" -o "jsonpath=$4" 2>/dev/null)" || return 1
+  [ "$got" = "$5" ]
+}
+
+# workload_jsonpath_is NS XR JSONPATH WANT: one field of a Workload.
+workload_jsonpath_is() { workload_resource_jsonpath_is workloads.platform.railway.crossplane.io "$@"; }
+
+# workload_secret_keys NS NAME: the key names of a Secret's data, one per line
+# and sorted (a go-template over the map prints the names). No value is read.
+workload_secret_keys() {
+  "$BIN/kubectl" --kubeconfig "$KC" -n "$1" get secret "$2" \
+    -o 'go-template={{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null
+}
+
+# workload_secret_keys_match SRC_NS SRC DST_NS DST [WANT]: Secret DST holds the
+# keys of Secret SRC and no other: both lists read, the source's not empty,
+# the two equal. With WANT, the list must also be exactly WANT (the names
+# joined by one space). A failed read is false. Keys only, never a value.
+workload_secret_keys_match() {
+  local a b
+  a="$(workload_secret_keys "$1" "$2")" && [ -n "$a" ] || return 1
+  b="$(workload_secret_keys "$3" "$4")" || return 1
+  [ "$a" = "$b" ] || return 1
+  [ "$#" -lt 5 ] || [ "$(printf '%s' "$b" | tr '\n' ' ')" = "$5" ]
 }
 
 # workload_publish_status_is NS XR WANT: the whole publish verdict of a
@@ -2254,18 +2282,39 @@ workload_publish_probe() {
 # directory as their first argument.
 # ------------------------------------------------------------------------------
 
-# The path the stub serves the bundle under (the path of the fixture's URL)
-# and the four files the init container's script fetches, in its order.
-WORKLOAD_CONTEXT_PATH=/api/deploy/hermes-context-bundle
+# The path the stub serves the bundle under: the path of the fixture's URL,
+# which workload_context_bundle_probe derives from the url it reads there
+# (workload_context_path), so it is written in the fixture alone. And the four
+# files the init container's script fetches, in its order: the harness's own
+# list, which one check compares with the script's FILES tuple.
+WORKLOAD_CONTEXT_PATH=""
 WORKLOAD_CONTEXT_FILES="SOUL.md soul.md system_prompt.md doctrine.md"
+# What the runs append to the bundle's URL to get "another bundle URL": a path
+# the stub does not serve, so every request there answers 404.
+WORKLOAD_CONTEXT_MOVED=-moved
 
-# workload_context_deployment_is NS DEPLOYMENT JSONPATH WANT: one jsonpath
-# read of a Deployment, compared exactly. A failed read is false, never an
-# empty match.
-workload_context_deployment_is() {
-  local got
-  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get deployment "$2" -o "jsonpath=$3" 2>/dev/null)" || return 1
-  [ "$got" = "$4" ]
+# workload_context_path URL: print the path of an https:// URL without a
+# trailing slash (what the script requests under); false when it has none.
+workload_context_path() {
+  local rest="${1#https://}"
+  case "$rest" in */?*) ;; *) return 1 ;; esac
+  rest="/${rest#*/}"
+  printf '%s' "${rest%/}"
+}
+
+# workload_context_deployment_is NS DEPLOYMENT JSONPATH WANT: one field of a
+# Deployment.
+workload_context_deployment_is() { workload_resource_jsonpath_is deployment "$@"; }
+
+# workload_context_env_keys NS ENV_SECRET TARGET_NS COPY: the agent's env
+# Secret COPY holds the keys of ENV_SECRET and nothing else, and no key of it
+# names the bundle (keys only, workload_secret_keys_match).
+workload_context_env_keys() {
+  local b
+  workload_secret_keys_match "$1" "$2" "$3" "$4" || return 1
+  b="$(workload_secret_keys "$3" "$4")" || return 1
+  case "$b" in *HERMES_CONTEXT_BUNDLE*) return 1 ;; esac
+  return 0
 }
 
 # workload_context_object_is NS XR TARGET_NS SOURCE: the Object
@@ -2385,6 +2434,9 @@ workload_context_spec_scoped() {
 # What workload_context_object_encrypted read, for the caller's message after
 # a FAIL (check silences the helper): the first 24 bytes of the stored value,
 # unprintable bytes shown as '?', or nothing when the key could not be read.
+# The stated exception to "values are never printed": those bytes are where
+# the encryption header belongs, of a value that just failed the check, as the
+# "secrets are encrypted at rest" check prints them for its Secret.
 _workload_context_stored=""
 # workload_context_object_encrypted NS XR SECRET_FIXTURE: the Object
 # <XR>-context-secret, whose spec holds the token, is encrypted at rest. Its
@@ -2481,25 +2533,65 @@ workload_context_absent() {
   [ "$out" = "deployment ingress namespace pvc secret service " ]
 }
 
-# workload_context_bundle_runs CTX PORT STUB SECRET_FIXTURE: start the HTTPS
-# stub (STUB, hack/fixtures/workload/context-bundle-stub.py) on 127.0.0.1:PORT
-# and run the init container's script, CTX/context-bundle.py as extracted from
-# the rendered Deployment, six times against it with the host's python3. It
-# asserts nothing about the runs: each leaves CTX/<run>.out (stdout and
-# stderr), CTX/<run>.rc (exit status) and CTX/<run>.requests (what the stub
-# saw during it) for the checks to read once the stub is gone. Returns 1, with
-# the reason in CTX/setup.err, when the certificate, the stub or a home
-# directory could not be made, or the stub died on the way.
+# workload_context_tree DIR: print what DIR holds, for a before-and-after
+# comparison: one line per entry below it, sorted by path: a symbolic link
+# with its target (listed, never followed), a regular file with its mode and
+# sha256, a directory with its mode. Paths are relative to DIR, so two copies
+# of one tree print the same. False when DIR cannot be entered or a file
+# cannot be read. Only find options every find has (the one on this host has
+# no -printf), with stat and readlink for the rest.
+workload_context_tree() {
+  ( cd "$1" || exit 1
+    find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+      if [ -L "$p" ]; then
+        printf 'l %s -> %s\n' "$p" "$(readlink "$p")"
+      elif [ -f "$p" ]; then
+        h="$(sha256sum < "$p")" || exit 1
+        printf 'f %s %s %s\n' "$(stat -c %a "$p")" "$p" "${h%% *}"
+      elif [ -d "$p" ]; then
+        printf 'd %s %s\n' "$(stat -c %a "$p")" "$p"
+      else
+        printf 'o %s\n' "$p"
+      fi
+    done )
+}
+
+# workload_context_bundle_runs CTX PORT STUB SECRET_FIXTURE [SLOW]: start the
+# HTTPS stub (STUB, hack/fixtures/workload/context-bundle-stub.py) on
+# 127.0.0.1:PORT and run the init container's script, CTX/context-bundle.py as
+# extracted from the rendered Deployment, ten times against it with the host's
+# python3 (eleven when SLOW is 1). It asserts nothing about the runs: each
+# leaves CTX/<run>.out (stdout and stderr), CTX/<run>.rc (exit status) and
+# CTX/<run>.requests (what the stub saw during it) for the checks to read once
+# the stub is gone; CTX/url holds the bundle URL the runs used (not a secret)
+# and CTX/<dir>.before what workload_context_tree printed for <dir> before the
+# run that must leave it alone. Returns 1, with the reason in CTX/setup.err,
+# when the certificate, the stub or a home directory could not be made, or the
+# stub died on the way.
 #
-# The runs, in order (the three that fail cost about 4 s each: three attempts,
-# 2 s apart):
+# The runs, in order (the four that fail on a 404 or a 302 cost about 4 s
+# each: three attempts, 2 s apart). "outside-<x>" is a directory beside the
+# homes, never under one:
 #   run-a  the stub serves "bundle-one"; empty home-a (kept as home-a.after-a)
 #   run-b  system_prompt.md answers 404; empty home-b
 #   run-c  the stub serves "bundle-two", the script has the wrong token; home-a
 #          again (kept as home-a.after-c)
 #   run-d  every file answers 302 to a path that would answer 200; empty home-d
 #   run-e  the URL is http://; empty home-e
+#   run-f  the URL is another one (the bundle's with -moved appended, where the
+#          stub answers 404); home-f, a copy of home-a.after-a
 #   run-g  the stub serves "bundle-two"; home-a again
+#   run-h  the stub serves "bundle-two"; home-h, whose context is a symbolic
+#          link to outside-h, a copy of the context directory run-a wrote (so
+#          a marker of this very URL can be reached through the link)
+#   run-i  the stub serves "bundle-two"; home-i, a copy of home-a.after-a whose
+#          SOUL.md is a symbolic link to the file outside-i/target
+#   run-j  the stub serves "bundle-two"; home-j, empty but for
+#          .SOUL.md.bundle-tmp (the script's temporary name for SOUL.md), a
+#          symbolic link to the file outside-j/target
+#   run-s  SLOW only: the stub sends the headers of SOUL.md and then one byte
+#          every 2 s for 45 s, past the script's 30 s deadline; empty home-s.
+#          Three attempts, so about 100 s.
 #
 # The body is a subshell, so the stub's lifetime is this function's: the EXIT
 # trap stops it, by its own pid and nothing else, on every way out (a failed
@@ -2509,16 +2601,19 @@ workload_context_absent() {
 # the script inherit, and makes its files with umask 077.
 #
 # The tokens are fake, and still never an argument of a process: the one the
-# stub expects is the fixture's (SECRET_FIXTURE, read by sed into a file the
-# stub opens), the wrong one a literal written by a builtin, and the script
-# gets either as an environment variable read from its file by the shell.
+# stub expects is the fixture's (SECRET_FIXTURE, read by workload_context_token
+# and written by a builtin into a file the stub opens), the wrong one a
+# literal written by a builtin, and the script gets either as an environment
+# variable read from its file by the shell.
 # SSL_CERT_FILE makes the stub's self-signed certificate the only trust root
 # of the script's TLS verification, which stays on.
 workload_context_bundle_runs() (
-  ctx="$1"; port="$2"; stub="$3"; secret="$4"
+  ctx="$1"; port="$2"; stub="$3"; secret="$4"; slow="${5:-}"
   url="https://127.0.0.1:${port}${WORKLOAD_CONTEXT_PATH}"
   stub_pid=""
   fail() { printf '%s\n' "$*" > "$ctx/setup.err"; exit 1; }
+  # What a preparation step printed last (cp, ln, find: paths, never a value).
+  why() { tail -n 1 "$ctx/prep.err" 2>/dev/null | cut -c1-200; }
   stop_stub() {
     [ -n "$stub_pid" ] || return 0
     kill "$stub_pid" 2>/dev/null || true
@@ -2532,17 +2627,21 @@ workload_context_bundle_runs() (
     http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY SSL_CERT_DIR
   export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 
-  mkdir "$ctx/stub" "$ctx/home-a" "$ctx/home-b" "$ctx/home-d" "$ctx/home-e" \
+  [ -n "${WORKLOAD_CONTEXT_PATH}" ] || fail "the bundle's path is not set (workload_context_bundle_probe derives it from the fixture's url)"
+  mkdir "$ctx/stub" "$ctx/home-a" "$ctx/home-b" "$ctx/home-d" "$ctx/home-e" "$ctx/home-h" "$ctx/home-j" \
+    "$ctx/outside-i" "$ctx/outside-j" \
     || fail "could not make the stub's state directory and the script's home directories under ${ctx}"
-  sed -n 's/^  HERMES_CONTEXT_BUNDLE_TOKEN: //p' "$secret" | tr -d '\n' > "$ctx/stub/token"
-  [ -s "$ctx/stub/token" ] || fail "no '  HERMES_CONTEXT_BUNDLE_TOKEN: <value>' line in ${secret##*/}: its layout changed"
+  printf '%s' "$url" > "$ctx/url"
+  workload_context_token "$secret" || fail "no '  HERMES_CONTEXT_BUNDLE_TOKEN: <value>' line in ${secret##*/}: its layout changed"
+  printf '%s' "${_workload_context_tok}" > "$ctx/stub/token"
+  [ -s "$ctx/stub/token" ] || fail "the stub's token file could not be written under ${ctx}"
   printf '%s' probe-wrong-token > "$ctx/wrong.token"
   ! cmp -s "$ctx/stub/token" "$ctx/wrong.token" || fail "the token in ${secret##*/} is the harness's wrong-token value; change one of them"
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$ctx/stub.key" -out "$ctx/stub.crt" -days 2 \
     -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 >"$ctx/openssl.log" 2>&1 \
     || fail "openssl could not make the stub's self-signed certificate (req -x509 -addext needs OpenSSL 1.1.1 or later): $(tail -n 1 "$ctx/openssl.log" 2>/dev/null | cut -c1-200)"
 
-  python3 "$stub" "$ctx/stub" "$port" "$ctx/stub.crt" "$ctx/stub.key" >"$ctx/stub.log" 2>&1 &
+  python3 "$stub" "$ctx/stub" "$port" "$ctx/stub.crt" "$ctx/stub.key" "${WORKLOAD_CONTEXT_PATH}" >"$ctx/stub.log" 2>&1 &
   stub_pid=$!
   printf '%s\n' "$stub_pid" > "$ctx/stub.pid"
   i=0
@@ -2574,7 +2673,34 @@ workload_context_bundle_runs() (
   cp -Rp "$ctx/home-a" "$ctx/home-a.after-c" || fail "could not copy home-a after run-c"
   run run-d "$ctx/home-d" "$url" "$ctx/stub/token" "redirect bundle-one"
   run run-e "$ctx/home-e" "http://127.0.0.1:${port}${WORKLOAD_CONTEXT_PATH}" "$ctx/stub/token" "serve bundle-one"
+  # The URL changed: the files and the marker of run-a, a URL the stub does
+  # not serve (404, whatever the mode), the right token.
+  { cp -Rp "$ctx/home-a.after-a" "$ctx/home-f" && workload_context_tree "$ctx/home-f" > "$ctx/home-f.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-f (a copy of home-a after run-a): $(why)"
+  run run-f "$ctx/home-f" "${url}${WORKLOAD_CONTEXT_MOVED}" "$ctx/stub/token" "serve bundle-two"
   run run-g "$ctx/home-a" "$url" "$ctx/stub/token" "serve bundle-two"
+  # Symbolic links in the script's way, as an agent that owns the volume
+  # between two boots could leave them. The stub answers 200 to all three
+  # runs, so only the script stands between the download and the link. The
+  # links are absolute, and each outside directory is listed before its run.
+  { cp -Rp "$ctx/home-a.after-a/context" "$ctx/outside-h" && ln -s "$ctx/outside-h" "$ctx/home-h/context" \
+    && workload_context_tree "$ctx/outside-h" > "$ctx/outside-h.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-h (context a symbolic link to outside-h): $(why)"
+  run run-h "$ctx/home-h" "$url" "$ctx/stub/token" "serve bundle-two"
+  { cp -Rp "$ctx/home-a.after-a" "$ctx/home-i" && rm "$ctx/home-i/SOUL.md" \
+    && printf '%s\n' "outside-i target" > "$ctx/outside-i/target" && ln -s "$ctx/outside-i/target" "$ctx/home-i/SOUL.md" \
+    && workload_context_tree "$ctx/outside-i" > "$ctx/outside-i.before" \
+    && workload_context_tree "$ctx/home-i" > "$ctx/home-i.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-i (SOUL.md a symbolic link to outside-i/target): $(why)"
+  run run-i "$ctx/home-i" "$url" "$ctx/stub/token" "serve bundle-two"
+  { printf '%s\n' "outside-j target" > "$ctx/outside-j/target" && ln -s "$ctx/outside-j/target" "$ctx/home-j/.SOUL.md.bundle-tmp" \
+    && workload_context_tree "$ctx/outside-j" > "$ctx/outside-j.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-j (.SOUL.md.bundle-tmp a symbolic link to outside-j/target): $(why)"
+  run run-j "$ctx/home-j" "$url" "$ctx/stub/token" "serve bundle-two"
+  if [ "$slow" = 1 ]; then
+    mkdir "$ctx/home-s" || fail "could not make home-s under ${ctx}"
+    run run-s "$ctx/home-s" "$url" "$ctx/stub/token" "drip bundle-one"
+  fi
 
   # A stub that died on the way would make "no request seen" trivially true.
   kill -0 "$stub_pid" 2>/dev/null || fail "the stub died during the runs: $(tail -n 1 "$ctx/stub.log" 2>/dev/null | cut -c1-200)"
@@ -2588,30 +2714,68 @@ workload_context_exit() {
   [ "$(cat "$1/$2.rc" 2>/dev/null)" = "$3" ] && [ "$(tail -n 1 "$1/$2.out" 2>/dev/null)" = "context-bundle: $4" ]
 }
 
-# workload_context_requests CTX RUN ENTRY...: the stub's log of RUN holds
-# exactly the ENTRYs, in order, and nothing else. An ENTRY is "<file>
-# auth=<ok|bad|none> <status>" for a GET of that bundle file; with no ENTRY
-# the log must be there and empty.
-workload_context_requests() {
-  local ctx="$1" run="$2" want="" e
-  shift 2
-  for e in "$@"; do want="${want}GET ${WORKLOAD_CONTEXT_PATH}/${e}"$'\n'; done
+# workload_context_requests_at CTX RUN PATH ENTRY...: the stub's log of RUN
+# holds exactly the ENTRYs, in order, and nothing else. An ENTRY is "<file>
+# auth=<ok|bad|none> <status>" for a GET of PATH/<file>; with no ENTRY the log
+# must be there and empty.
+workload_context_requests_at() {
+  local ctx="$1" run="$2" path="$3" want="" e
+  shift 3
+  for e in "$@"; do want="${want}GET ${path}/${e}"$'\n'; done
   [ -f "$ctx/$run.requests" ] && [ "$(cat "$ctx/$run.requests")" = "${want%$'\n'}" ]
 }
 
-# workload_context_written HOME LABEL: HOME is what one successful run leaves:
-# SOUL.md, and soul.md, system_prompt.md and doctrine.md under context/, each
-# a regular file of mode 644 holding the line the stub serves for LABEL; the
-# marker context/.bundle-fetched, not empty, mode 644; and nothing else under
-# HOME (six entries with the directory), so no .bundle-tmp file either.
+# workload_context_requests CTX RUN ENTRY...: the same for the bundle's own
+# path, where every run but run-f asks.
+workload_context_requests() {
+  local ctx="$1" run="$2"
+  shift 2
+  workload_context_requests_at "$ctx" "$run" "${WORKLOAD_CONTEXT_PATH}" "$@"
+}
+
+# workload_context_requests_all CTX RUN: the stub answered 200 to all four
+# files of RUN, once each, in the script's order, each with the bearer token.
+workload_context_requests_all() {
+  workload_context_requests "$1" "$2" "SOUL.md auth=ok 200" "soul.md auth=ok 200" "system_prompt.md auth=ok 200" "doctrine.md auth=ok 200"
+}
+
+# workload_context_url_digest URL: print the sha256 of URL as the script
+# records it in the marker (64 lower-case hex over the URL's bytes, fed to
+# sha256sum on stdin from a builtin). False when no such digest comes back.
+workload_context_url_digest() {
+  local d
+  d="$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)" || return 1
+  [[ "$d" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$d"
+}
+
+# workload_context_marker HOME URL: the marker HOME/context/.bundle-fetched is
+# a regular file of mode 644 with exactly two lines and nothing else (98
+# bytes): a UTC timestamp as %Y-%m-%dT%H:%M:%SZ, then "url-sha256: " and the
+# digest of URL, computed here (workload_context_url_digest).
+workload_context_marker() {
+  local f="$1/context/.bundle-fetched" want l1="" l2=""
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
+  want="$(workload_context_url_digest "$2")" || return 1
+  [ "$(wc -l < "$f")" -eq 2 ] && [ "$(wc -c < "$f")" -eq 98 ] || return 1
+  { IFS= read -r l1 && IFS= read -r l2; } < "$f" || return 1
+  [[ "$l1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  [ "$l2" = "url-sha256: ${want}" ]
+}
+
+# workload_context_written HOME LABEL URL: HOME is what one successful run
+# from URL leaves: SOUL.md, and soul.md, system_prompt.md and doctrine.md
+# under context/, each a regular file of mode 644 holding the line the stub
+# serves for LABEL; the marker as workload_context_marker says; and nothing
+# else under HOME (six entries with the directory), so no .bundle-tmp name
+# either.
 workload_context_written() {
   local home="$1" label="$2" n f
   for n in ${WORKLOAD_CONTEXT_FILES}; do
     f="$home/context/$n"; [ "$n" != SOUL.md ] || f="$home/SOUL.md"
     [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f")" = "$label $n" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
   done
-  f="$home/context/.bundle-fetched"
-  [ -s "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
+  workload_context_marker "$home" "$3" || return 1
   [ -z "$(find "$home" -name '*.bundle-tmp')" ] || return 1
   [ "$(find "$home" -mindepth 1 | wc -l)" -eq 6 ]
 }
@@ -2619,17 +2783,40 @@ workload_context_written() {
 # workload_context_untouched HOME: the script wrote nothing at all into HOME.
 workload_context_untouched() { [ -d "$1" ] && [ -z "$(ls -A "$1")" ]; }
 
-# The seven verdicts on the runs of workload_context_bundle_runs, one per
-# check of workload_context_bundle_probe; CTX is their only argument.
+# workload_context_tree_same CTX DIR: CTX/DIR is what it was when the runs
+# listed it into CTX/DIR.before (workload_context_tree: every entry with its
+# type, mode and link target, every file's sha256), so nothing in it was
+# changed, added or removed. A listing that is missing or empty is false.
+workload_context_tree_same() {
+  local now
+  [ -s "$1/$2.before" ] || return 1
+  now="$(workload_context_tree "$1/$2" 2>/dev/null)" || return 1
+  [ "$now" = "$(cat "$1/$2.before")" ]
+}
+
+# workload_context_outside_intact CTX DIR: the directory CTX/DIR, which is
+# under no home, is unchanged and gained no entry (workload_context_tree_same)
+# and holds nothing of what the stub served in the symbolic-link runs (the
+# label bundle-two, in any file below it).
+workload_context_outside_intact() {
+  workload_context_tree_same "$1" "$2" || return 1
+  ! grep -rqF bundle-two "$1/$2"
+}
+
+# The verdicts on the runs of workload_context_bundle_runs, one per check of
+# workload_context_bundle_probe; CTX is their only argument. The URL the runs
+# used is read from CTX/url.
 
 # run-a: exit 0, four files fetched at the first attempt, written as
-# workload_context_written says, and the stub saw the four paths once each, in
-# the script's order, each with the expected bearer header.
+# workload_context_written says (the marker's two lines and its digest of the
+# run's URL included), and the stub saw the four paths once each, in the
+# script's order, each with the expected bearer header.
 workload_context_first_fetch() {
   workload_context_exit "$1" run-a 0 "fetched and wrote 4 files" || return 1
   [ "$(grep -cE '^context-bundle: [A-Za-z_.]+: HTTP 200, [0-9]+ bytes \(attempt 1 of 3\)$' "$1/run-a.out")" = 4 ] || return 1
-  workload_context_written "$1/home-a.after-a" bundle-one || return 1
-  workload_context_requests "$1" run-a "SOUL.md auth=ok 200" "soul.md auth=ok 200" "system_prompt.md auth=ok 200" "doctrine.md auth=ok 200"
+  [ -s "$1/url" ] || return 1
+  workload_context_written "$1/home-a.after-a" bundle-one "$(cat "$1/url")" || return 1
+  workload_context_requests_all "$1" run-a
 }
 
 # run-b: the third file answered 404 three times, the fourth was not asked
@@ -2644,15 +2831,31 @@ workload_context_first_failure() {
 }
 
 # run-c: the stub refused the wrong token (404) three times on the first file;
-# the home of run-a has the marker, so exit 0, and every file in it, the
-# marker included, is byte for byte what run-a left (still "bundle-one",
-# though the stub would have served "bundle-two" to the right token).
+# the home of run-a has the marker and the marker records this same URL, so
+# exit 0, and every file in it, the marker included, is byte for byte what
+# run-a left (still "bundle-one", though the stub would have served
+# "bundle-two" to the right token).
 workload_context_kept() {
   workload_context_exit "$1" run-c 0 "fetch failed; the files already on the volume are kept" || return 1
   grep -qxF "context-bundle: SOUL.md: failed: HTTP 404 (3 attempts)" "$1/run-c.out" || return 1
   diff -r "$1/home-a.after-a" "$1/home-a.after-c" >/dev/null 2>&1 || return 1
-  workload_context_written "$1/home-a.after-c" bundle-one || return 1
+  workload_context_written "$1/home-a.after-c" bundle-one "$(cat "$1/url" 2>/dev/null)" || return 1
   workload_context_requests "$1" run-c "SOUL.md auth=bad 404" "SOUL.md auth=bad 404" "SOUL.md auth=bad 404"
+}
+
+# run-f: the same files and marker, but the URL is another one and the fetch
+# from it fails (404 three times on the first file, with the right token): the
+# marker's digest is not this URL's, so the files are not kept as this
+# bundle's (the one line, exit 1), and nothing is deleted or changed: home-f
+# is entry for entry and hash for hash what it was, still the four files of
+# "bundle-one" and the marker of the first URL.
+workload_context_url_changed() {
+  local p="${WORKLOAD_CONTEXT_PATH}${WORKLOAD_CONTEXT_MOVED}"
+  workload_context_exit "$1" run-f 1 "fetch failed and the files on the volume are from another bundle URL; nothing is kept" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: HTTP 404 (3 attempts)" "$1/run-f.out" || return 1
+  workload_context_tree_same "$1" home-f || return 1
+  workload_context_written "$1/home-f" bundle-one "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_at "$1" run-f "$p" "SOUL.md auth=ok 404" "SOUL.md auth=ok 404" "SOUL.md auth=ok 404"
 }
 
 # run-d: three 302 answers, none followed: the log is those three requests and
@@ -2680,18 +2883,84 @@ workload_context_http() {
 # holds "bundle-two" in all four files, a marker, and nothing else.
 workload_context_replaced() {
   workload_context_exit "$1" run-g 0 "fetched and wrote 4 files" || return 1
-  workload_context_written "$1/home-a" bundle-two || return 1
-  workload_context_requests "$1" run-g "SOUL.md auth=ok 200" "soul.md auth=ok 200" "system_prompt.md auth=ok 200" "doctrine.md auth=ok 200"
+  workload_context_written "$1/home-a" bundle-two "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_all "$1" run-g
 }
 
-# All six runs printed something, and neither token value (the one the stub
-# expects, the wrong one of run-c) is in any of it. The values are grep's
-# pattern files, never an argument; an empty pattern file would match nothing
-# and pass, so both must hold a value.
+# The three symbolic-link runs. In each the stub answered 200 to all four
+# files (asserted from its log), so the download succeeded and the script
+# alone decided what was written. What each must show is what the script
+# defines for it, read from the script, and in every case that the directory
+# outside the home is untouched (workload_context_outside_intact).
+
+# run-h: context is a symbolic link to a directory outside the home that
+# holds a marker of this very URL. The script refuses to write ("context is a
+# symbolic link"), does not read the marker through the link either, and so
+# keeps nothing: the "another bundle URL" line, exit 1. The home still holds
+# the link and nothing else.
+workload_context_link_context() {
+  workload_context_exit "$1" run-h 1 "fetch failed and the files on the volume are from another bundle URL; nothing is kept" || return 1
+  grep -qxF "context-bundle: refused to write: context is a symbolic link" "$1/run-h.out" || return 1
+  workload_context_outside_intact "$1" outside-h || return 1
+  [ -L "$1/home-h/context" ] && [ "$(find "$1/home-h" -mindepth 1 | wc -l)" -eq 1 ] || return 1
+  workload_context_requests_all "$1" run-h
+}
+
+# run-i: SOUL.md is a symbolic link to a file outside the home, on a volume
+# that otherwise holds the files and the marker of run-a. The script refuses
+# to write ("SOUL.md is a symbolic link"); the marker is a regular file that
+# records this URL, so it then takes the kept-files exit (0). Nothing in the
+# home changed either: the link is still a link, the three context files and
+# the marker are what run-a left.
+workload_context_link_file() {
+  workload_context_exit "$1" run-i 0 "fetch failed; the files already on the volume are kept" || return 1
+  grep -qxF "context-bundle: refused to write: SOUL.md is a symbolic link" "$1/run-i.out" || return 1
+  workload_context_outside_intact "$1" outside-i || return 1
+  [ -L "$1/home-i/SOUL.md" ] && workload_context_tree_same "$1" home-i || return 1
+  workload_context_requests_all "$1" run-i
+}
+
+# run-j: the script's temporary name for SOUL.md is a symbolic link to a file
+# outside the home. By design the script unlinks whatever has that name and
+# creates its own file there (O_EXCL and O_NOFOLLOW), so the run succeeds:
+# exit 0, the four files and the marker as after any fetch, the planted name
+# gone, and the file the link pointed at untouched.
+workload_context_link_tmp() {
+  workload_context_exit "$1" run-j 0 "fetched and wrote 4 files" || return 1
+  workload_context_outside_intact "$1" outside-j || return 1
+  workload_context_written "$1/home-j" bundle-two "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_all "$1" run-j
+}
+
+# run-s (VERIFY_SLOW_CONTEXT_BUNDLE=1 only): the stub answered 200 and then
+# dripped the body past the script's 30 s deadline, three times; the script
+# gave each attempt up by the clock, wrote nothing, exit 1.
+workload_context_deadline() {
+  workload_context_exit "$1" run-s 1 "first fetch failed and there is nothing to keep" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: deadline (3 attempts)" "$1/run-s.out" || return 1
+  workload_context_untouched "$1/home-s" || return 1
+  workload_context_requests "$1" run-s "SOUL.md auth=ok 200" "SOUL.md auth=ok 200" "SOUL.md auth=ok 200"
+}
+
+# workload_context_files_listed SCRIPT: the FILES tuple of the extracted
+# script names exactly the harness's four files (WORKLOAD_CONTEXT_FILES), in
+# the same order, so the list the verdicts are written against cannot drift
+# from the one the script fetches. A script without one such line is false.
+workload_context_files_listed() {
+  local got
+  got="$(sed -n 's/^FILES = (\(.*\))$/\1/p' "$1" | tr -d '",')" || return 1
+  [ -n "$got" ] && [ "$got" = "${WORKLOAD_CONTEXT_FILES}" ]
+}
+
+# Every run printed something, and neither token value (the one the stub
+# expects, the wrong one of run-c) is in any of it; run-s is read when it was
+# made. The values are grep's pattern files, never an argument; an empty
+# pattern file would match nothing and pass, so both must hold a value.
 workload_context_no_token() {
-  local r
+  local r runs="run-a run-b run-c run-d run-e run-f run-g run-h run-i run-j"
   [ -s "$1/stub/token" ] && [ -s "$1/wrong.token" ] || return 1
-  for r in run-a run-b run-c run-d run-e run-g; do
+  [ ! -e "$1/run-s.rc" ] || runs="$runs run-s"
+  for r in $runs; do
     [ -s "$1/$r.out" ] || return 1
     ! grep -qF -f "$1/stub/token" "$1/$r.out" || return 1
     ! grep -qF -f "$1/wrong.token" "$1/$r.out" || return 1
@@ -2767,8 +3036,7 @@ workload_context_show() {
 workload_context_bundle_probe() {
   local hb_ctx="${xr_hb}-context" hb_env="${xr_hb}-env" port="${VERIFY_CONTEXT_BUNDLE_PORT}"
   local wl="$fx/workload-hermes-bundle.yaml" src="$fx/secret-hermes-context.yaml" stub="$fx/context-bundle-stub.py"
-  local keys='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
-  local ctx="" missing="" what hb_url
+  local ctx="" missing="" what hb_url slow="" n_runs=10
 
   # The fixture's url, the value the init container's environment is compared
   # with: a fake URL, not a secret, read here so it is written in the fixture
@@ -2781,6 +3049,12 @@ workload_context_bundle_probe() {
   esac
   if [ -z "$hb_url" ]; then
     printf 'FAIL  the context-bundle checks could not start: %s does not have exactly one "      url: https://..." line under contextBundle (its layout changed)\n' "${wl##*/}"; fails=$((fails+1))
+    return 0
+  fi
+  # The stub serves the bundle under the path of that URL, on loopback.
+  WORKLOAD_CONTEXT_PATH="$(workload_context_path "$hb_url")" || WORKLOAD_CONTEXT_PATH=""
+  if [ -z "${WORKLOAD_CONTEXT_PATH}" ]; then
+    printf 'FAIL  the context-bundle checks could not start: the url in %s has no path for the local stub to serve the bundle under (give it one, as in https://host/path)\n' "${wl##*/}"; fails=$((fails+1))
     return 0
   fi
 
@@ -2818,12 +3092,7 @@ workload_context_bundle_probe() {
   # must hold exactly the fixture's one key (the URL is no key of the Secret
   # any more). No value is read.
   check "Secret ${ctx_secret} was copied into ${ns_hb} as ${hb_ctx} by provider-kubernetes references (exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN, as in the source; the value never printed)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ] || exit 1
-      [ "$b" = "HERMES_CONTEXT_BUNDLE_TOKEN" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$ctx_secret" "$ns_hb" "$hb_ctx" "$keys"
+    wait_until 120 workload_secret_keys_match "$ns" "$ctx_secret" "$ns_hb" "$hb_ctx" HERMES_CONTEXT_BUNDLE_TOKEN
   # After the copy on purpose: by now provider-kubernetes has reconciled the
   # Object, and reconciling is what writes the copied data into the Object's
   # own spec; the key list is read off an Object the copy went through, not
@@ -2834,12 +3103,7 @@ workload_context_bundle_probe() {
   # hermes-probe-env and nothing more, so the bundle's token key did not ride
   # along (nor any other HERMES_CONTEXT_BUNDLE key).
   check "Secret ${hb_env} in ${ns_hb} holds the keys of ${env_secret} and nothing else (no HERMES_CONTEXT_BUNDLE key is in the agent's env Secret)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ] || exit 1
-      ! printf "%s\n" "$b" | grep -q HERMES_CONTEXT_BUNDLE' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$env_secret" "$ns_hb" "$hb_env" "$keys"
+    wait_until 120 workload_context_env_keys "$ns" "$env_secret" "$ns_hb" "$hb_env"
   check "the Deployment Object of ${xr_hb} depends on ${xr_hb}-context-secret (the Deployment is not applied before the Secret its init container reads)" \
     wait_until 60 workload_context_deployment_waits "$ns" "$xr_hb"
   # Rendered fields only: the init container has not run here (no Pod does).
@@ -2906,7 +3170,7 @@ workload_context_bundle_probe() {
     workload_context_absent "$ns" "$xr_h" "$ns_h"
 
   # The script itself.
-  what="the context-bundle init container's script run with the host's python3 against a local HTTPS stub on 127.0.0.1:${port}: a first fetch that writes the four files and the marker, a 404 on a first boot, a wrong token over kept files, a 302 that is not followed, an http:// URL refused before any request, a second fetch that replaces the files, and no token value in any output"
+  what="the context-bundle init container's script run with the host's python3 against a local HTTPS stub on 127.0.0.1:${port}: its FILES list, a first fetch that writes the four files and the marker, a 404 on a first boot, a wrong token over kept files, a 302 that is not followed, an http:// URL refused before any request, a changed URL over files that are not kept, a second fetch that replaces the files, three symbolic links that take no write outside the home, and no token value in any output"
   command -v python3 >/dev/null 2>&1 || missing="python3 is"
   if ! command -v openssl >/dev/null 2>&1; then
     if [ -n "$missing" ]; then missing="python3 and openssl are"; else missing="openssl is"; fi
@@ -2928,8 +3192,14 @@ workload_context_bundle_probe() {
       "$1" --kubeconfig "$2" -n "$3" get deployment "$4" -o "jsonpath={.spec.template.spec.initContainers[0].command[2]}" > "$5" || exit 1
       [ "$(tail -n 1 "$5")" = "sys.exit(main())" ]' \
     _ "$BIN/kubectl" "$KC" "$ns_hb" "$xr_hb" "$ctx/context-bundle.py" || { rm -rf "$ctx"; return 0; }
-  check "a local HTTPS stub of the bundle starts on 127.0.0.1:${port} (hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate for IP 127.0.0.1 made with openssl), the extracted script is run against it six times with the host's python3, and the stub is alive until the last run" \
-    workload_context_bundle_runs "$ctx" "$port" "$stub" "$src"
+  # The verdicts below are written against the harness's own list of the four
+  # names; this keeps it equal to the script's.
+  check "the context-bundle script's FILES tuple names exactly SOUL.md, soul.md, system_prompt.md and doctrine.md, in that order (the harness's own list of the four files, so the two cannot drift)" \
+    workload_context_files_listed "$ctx/context-bundle.py"
+  # The deadline run costs three attempts of 30 s, so it is opt-in.
+  if [ "${VERIFY_SLOW_CONTEXT_BUNDLE:-}" = "1" ]; then slow=1; n_runs=11; fi
+  check "a local HTTPS stub of the bundle starts on 127.0.0.1:${port} (hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate for IP 127.0.0.1 made with openssl), the extracted script is run against it ${n_runs} times with the host's python3, and the stub is alive until the last run" \
+    workload_context_bundle_runs "$ctx" "$port" "$stub" "$src" "$slow"
   if [ "${_check_ok}" != 1 ]; then
     # One cause, one FAIL: without the runs there is nothing to judge.
     printf 'the context-bundle script runs were not made: %s\n' "$(head -n 1 "$ctx/setup.err" 2>/dev/null | cut -c1-500)" >&2
@@ -2938,7 +3208,7 @@ workload_context_bundle_probe() {
   fi
   check "the stub is stopped again (the pid verify started it with is gone)" \
     workload_context_stub_stopped "$ctx"
-  check "context-bundle script, first boot: exit 0 and 'fetched and wrote 4 files'; SOUL.md and context/soul.md, system_prompt.md and doctrine.md hold what the stub served, with the marker context/.bundle-fetched, all mode 644, no .bundle-tmp file left; the stub saw exactly the four paths, in that order, each with the bearer token" \
+  check "context-bundle script, first boot: exit 0 and 'fetched and wrote 4 files'; SOUL.md and context/soul.md, system_prompt.md and doctrine.md hold what the stub served, with the marker context/.bundle-fetched (exactly two lines: a UTC timestamp, then 'url-sha256: ' and the sha256 of the bundle URL the run used, computed by the harness), all mode 644, no .bundle-tmp file left; the stub saw exactly the four paths, in that order, each with the bearer token" \
     workload_context_first_fetch "$ctx"
   [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-a
   check "context-bundle script, one file answering 404 on an empty home: exit 1 and 'first fetch failed and there is nothing to keep' after three attempts on system_prompt.md; doctrine.md is not requested and nothing is written (no SOUL.md, no marker), though two files had been downloaded" \
@@ -2953,10 +3223,32 @@ workload_context_bundle_probe() {
   check "context-bundle script, an http:// URL: admission refuses it first (the XRD's pattern, above) and the script is the second layer, refusing it by itself ('HERMES_CONTEXT_BUNDLE_URL does not start with https://', exit 1 on an empty home) with no request reaching the stub" \
     workload_context_http "$ctx"
   [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-e
+  check "context-bundle script, the bundle URL changed and the fetch from the new one fails (404) on the home of a first boot: exit 1 and 'fetch failed and the files on the volume are from another bundle URL; nothing is kept' (the marker records another URL's sha256); nothing is deleted or changed: SOUL.md, the three context files and the marker have the content hashes they had before the run" \
+    workload_context_url_changed "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-f
   check "context-bundle script, a second successful fetch with other content replaces SOUL.md and the three context files (exit 0, all mode 644, a marker, no .bundle-tmp file left)" \
     workload_context_replaced "$ctx"
   [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-g
-  check "context-bundle script: nothing it printed in the six runs holds a token value (the stub's, or the wrong one)" \
+  # A root init container on a volume the agent owns: what the agent can put
+  # in the script's way must never turn a download into a write outside the
+  # home. The stub answers 200 in all three, so nothing but the script decides.
+  check "context-bundle script, context is a symbolic link to a directory outside the home (which holds a marker of the same URL), the stub answering 200: 'refused to write: context is a symbolic link', then exit 1 and 'fetch failed and the files on the volume are from another bundle URL; nothing is kept' (the marker is not read through the link); the outside directory is unchanged, gained no entry and holds nothing of the fetched bundle" \
+    workload_context_link_context "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-h
+  check "context-bundle script, SOUL.md is a symbolic link to a file outside the home on a volume with the files and the marker of a first boot, the stub answering 200: 'refused to write: SOUL.md is a symbolic link', then exit 0 and 'fetch failed; the files already on the volume are kept' (the marker records this URL); the outside file is unchanged, its directory gained no entry, and nothing in the home changed" \
+    workload_context_link_file "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-i
+  check "context-bundle script, its temporary name .SOUL.md.bundle-tmp is a symbolic link to a file outside the home, the stub answering 200: the script unlinks the planted name and writes its own file (exit 0, 'fetched and wrote 4 files', the four files and the marker in the home, no .bundle-tmp name left); the outside file is unchanged and its directory gained no entry" \
+    workload_context_link_tmp "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-j
+  if [ "$slow" = 1 ]; then
+    check "context-bundle script, a body that drips past the 30 s deadline (the stub answers 200 and then sends one byte every 2 s) on an empty home: 'SOUL.md: failed: deadline (3 attempts)', exit 1 and 'first fetch failed and there is nothing to keep', nothing written, three requests for SOUL.md" \
+      workload_context_deadline "$ctx"
+    [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-s
+  else
+    printf 'SKIP  context-bundle script, a body that drips past the 30 s deadline: SOUL.md fails with "deadline (3 attempts)" and exit 1 (set VERIFY_SLOW_CONTEXT_BUNDLE=1; the three attempts of 30 s take about 100 s)\n'
+  fi
+  check "context-bundle script: nothing it printed in the ${n_runs} runs holds a token value (the stub's, or the wrong one)" \
     workload_context_no_token "$ctx"
   rm -rf "$ctx"
 }
@@ -3199,10 +3491,7 @@ workload_probe() {
   # Keys only: a go-template over .data prints the (sorted) key names of each
   # Secret and the two lists must be equal and non-empty. No value is read.
   check "Secret ${env_secret} was copied into ${ns_h} as ${xr_h}-env by provider-kubernetes references (keys match, values never printed)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ]' _ "$BIN/kubectl" "$KC" "$ns" "$env_secret" "$ns_h" "${xr_h}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+    wait_until 120 workload_secret_keys_match "$ns" "$env_secret" "$ns_h" "${xr_h}-env"
   check "Object deployment of ${xr_h} is Synced=True and Ready=False on the nodeless plane (readiness follows the Deployment's Available condition, which cannot be True without nodes)" \
     wait_until 120 bash -c "$(declare -f composed_resources)"'
       n=$(composed_resources "$1" "$2" "$3" "$4" "$5" | grep " deployment$" | cut -d" " -f1); [ -n "$n" ] || exit 1
@@ -3290,12 +3579,7 @@ workload_probe() {
   # Keys only, as for hermes: the two key lists must be equal, and the copy
   # must hold exactly the fixture's two keys. No value is read.
   check "Secret ${env_secret_o} was copied into ${ns_o} as ${xr_o}-env by provider-kubernetes references (exactly the keys ANTHROPIC_API_KEY and OPENCLAW_GATEWAY_TOKEN, as in the source; values never printed)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ] || exit 1
-      [ "$(printf "%s" "$b" | tr "\n" " ")" = "ANTHROPIC_API_KEY OPENCLAW_GATEWAY_TOKEN" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$env_secret_o" "$ns_o" "${xr_o}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+    wait_until 120 workload_secret_keys_match "$ns" "$env_secret_o" "$ns_o" "${xr_o}-env" "ANTHROPIC_API_KEY OPENCLAW_GATEWAY_TOKEN"
   check "ConfigMap ${xr_o}-config in ${ns_o} holds exactly the keys AGENTS.md and openclaw.json" \
     wait_until 120 bash -c '
       c=$("$1" --kubeconfig "$2" -n "$3" get configmap "$4" -o go-template="$5") || exit 1
@@ -3499,8 +3783,9 @@ workload_probe() {
 
   # 6. The admin dashboard (hack/admin-dashboard.sh), against the Workloads
   # still standing: probe-manifests, probe-hermes, probe-hermes-bundle and the
-  # two openclaw ones, all on clusterRef local, which is no KubernetesCluster. Reading "the target
-  # cluster" here is the script's whole credential path: ProviderConfig local
+  # two openclaw ones, all on clusterRef local, which is no KubernetesCluster.
+  # Reading "the target cluster" here is the script's whole credential path:
+  # ProviderConfig local
   # -> Secret local-kubeconfig, key kubeconfig -> a private temporary file ->
   # one raw read of the pod list (`kubectl get --raw`, at the server the
   # script vetted) in each target namespace of the plane itself. The plane

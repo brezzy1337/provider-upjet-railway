@@ -1,16 +1,17 @@
-#!/usr/bin/env python3
 """Local HTTPS stub of a Hermes context bundle, for hack/native-cluster.sh verify.
 
-verify starts it (workload_context_bundle_runs), runs the context-bundle init
-container's script against it and stops it by its pid. Python 3 standard
-library only, like the script under test. Harness only: it serves made-up
-text and knows one fake token.
+verify starts it with python3 (workload_context_bundle_runs), runs the
+context-bundle init container's script against it and stops it by its pid.
+Python 3 standard library only, like the script under test. Harness only: it
+serves made-up text and knows one fake token.
 
-    context-bundle-stub.py STATE_DIR PORT CERT KEY
+    python3 context-bundle-stub.py STATE_DIR PORT CERT KEY BASE
 
-Listens on 127.0.0.1:PORT with the certificate CERT and its key KEY. Nothing
-secret is on its command line: the bearer token it expects is read from
-STATE_DIR/token. Once it listens it creates STATE_DIR/ready.
+Listens on 127.0.0.1:PORT with the certificate CERT and its key KEY, and
+serves the bundle under the path BASE (the path of the fixture's URL, which
+verify reads there). Nothing secret is on its command line: the bearer token
+it expects is read from STATE_DIR/token. Once it listens it creates
+STATE_DIR/ready.
 
 How it answers is read from STATE_DIR/mode before every request, so the
 harness changes the mode between two runs without a restart:
@@ -21,11 +22,16 @@ harness changes the mode between two runs without a restart:
                          /redirect-target/<file> on this server, which
                          answers 200 in this mode (so a redirect that was
                          followed would succeed, and would be in the log)
+    drip LABEL           200 for the four bundle files, with no
+                         Content-Length and a body of one byte every
+                         DRIP_GAP seconds for DRIP_SECONDS, or until the
+                         client is gone (the opt-in deadline run)
 
-A bundle file is /api/deploy/hermes-context-bundle/<file>, <file> one of
-SOUL.md, soul.md, system_prompt.md, doctrine.md, and its body is the line
-"LABEL <file>". Without "Authorization: Bearer <token>" a bundle file answers
-404, whatever the mode. Everything else answers 404.
+A bundle file is BASE/<file>, <file> one of SOUL.md, soul.md,
+system_prompt.md, doctrine.md, and its body is the line "LABEL <file>".
+Without "Authorization: Bearer <token>" a bundle file answers 404, whatever
+the mode. Everything else answers 404, which is how the harness gets a bundle
+URL that fails: any other path, such as BASE with a suffix.
 
 Every request is one line of STATE_DIR/requests.log:
 
@@ -44,10 +50,14 @@ import sys
 import threading
 import time
 
-BASE = "/api/deploy/hermes-context-bundle"
 REDIRECT = "/redirect-target"
 FILES = ("SOUL.md", "soul.md", "system_prompt.md", "doctrine.md")
 MAX_SECONDS = 600
+# The script under test gives an attempt up after 30 s by the clock and waits
+# at most 10 s for one socket read: the drip outlasts the first and stays
+# well under the second.
+DRIP_SECONDS = 45
+DRIP_GAP = 2
 
 
 def watchdog(parent):
@@ -66,10 +76,14 @@ def bundle_file(path, prefix):
 
 
 def main():
-    if len(sys.argv) != 5:
-        print("usage: context-bundle-stub.py STATE_DIR PORT CERT KEY", file=sys.stderr)
+    if len(sys.argv) != 6:
+        print("usage: context-bundle-stub.py STATE_DIR PORT CERT KEY BASE", file=sys.stderr)
         return 2
     state, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    base = sys.argv[5].rstrip("/")
+    if not base.startswith("/"):
+        print("BASE must be a path that starts with /", file=sys.stderr)
+        return 2
     with open(os.path.join(state, "token"), encoding="utf-8") as handle:
         token = handle.read().strip()
     if not token:
@@ -100,8 +114,8 @@ def main():
                 mode = []
             kind = mode[0] if mode else ""
             label = mode[1] if len(mode) > 1 else ""
-            status, body, location = 404, b"", ""
-            name = bundle_file(self.path, BASE)
+            status, body, location, drip = 404, b"", "", False
+            name = bundle_file(self.path, base)
             target = bundle_file(self.path, REDIRECT)
             if kind == "redirect" and target:
                 status, body = 200, (label + " " + target + "\n").encode("utf-8")
@@ -111,12 +125,28 @@ def main():
                 elif kind == "redirect":
                     status = 302
                     location = "https://127.0.0.1:" + str(port) + REDIRECT + "/" + name
+                elif kind == "drip":
+                    status, drip = 200, True
             with open(log_path, "a", encoding="utf-8") as handle:
                 handle.write("GET " + self.path + " auth=" + auth + " " + str(status) + "\n")
             self.send_response(status)
             if location:
                 self.send_header("Location", location)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
+            if drip:
+                # No Content-Length: the body ends when the connection does
+                # (the response is HTTP/1.0). A client that went away shows
+                # as a failed write, which ends the drip.
+                self.end_headers()
+                started = time.monotonic()
+                try:
+                    while time.monotonic() - started < DRIP_SECONDS:
+                        self.wfile.write(b".")
+                        self.wfile.flush()
+                        time.sleep(DRIP_GAP)
+                except OSError:
+                    pass
+                return
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

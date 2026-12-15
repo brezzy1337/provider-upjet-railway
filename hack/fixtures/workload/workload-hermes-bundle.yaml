@@ -1,26 +1,15 @@
 # Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). The
 # hermes preset with spec.hermes.contextBundle, applied onto the plane itself
-# through ProviderConfig local: besides the Namespace, the env Secret, the PVC,
-# the Deployment and the Service, the Composition renders a second Secret
-# Object (<name>-context, copied from hermes-context-probe,
-# secret-hermes-context.yaml, by provider-kubernetes references.patchesFrom)
-# and gives the Deployment an init container, context-bundle, whose
-# environment holds the url below as a plain value and the bundle token as a
-# secretKeyRef on that copy (the one key HERMES_CONTEXT_BUNDLE_TOKEN). No
-# host, so no Ingress: six Objects. The plane has no nodes, so neither
-# container ever runs here; verify reads the rendered Deployment and runs the
-# init container's script by hand against a local stub.
-#
-# The url is FAKE: its host is in the reserved .invalid TLD, so nothing
-# resolves it, and nothing on the plane ever requests it. It is not a secret
-# (a plain field of the API, visible in the rendered Deployment); verify reads
-# it from this file and compares the init container's environment with it.
-#
-# verify derives its admission cases from this file with sed and reads the
-# url with it: keep the contextBundle url on a line of its own, indented by
-# six spaces and unquoted, and the contextBundle secretRef name on a line of
-# its own, indented by eight spaces (the env secretRef name is indented by
-# six, which is what tells them apart).
+# through ProviderConfig local: the five Objects of the preset without a host
+# plus a second copied Secret (<name>-context, from hermes-context-probe,
+# secret-hermes-context.yaml), which the init container context-bundle alone
+# reads. No Pod runs here; verify reads the rendered Deployment and runs the
+# init container's script by hand against a local stub. The url is FAKE (the
+# reserved .invalid TLD) and not a secret; the stub serves under its path.
+# verify reads the url and derives its admission cases from this file with
+# sed (README.md, "Derived cases"): keep the contextBundle url on a line of
+# its own, indented by six spaces and unquoted, with a path, and the
+# contextBundle secretRef name on a line of its own, indented by eight spaces.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:

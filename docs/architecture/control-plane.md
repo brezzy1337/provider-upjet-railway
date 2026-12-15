@@ -1173,9 +1173,10 @@ keeps an informer per `Object` in the target cluster by default, which this plan
 cannot afford in memory, and `--sanitize-secrets` redacts a managed Secret's `data` from the
 Object's `status.atProvider.manifest`, so a copied Secret is not repeated in Object status. The
 flag covers status only: an Object that copies a Secret holds the copied values in its spec, and
-so in the plane's etcd, encrypted ([The Workload API](#the-workload-api)). At startup it lists its `ProviderConfig`s to size its client cache and exits if that takes
-over 300 s, which is why it starts after the CRDs are established. The supervisor gates on `/healthz`,
-`/readyz` and the `object` controller's workers in the metrics.
+so in the plane's etcd, encrypted ([The Workload API](#the-workload-api)). At startup it lists
+its `ProviderConfig`s to size its client cache and exits if that takes over 300 s, which is why
+it starts after the CRDs are established. The supervisor gates on `/healthz`, `/readyz` and the
+`object` controller's workers in the metrics.
 
 **provider-helm** (step 10) has the same loopback metrics and health ports (8094 and 8095; harness
 18094 and 18095) and two things the others do not. It has no `--certs-dir` flag: its `main.go`
@@ -1282,14 +1283,16 @@ argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026
 composite, with both ProviderConfigs composed, reached Ready.
 
 **Four presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
-XRD carries sixteen CEL rules (since PR #30, merged on 2026-12-06 as `6260da7`). Eleven sit on
-`spec`: eight require exactly the block of the same name (`hermes`, `openclaw`, `helm` or
-`manifests`),
+XRD's CEL rules are in
+[`xrd.yaml`](../../cluster/compositions/workload/xrd.yaml), which is where to count them. Of
+those on `spec`, eight require exactly the block of the same name (`hermes`, `openclaw`, `helm`
+or `manifests`),
 `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a cluster-scoped kind,
 `url` or `repository` plus `name` for a chart, and `version` on a chart; the ninth allows
 `publish` only with the `hermes` preset and its `host` and `tlsSecretName`; the tenth and the
 eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
-`openclaw.trustedProxies`. Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
+`openclaw.trustedProxies`; one more keeps the context bundle's Secret apart from the env Secret
+(below). Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
 they were at creation. Two sit at the schema root and one on
 `spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
 branch and a new schema block, and the XR needs no selector.
@@ -1344,51 +1347,36 @@ The source Secret carries a finalizer while the Object exists
 the Composition README has the contract).
 
 **The hermes context bundle** (`spec.hermes.contextBundle`, optional; its status is on the
-[roadmap](../roadmap.md), the run in
-[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)).
-The fields, an example and what a user sees are under
-[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; this is
-the mechanism. A hermes `Workload` without the block renders exactly as before.
+[roadmap](../roadmap.md)). With the block set, the template renders one more Object,
+`<name>-context-secret`, which copies the Secret that `contextBundle.secretRef` names into the
+target namespace as `<name>-context`, by the mechanism above, and the Hermes Deployment gets one
+init container, `context-bundle`, which fetches the agent's identity files over HTTPS with a
+bearer token before the agent starts. A hermes `Workload` without the block renders as before.
+The token has a Secret of its own because the agent container takes the env Secret with
+`envFrom`, which hands it every key: a CEL rule, repeated by a `fail` in the template, refuses a
+bundle Secret that is the env Secret, and only the init container names the context Secret, by
+the one key. The fetch is an init container because the files have to be on the data volume
+before the agent starts and the token must not reach the agent; it runs the agent's image, so
+the preset has no second image pin.
 
-- **One more Object.** `<name>-context-secret` (composition resource name `context-secret`)
-  manages `v1 Secret <name>-context` in the target namespace, copied by `patchesFrom` from the
-  Secret `contextBundle.secretRef` names, exactly as the env Secret above. The whole `data` of
-  the source is copied; the init container reads one key of it. `status.objects` counts one
-  more.
-- **A Secret of its own, by a CEL rule.** The agent container takes the env Secret with
-  `envFrom`, which hands it every key. So the bundle's token must not be in the env Secret: a
-  rule on `spec` refuses `contextBundle.secretRef.name` equal to `secretRef.name`, and the
-  template repeats the refusal with a `fail`. With it the XRD carries seventeen rules, twelve of
-  them on `spec`.
-- **The init container.** `context-bundle` runs the agent's image, so there is no second pin,
-  with `command: [python3, -c, <script>]` in place of the image's entrypoint; the script uses
-  the Python standard library only. It has three environment variables and no `envFrom`:
-  `HERMES_HOME=/opt/data`, `HERMES_CONTEXT_BUNDLE_URL` (the plain value of `contextBundle.url`)
-  and `HERMES_CONTEXT_BUNDLE_TOKEN` from the key of that name in `<name>-context`
-  (`valueFrom.secretKeyRef`). The token is read from the environment: it is not in the
-  container's arguments or in the rendered manifest. The `hermes` container is unchanged and
-  does not name the context Secret.
-- **Its security context.** It runs as root, the image's default user, with
-  `allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile and `ALL` capabilities
-  dropped but two. `DAC_OVERRIDE`: the data volume's top directory is root-owned on a fresh
-  volume and owned by `hermes` (uid 10000) after the first boot, so root needs it to write into
-  a used volume. `CHOWN`: it gives the files to 10000:10000, which the image's entrypoint does
-  not do for `SOUL.md` or `context/`. Both are allowed by Pod Security `baseline`. Requests are
-  50m CPU and 64Mi memory under limits of 250m and 128Mi.
-- **Ordering.** The `context-secret` Object has a `dependsOn` on the Namespace Object, and the
-  Deployment Object gets a `dependsOn` on the `context-secret` Object beside its three others.
-  `dependsOn` orders deletion, not creation: the Secret Object is removed after the Deployment.
-  At creation every composed resource is created in one pass and retried.
-- **The fetch.** Four files over HTTPS with the bearer token, all or nothing, a redirect not
-  followed, a marker file written last; on a failure the files of an earlier start are kept, and
-  a first start with nothing to keep fails the init container. The rules, file by file, are in
-  [The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
-  of the Composition README.
+The init container runs as root, the image's default user, with
+`allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile and `ALL` capabilities
+dropped but two, both allowed by Pod Security `baseline`. `DAC_OVERRIDE`: the data volume's top
+directory is root-owned on a fresh volume and owned by `hermes` (uid 10000) after the first
+boot, so root needs it to write into a used volume. `CHOWN`: it gives the files to 10000:10000,
+which the image's entrypoint does not do for them. The Deployment Object gets a `dependsOn` on
+the `context-secret` Object, which orders deletion, not creation: the Secret Object is removed
+after the Deployment. A successful fetch records the bundle URL in its marker, so a failed fetch
+keeps the files on the volume, and lets the agent start, only when they came from the same URL;
+after a change of `url` a failed first fetch keeps nothing and the pod waits.
 
-What the harness checks for it is under check 3, "With a context bundle", of
-[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The harness plane
-has no nodes, so the init container never ran there: the script was run on the host against a
-local HTTPS stub.
+The fetch rules, the timeouts and the init container's rights in full are in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+of the Composition README; the fields, an example and what a user sees are under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; the
+harness checks are under check 3, "With a context bundle", of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md), and the runs in
+[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle).
 
 **The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
 `6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on

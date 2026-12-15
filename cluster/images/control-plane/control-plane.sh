@@ -4847,8 +4847,11 @@ start_provider_digitalocean() {
 # memory.
 # --sanitize-secrets redacts Secret data from an Object's status.atProvider.manifest
 # (an Object that composes a Secret, as the Workload hermes preset does, would
-# otherwise mirror the Secret's data into the plane's etcd and into anything that
-# reads Object status). At startup it lists its ProviderConfigs to size the client cache
+# otherwise mirror the Secret's data into its status and into anything that
+# reads Object status). The flag covers the Object's status only: the copied
+# values are in the Object's spec (spec.forProvider.manifest.data, base64) and
+# so in the plane's etcd, encrypted at rest with every other resource type.
+# At startup the provider lists its ProviderConfigs to size the client cache
 # and exits if that takes over 300 s, so it starts after apply_crds (a group
 # whose CRD is missing counts as zero, not as an error).
 start_provider_kubernetes() {
