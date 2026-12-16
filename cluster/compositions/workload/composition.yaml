@@ -38,12 +38,25 @@
 # which is right for everything here but the Deployment, so only the Deployment
 # sets a readiness block (DeriveFromCelQuery on its Available condition).
 #
-# Nothing sensitive passes through this template: the env Secret of a hermes
-# or openclaw workload is copied by provider-kubernetes at reconcile time
-# (spec.references[].patchesFrom from the Secret in the composite's namespace
-# into the Object's manifest data), so
-# the Object's spec on the plane holds no data. The copy is visible in the
-# Object's status.atProvider.manifest, in the same namespace as the source.
+# This template writes no secret value, and the Workload holds only a
+# reference: the env Secret of a hermes or openclaw workload is copied by
+# provider-kubernetes at reconcile time (spec.references[].patchesFrom from
+# the Secret in the composite's namespace into the Object's manifest data).
+# The Object on the plane does hold the copy afterwards: provider-kubernetes
+# writes the values, base64, into the Object's own
+# spec.forProvider.manifest.data (seen on the harness), and
+# status.atProvider.manifest shows the target's copy (its data redacted when
+# provider-kubernetes runs with --sanitize-secrets, which covers status only).
+# So treat an Object that copies a Secret as holding that Secret: it is
+# encrypted at rest in etcd like every resource type, and reading it takes the
+# right to read objects.kubernetes.m.crossplane.io in the namespace, which the
+# admin kubeconfig has and the applier and the dashboard's read-only identity
+# do not.
+# The Secret of spec.hermes.contextBundle (the bundle's bearer token) is
+# copied the same way, into a Secret of its own from which only the init
+# container reads, and only the key HERMES_CONTEXT_BUNDLE_TOKEN. The bundle's
+# URL is not a secret: it is the plain field spec.hermes.contextBundle.url,
+# which the template writes into the init container's environment.
 # The one value the template itself writes is the endpoint URL of
 # spec.publish (see below): a URL, not a credential, and one the XR already
 # publishes in status.endpoint, placed in a composed Secret only because the
@@ -268,6 +281,25 @@ spec:
           {{- $memory := dig "memory" "4Gi" $res }}
           {{- $secretSource := $hm.secretRef.name }}
           {{- $envSecret := printf "%s-env" $name }}
+          {{- /* The optional context bundle (spec.hermes.contextBundle). Empty
+                 when the block is unset, and then nothing below renders for
+                 it: every line it adds sits under "if $ctxSource" (url and
+                 secretRef are both required in the block, so the Secret's
+                 name stands for the block). The URL is the plain field
+                 contextBundle.url, which the XRD's pattern checks at
+                 admission; only the token is in a Secret. The token has a
+                 Secret of its own because the agent container takes its env
+                 Secret with envFrom, which hands it every key: in the env
+                 Secret the token would be in the agent's environment, where
+                 the agent (and whatever it runs) could read it. The fail
+                 repeats the XRD's CEL rule, so the two are never the same
+                 Secret even if the rule were absent. */}}
+          {{- $ctxSource := dig "contextBundle" "secretRef" "name" "" $hm }}
+          {{- $ctxURL := dig "contextBundle" "url" "" $hm }}
+          {{- $ctxSecret := printf "%s-context" $name }}
+          {{- if and $ctxSource (eq $ctxSource $secretSource) }}
+          {{- fail "spec.hermes.contextBundle.secretRef.name is the same Secret as spec.hermes.secretRef.name; the bundle token would reach the agent's environment, so put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own" }}
+          {{- end }}
           {{- $labels := dict "app.kubernetes.io/name" "hermes-agent" "app.kubernetes.io/instance" $name }}
           {{- /* The endpoint is what the rendered Ingress serves: https only
                  when a TLS Secret is named, plain http on the host otherwise,
@@ -284,8 +316,10 @@ spec:
           # The agent's environment. No data in this template: patchesFrom makes
           # provider-kubernetes read the Secret spec.hermes.secretRef names, in the
           # composite's namespace on the plane, and set the manifest's data from
-          # it at reconcile time (fieldPath data -> toFieldPath data). The source
-          # Secret gets a finalizer while this Object exists.
+          # it at reconcile time (fieldPath data -> toFieldPath data). The
+          # provider writes that data into this Object's spec on the plane, so
+          # the Object holds the Secret's values (base64) once reconciled. The
+          # source Secret gets a finalizer while this Object exists.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
@@ -317,6 +351,53 @@ spec:
                   labels:
                     {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
                 type: Opaque
+          {{- if $ctxSource }}
+          ---
+          # The context bundle's bearer token, for the init container only.
+          # Copied exactly as the env Secret above: no data in this
+          # template, patchesFrom reads the Secret
+          # spec.hermes.contextBundle.secretRef names in the composite's
+          # namespace at reconcile time and writes its data into this
+          # Object's spec on the plane (so the Object holds the token,
+          # base64, once reconciled), and that source Secret gets a
+          # finalizer while this Object exists. The whole data of the source
+          # Secret is copied, but only one key of the copy is read: the init
+          # container names HERMES_CONTEXT_BUNDLE_TOKEN with secretKeyRef, so
+          # any other key stays in the Secret. A changed token is copied on
+          # the provider's next poll (minutes) and does not restart the pod,
+          # as for the env Secret.
+          apiVersion: kubernetes.m.crossplane.io/v1alpha1
+          kind: Object
+          metadata:
+            name: {{ $name }}-context-secret
+            annotations:
+              {{ setResourceNameAnnotation "context-secret" }}
+          spec:
+            providerConfigRef:
+              kind: ProviderConfig
+              name: {{ $pc | quote }}
+            references:
+            - dependsOn:
+                name: {{ $name }}-namespace
+                namespace: {{ $xrns | quote }}
+            - patchesFrom:
+                apiVersion: v1
+                kind: Secret
+                name: {{ $ctxSource | quote }}
+                namespace: {{ $xrns | quote }}
+                fieldPath: data
+              toFieldPath: data
+            forProvider:
+              manifest:
+                apiVersion: v1
+                kind: Secret
+                metadata:
+                  name: {{ $ctxSecret | quote }}
+                  namespace: {{ $ns | quote }}
+                  labels:
+                    {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
+                type: Opaque
+          {{- end }}
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
@@ -377,6 +458,11 @@ spec:
             - dependsOn:
                 name: {{ $name }}-pvc
                 namespace: {{ $xrns | quote }}
+            {{- if $ctxSource }}
+            - dependsOn:
+                name: {{ $name }}-context-secret
+                namespace: {{ $xrns | quote }}
+            {{- end }}
             forProvider:
               manifest:
                 apiVersion: apps/v1
@@ -412,6 +498,384 @@ spec:
                       securityContext:
                         seccompProfile:
                           type: RuntimeDefault
+                      {{- if $ctxSource }}
+                      # The context bundle: before the agent starts, fetch its
+                      # identity files over HTTPS with the bearer token and put
+                      # them on the data volume. Same image as the agent (no
+                      # second pin), with python3 in place of the image's
+                      # entrypoint. Its environment gets the bundle's URL as a
+                      # plain value (spec.hermes.contextBundle.url) and the
+                      # token from the one key HERMES_CONTEXT_BUNDLE_TOKEN of
+                      # the context Secret (secretKeyRef, not envFrom, so no
+                      # other key of that Secret reaches it). Only this
+                      # container names the context Secret, so the token is
+                      # never in the agent's environment, and the script never
+                      # puts it in argv or in a log line (errors are logged by
+                      # class name only).
+                      #
+                      # It runs as root, the image's default user, with two
+                      # capabilities added back: the volume's top directory is
+                      # root-owned on a fresh volume and owned by hermes (uid
+                      # 10000) after the first boot, so writing into it needs
+                      # DAC_OVERRIDE on a used volume, and CHOWN gives the files
+                      # to uid 10000, which the image's entrypoint does not do
+                      # for SOUL.md or context/. Both are allowed by Pod
+                      # Security "baseline". Unproven live.
+                      #
+                      # All or nothing: the four files are downloaded into
+                      # memory first and written (temporary file, then rename,
+                      # never through a symlink) only when all four answered
+                      # 200, followed by the marker context/.bundle-fetched,
+                      # which records a timestamp and the SHA-256 of the
+                      # bundle's URL (the digest only, never the URL). A
+                      # failed download replaces nothing (a write that fails
+                      # midway can leave a mixed set). Then the marker
+                      # decides: when it records the digest of the current
+                      # URL, the files of an earlier boot are kept and the
+                      # agent starts (exit 0); without a marker this is a
+                      # first boot with nothing to keep, and with a marker of
+                      # another URL (or one that cannot be read safely) the
+                      # files belong to another bundle and are not kept. In
+                      # both of those cases the container exits 1, deleting
+                      # nothing, and the kubelet restarts it.
+                      #
+                      # Time: every socket operation has a 10 s timeout
+                      # (TIMEOUT in the script) and every attempt a 30 s
+                      # deadline by the clock (DEADLINE). The deadline bounds
+                      # the body only: it is checked between two reads of the
+                      # body, each of which waits at most TIMEOUT, so a slow
+                      # body ends an attempt after 30 to 40 s. Connecting, TLS
+                      # and the response headers are not under the deadline;
+                      # they are bounded per socket operation by TIMEOUT. (The
+                      # script's own comment in fetch_once says a dripping
+                      # server "cannot stretch an attempt much past DEADLINE":
+                      # read that as the body.) A failing start stops at the
+                      # first file that fails, after its three attempts 2 s
+                      # apart: with a slow body about a minute and a half,
+                      # two minutes at the outside (3 x 30 to 40 s plus 4 s),
+                      # before the container exits; the kubelet's restart
+                      # back-off comes on top of that.
+                      #
+                      # The files are fetched at pod start only: a changed
+                      # bundle arrives at the next restart of the pod. Stock
+                      # Hermes reads only SOUL.md; the three files under
+                      # context/ are written for whatever else reads them.
+                      initContainers:
+                      - name: context-bundle
+                        image: {{ $image | quote }}
+                        command:
+                        - python3
+                        - -c
+                        - |
+                          import datetime
+                          import hashlib
+                          import os
+                          import stat
+                          import sys
+                          import time
+                          import urllib.error
+                          import urllib.request
+
+                          FILES = ("SOUL.md", "soul.md", "system_prompt.md", "doctrine.md")
+                          MARKER = ".bundle-fetched"
+                          MARKER_PREFIX = "url-sha256: "
+                          MARKER_MAX = 4096
+                          MAX_BYTES = 1024 * 1024
+                          CHUNK = 64 * 1024
+                          TIMEOUT = 10
+                          DEADLINE = 30
+                          ATTEMPTS = 3
+                          PAUSE = 2
+                          OWNER = 10000
+
+
+                          def log(message):
+                              print("context-bundle: " + message, flush=True)
+
+
+                          class NoRedirect(urllib.request.HTTPRedirectHandler):
+                              # A redirect is a failure: returning None makes urllib raise
+                              # the 3xx as an HTTPError, and the token is sent to one host.
+                              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                                  return None
+
+
+                          def fetch_once(opener, url, token):
+                              # Returns (body, outcome). Only class names and status codes
+                              # go into the outcome: an exception's text can carry the URL
+                              # or the header value.
+                              # TIMEOUT bounds one socket operation, DEADLINE the whole
+                              # attempt by the clock. The deadline is checked between two
+                              # reads of the body; read1 returns after one socket read, so
+                              # each waits at most TIMEOUT and a server that drips bytes
+                              # cannot stretch an attempt much past DEADLINE.
+                              started = time.monotonic()
+                              try:
+                                  request = urllib.request.Request(url, method="GET")
+                                  request.add_header("Authorization", "Bearer " + token)
+                                  with opener.open(request, timeout=TIMEOUT) as response:
+                                      status = response.status
+                                      if status != 200:
+                                          return None, "HTTP " + str(status)
+                                      chunks = []
+                                      size = 0
+                                      while size <= MAX_BYTES:
+                                          if time.monotonic() - started > DEADLINE:
+                                              return None, "deadline"
+                                          chunk = response.read1(min(CHUNK, MAX_BYTES + 1 - size))
+                                          if not chunk:
+                                              break
+                                          chunks.append(chunk)
+                                          size += len(chunk)
+                                      body = b"".join(chunks)
+                              except urllib.error.HTTPError as error:
+                                  code = error.code
+                                  error.close()
+                                  return None, "HTTP " + str(code)
+                              except urllib.error.URLError as error:
+                                  reason = error.reason
+                                  if isinstance(reason, BaseException):
+                                      return None, "URLError/" + type(reason).__name__
+                                  return None, "URLError"
+                              except Exception as error:
+                                  return None, type(error).__name__
+                              if len(body) > MAX_BYTES:
+                                  return None, "larger than 1 MiB"
+                              return body, "HTTP 200"
+
+
+                          def fetch(opener, base, token, name):
+                              outcome = "not tried"
+                              for attempt in range(1, ATTEMPTS + 1):
+                                  body, outcome = fetch_once(opener, base + "/" + name, token)
+                                  if body is not None:
+                                      log(name + ": " + outcome + ", " + str(len(body)) + " bytes (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ")")
+                                      return body
+                                  if attempt < ATTEMPTS:
+                                      time.sleep(PAUSE)
+                              log(name + ": failed: " + outcome + " (" + str(ATTEMPTS) + " attempts)")
+                              return None
+
+
+                          def download():
+                              # All four bodies in memory, or None.
+                              base = os.environ.get("HERMES_CONTEXT_BUNDLE_URL", "").strip()
+                              token = os.environ.get("HERMES_CONTEXT_BUNDLE_TOKEN", "").strip()
+                              if not base:
+                                  log("HERMES_CONTEXT_BUNDLE_URL is missing or empty")
+                                  return None
+                              if not base.startswith("https://"):
+                                  log("HERMES_CONTEXT_BUNDLE_URL does not start with https://")
+                                  return None
+                              if "?" in base or "#" in base:
+                                  log("HERMES_CONTEXT_BUNDLE_URL has a query string or a fragment; it must be a base URL")
+                                  return None
+                              if not token:
+                                  log("HERMES_CONTEXT_BUNDLE_TOKEN is missing or empty")
+                                  return None
+                              base = base.rstrip("/")
+                              opener = urllib.request.build_opener(NoRedirect)
+                              bodies = dict()
+                              failed = False
+                              for name in FILES:
+                                  if failed:
+                                      log(name + ": not fetched (an earlier file failed)")
+                                      continue
+                                  body = fetch(opener, base, token, name)
+                                  if body is None:
+                                      failed = True
+                                  else:
+                                      bodies[name] = body
+                              if failed:
+                                  return None
+                              return bodies
+
+
+                          def url_digest():
+                              # SHA-256 of the base URL exactly as download() requests
+                              # from it (stripped, without trailing slashes). The marker
+                              # records this digest, never the URL.
+                              base = os.environ.get("HERMES_CONTEXT_BUNDLE_URL", "").strip().rstrip("/")
+                              return hashlib.sha256(base.encode("utf-8")).hexdigest()
+
+
+                          def target(home, name):
+                              if name == "SOUL.md":
+                                  return os.path.join(home, name)
+                              return os.path.join(home, "context", name)
+
+
+                          def marker_digest(home):
+                              # The digest the marker records, or "" when it records none
+                              # or cannot be read safely. The agent owns the volume between
+                              # two boots: nothing is read through a symlink, only a
+                              # regular file is read, and only its first MARKER_MAX bytes
+                              # (O_NONBLOCK so that a FIFO put there cannot block the open).
+                              if os.path.islink(os.path.join(home, "context")):
+                                  return ""
+                              try:
+                                  fd = os.open(target(home, MARKER), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                              except OSError:
+                                  return ""
+                              try:
+                                  if not stat.S_ISREG(os.fstat(fd).st_mode):
+                                      return ""
+                                  data = os.read(fd, MARKER_MAX)
+                              except OSError:
+                                  return ""
+                              finally:
+                                  os.close(fd)
+                              for line in data.decode("ascii", "replace").splitlines():
+                                  if line.startswith(MARKER_PREFIX):
+                                      return line[len(MARKER_PREFIX):].strip()
+                              return ""
+
+
+                          def refusal(home):
+                              # A reason not to write, or "". Nothing is written through a
+                              # symlink: the agent owns the volume between two boots.
+                              context = os.path.join(home, "context")
+                              if os.path.islink(context):
+                                  return "context is a symbolic link"
+                              if os.path.lexists(context) and not os.path.isdir(context):
+                                  return "context is not a directory"
+                              for name in FILES + (MARKER,):
+                                  path = target(home, name)
+                                  if os.path.islink(path):
+                                      return name + " is a symbolic link"
+                                  if os.path.isdir(path):
+                                      return name + " is a directory"
+                              return ""
+
+
+                          def stage(path, data, root):
+                              # The temporary file sits beside its destination, so the
+                              # rename stays on one filesystem. Mode and owner are set
+                              # while this process still owns the file.
+                              tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".bundle-tmp")
+                              if os.path.lexists(tmp):
+                                  os.unlink(tmp)
+                              fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                              try:
+                                  with os.fdopen(fd, "wb") as handle:
+                                      os.fchmod(handle.fileno(), 0o644)
+                                      if root:
+                                          os.fchown(handle.fileno(), OWNER, OWNER)
+                                      handle.write(data)
+                                      handle.flush()
+                                      os.fsync(handle.fileno())
+                              except BaseException:
+                                  try:
+                                      os.unlink(tmp)
+                                  except OSError:
+                                      pass
+                                  raise
+                              return tmp
+
+
+                          def write_all(home, bodies, digest):
+                              # Outside a container (not root) the chown is skipped. The
+                              # marker gets two lines: the time of this fetch and the
+                              # digest of the URL it came from.
+                              root = os.geteuid() == 0
+                              context = os.path.join(home, "context")
+                              if not os.path.isdir(context):
+                                  os.mkdir(context, 0o755)
+                              # chmod before chown, and only on a directory this process
+                              # owns: without CAP_FOWNER root cannot chmod one that
+                              # already belongs to uid 10000.
+                              if os.stat(context).st_uid == os.geteuid():
+                                  os.chmod(context, 0o755)
+                              if root:
+                                  os.chown(context, OWNER, OWNER)
+                              stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n"
+                              items = [(target(home, name), bodies[name]) for name in FILES]
+                              record = stamp + MARKER_PREFIX + digest + "\n"
+                              items.append((target(home, MARKER), record.encode("ascii")))
+                              staged = []
+                              try:
+                                  for path, data in items:
+                                      staged.append((stage(path, data, root), path))
+                                  for tmp, path in staged:
+                                      os.replace(tmp, path)
+                              except BaseException:
+                                  for tmp, path in staged:
+                                      try:
+                                          os.unlink(tmp)
+                                      except OSError:
+                                          pass
+                                  raise
+
+
+                          def main():
+                              home = os.environ.get("HERMES_HOME", "").strip()
+                              if not home:
+                                  log("HERMES_HOME is missing or empty")
+                                  log("first fetch failed and there is nothing to keep")
+                                  return 1
+                              digest = url_digest()
+                              done = False
+                              try:
+                                  bodies = download()
+                                  if bodies is not None:
+                                      reason = refusal(home)
+                                      if reason:
+                                          log("refused to write: " + reason)
+                                      else:
+                                          write_all(home, bodies, digest)
+                                          done = True
+                              except Exception as error:
+                                  log("failed: " + type(error).__name__)
+                              if done:
+                                  log("fetched and wrote " + str(len(FILES)) + " files")
+                                  return 0
+                              # The marker decides. Files are kept only when it records
+                              # the digest of the current URL: after a change of the URL
+                              # the files on the volume belong to another bundle, and
+                              # starting the agent on them would be silent. Nothing is
+                              # deleted either way.
+                              if not os.path.lexists(target(home, MARKER)):
+                                  log("first fetch failed and there is nothing to keep")
+                                  return 1
+                              if marker_digest(home) == digest:
+                                  log("fetch failed; the files already on the volume are kept")
+                                  return 0
+                              log("fetch failed and the files on the volume are from another bundle URL; nothing is kept")
+                              return 1
+
+
+                          sys.exit(main())
+                        env:
+                        - name: HERMES_HOME
+                          value: /opt/data
+                        - name: HERMES_CONTEXT_BUNDLE_URL
+                          value: {{ $ctxURL | quote }}
+                        - name: HERMES_CONTEXT_BUNDLE_TOKEN
+                          valueFrom:
+                            secretKeyRef:
+                              name: {{ $ctxSecret | quote }}
+                              key: HERMES_CONTEXT_BUNDLE_TOKEN
+                        securityContext:
+                          allowPrivilegeEscalation: false
+                          capabilities:
+                            drop:
+                            - ALL
+                            add:
+                            - CHOWN
+                            - DAC_OVERRIDE
+                          seccompProfile:
+                            type: RuntimeDefault
+                        resources:
+                          requests:
+                            cpu: 50m
+                            memory: 64Mi
+                          limits:
+                            cpu: 250m
+                            memory: 128Mi
+                        volumeMounts:
+                        - name: data
+                          mountPath: /opt/data
+                      {{- end }}
                       containers:
                       - name: hermes
                         image: {{ $image | quote }}
@@ -503,6 +967,9 @@ spec:
                     targetPort: 8642
                     protocol: TCP
           {{- $objects = 5 }}
+          {{- if $ctxSource }}
+          {{- $objects = add1 $objects }}
+          {{- end }}
           {{- if $host }}
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
@@ -624,6 +1091,8 @@ spec:
           # provider-kubernetes read the Secret spec.openclaw.secretRef names, in
           # the composite's namespace on the plane, and set the manifest's data
           # from it at reconcile time (fieldPath data -> toFieldPath data). The
+          # provider writes that data into this Object's spec on the plane, so
+          # the Object holds the Secret's values (base64) once reconciled. The
           # source Secret gets a finalizer while this Object exists.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object

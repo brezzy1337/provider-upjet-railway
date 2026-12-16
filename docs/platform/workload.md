@@ -145,6 +145,7 @@ the Composition has made the namespace.
 | `volumeSize` | string | no | `10Gi` | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity. |
 | `storageClassName` | string | no | unset | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS). |
 | `secretRef.name` | string | yes | | The Secret described above, in the Workload's namespace. |
+| `contextBundle` | object | no | unset | Fetch the agent's identity files from an HTTPS server at pod start. Its two fields are under [The context bundle](#the-context-bundle). |
 | `host` | string | no | unset | Ingress host. No Ingress is rendered when unset. A bare DNS name of at most 253 characters: no scheme, user info, port, path or query. |
 | `ingressClassName` | string | no | `nginx` | `ingressClassName` of the Ingress (only used when `host` is set). |
 | `tlsSecretName` | string | no | unset | Name of the TLS Secret in the target namespace. With `host`, the Ingress serves TLS for that host. Ignored without `host`. A DNS-1123 label. |
@@ -187,6 +188,150 @@ it on the target cluster, with that cluster's kubeconfig:
 ```console
 kubectl -n hermes-dev rollout restart deployment hermes-dev
 ```
+
+### The context bundle
+
+`spec.hermes.contextBundle` is optional. With it, the agent's identity files are not in the
+`Workload`, in the rendered objects or in git: the pod fetches them at start from a context
+bundle, an HTTPS server that serves four files to a caller with a bearer token. A hermes
+`Workload` without the block renders as before. Whether it is merged and deployed, and what has
+been run of it, is on the [roadmap](../roadmap.md).
+
+The bearer token goes in a Secret of its own, in the Workload's namespace, under the one key
+`HERMES_CONTEXT_BUNDLE_TOKEN`. The Secret is copied whole to the target cluster, so it should
+hold only that key:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hermes-dev-context
+  namespace: platform
+type: Opaque
+stringData:
+  HERMES_CONTEXT_BUNDLE_TOKEN: <token>
+```
+
+That manifest shows the shape. Create the Secret from a file, as for the env Secret above and
+for the same reasons, so that the token is not on a command line and not in a file you keep:
+
+```console
+umask 077
+printf %s "$(cat ./downloaded-bundle-token)" > ./bundle-token
+
+kubectl --kubeconfig .work/kubeconfig-applier -n platform create secret generic hermes-dev-context \
+  --from-file=HERMES_CONTEXT_BUNDLE_TOKEN=./bundle-token
+
+rm ./downloaded-bundle-token ./bundle-token
+```
+
+The `Workload` names the bundle's URL and that Secret:
+
+```yaml
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: hermes-dev
+  namespace: platform
+spec:
+  clusterRef:
+    name: hermes-dev
+  preset: hermes
+  hermes:
+    secretRef:
+      name: hermes-dev-env
+    contextBundle:
+      url: https://bundle.example.com/api/deploy/hermes-context-bundle
+      secretRef:
+        name: hermes-dev-context
+```
+
+| Field | Type | Required | Rules |
+|-------|------|----------|-------|
+| `contextBundle.url` | string | yes, inside `contextBundle` | The bundle's base URL. Not a secret: it is readable in the `Workload` and in the rendered Deployment. `https://` only, then a host of lower-case DNS labels (an IPv4 address has the same shape), an optional port and an optional path. No user info, no query string, no fragment and no whitespace, so no `@`, `?` or `#` anywhere. At most 2048 characters. A trailing slash is allowed and ignored. |
+| `contextBundle.secretRef.name` | string | yes, inside `contextBundle` | A Secret in the Workload's namespace. Only its key `HERMES_CONTEXT_BUNDLE_TOKEN` is used. Same pattern and length as `secretRef.name` (at most 253 characters). It must not be the env Secret: a Workload that names the same Secret for both is refused, because every key of the env Secret becomes an environment variable of the agent. |
+
+The rules on the URL and the rule that the two Secrets differ are checked at admission. Nothing
+checks at admission that the Secret holds the key: without it the init container is expected to
+wait in `CreateContainerConfigError` (expected Kubernetes behaviour, not run).
+
+The `url` is not a secret and must not carry one. It is in the `Workload` and in the pod
+template of the rendered Deployment, and its SHA-256 is written to the data volume after a
+fetch. A `url` that the rules refuse cannot pass admission; the init container's script checks
+the value again, and treats one it refuses as a failed fetch (below).
+
+**What happens at pod start.** The Deployment gets one init container, `context-bundle`, which
+runs before the agent on the same image. It requests `SOUL.md`, `soul.md`, `system_prompt.md`
+and `doctrine.md` under the URL, with the bearer token, and writes them to the data volume only
+when all four were fetched: `SOUL.md` to `/opt/data/SOUL.md` and the other three to
+`/opt/data/context/`. Stock Hermes reads only `SOUL.md`; the three files under `context/` are
+there for whatever else reads them, and whether Hermes reads the files was not exercised. A
+redirect is not followed, so the token goes to one host. The fetch rules in full (attempts,
+timeouts, the size cap, redirects) are in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+of the Composition README.
+
+**On a failed fetch.** No file is replaced and no file is deleted. What happens next depends on
+where the files on the volume came from:
+
+- **They were written by an earlier fetch from the same URL:** they are kept and the agent
+  starts with them. The `Workload` still reports Ready. The only place that shows such a start
+  is the init container's log, on the target cluster:
+  `kubectl -n hermes-dev logs <pod> -c context-bundle`.
+- **Nothing to keep** (a first start, or the first fetch after `contextBundle.url` was changed):
+  the init container fails and the kubelet restarts it until a fetch succeeds. The pod waits and
+  the agent does not start meanwhile. After a change of `url`, the files of the earlier URL stay
+  on the volume, and the agent is not started with them.
+
+Three consequences after a change of `url`, none of them run in a pod:
+
+- **The agent is down while the pod waits.** The Deployment's strategy is `Recreate`, so the
+  earlier pod is removed before the new one starts. While the new pod waits in `Init` after a
+  change of `url`, no old pod is still serving.
+- **A failing start with a slow server can take about a minute and a half before the init
+  container exits** (a plain refusal such as a 404 fails within seconds). The
+  first file that fails gets three attempts, each with a deadline of 30 seconds, and the
+  remaining files are not requested. Kubernetes' restart back-off between two starts of the
+  init container comes on top. The figures are in the Composition README linked above.
+- **Reverting `url` to its previous value restores the kept-files behaviour.** As long as no
+  fetch from the new URL has succeeded, the files and the marker of the earlier URL are still
+  on the volume, so a failed fetch from that URL keeps them again and the agent starts.
+
+The init container logs each file's outcome by HTTP status or error class. It logs neither the
+token, the URL nor any file content.
+
+Revoking the token at the bundle's server does not stop an agent that already has its files:
+the next fetch fails, the files are kept and the agent starts with them.
+
+**When a change arrives.** Only a change of `contextBundle.url` restarts the pod.
+
+- **A changed `contextBundle.url`** changes the Deployment's pod template, so the pod is
+  replaced and the init container fetches from the new URL (expected Deployment behaviour, not
+  run).
+- **A changed value in the Secret** is copied to the cluster on provider-kubernetes's next poll
+  (minutes) and does not restart the pod, as for the env Secret. It arrives at the next pod
+  start: once the copy has reached the cluster, restart the Deployment there
+  (`kubectl -n hermes-dev rollout restart deployment hermes-dev`).
+- **A changed bundle** (new files under the same URL) reaches the agent at the next pod start
+  as well: the files are fetched at pod start only.
+
+**Where the token is held.** In three places:
+
+- the Secret you created, on the plane;
+- the composed `Object` `<name>-context-secret`, on the plane, which holds the copied value in
+  its spec;
+- the Secret `<name>-context` in the target namespace, on the cluster.
+
+How the copy is made, how it rests and who can read the `Object` is under
+[How a Secret is copied, and where the copy rests](../architecture/control-plane.md#the-workload-api)
+on the Architecture page. The `Workload` itself holds only the Secret's name. In the pod, only
+the init container receives the token; the agent container does not name the context Secret.
+
+**Security notes for the init container.** It runs as root with two capabilities, `CHOWN` and
+`DAC_OVERRIDE`; its security context and the reason for it are under "The hermes context
+bundle" in [The Workload API](../architecture/control-plane.md#the-workload-api) on the
+Architecture page. An image set through `spec.hermes.image` must have `python3` and start as
+root for the fetch to work.
 
 ## openclaw
 
@@ -578,7 +723,7 @@ restrictions:
 | `status.targetNamespace` | The namespace inside the target cluster (`spec.targetNamespace` or `metadata.name`). |
 | `status.providerConfig` | Name of the `ProviderConfig`s the composed resources use (`spec.clusterRef.name`). |
 | `status.endpoint` | `hermes`: `https://<host>` when `host` and `tlsSecretName` are set, `http://<host>` with `host` alone, else `http://<name>.<targetNamespace>.svc:8642`. `openclaw`: `https://<host>` when `host` is set (see [openclaw](#openclaw) for what `host` requires), else `http://<name>.<targetNamespace>.svc:18789`. Empty for `helm` and `manifests`. |
-| `status.objects` | Number of preset resources the Composition rendered: `1 + len(items)` for `manifests`, 1 or 2 for `helm`, 5 or 6 for `hermes`, 6 or 7 for `openclaw`. |
+| `status.objects` | Number of preset resources the Composition rendered: `1 + len(items)` for `manifests`, 1 or 2 for `helm`, 5 to 7 for `hermes` (one more with `host`, one more with [`contextBundle`](#the-context-bundle)), 6 or 7 for `openclaw`. |
 | `status.publish`, `status.publishedVariable`, `status.publishedValue` | Only with `spec.publish`; see [Publish an endpoint to Railway](publish-to-railway.md#reading-the-result). |
 
 The first four are set from the first reconcile. Crossplane adds `status.conditions`: `Synced`
@@ -758,10 +903,10 @@ the Composition README has the contract.
 
 - **`create workloads` is a powerful permission.** Every Workload runs with the cluster-admin
   kubeconfig of its cluster, the `helm` preset is admin-equivalent on the target cluster (a chart
-  can create cluster-scoped objects), and `hermes.secretRef` or `openclaw.secretRef` can copy any
-  Secret in the namespace into the cluster. Grant it to the operators of the cluster, not to
-  tenants, and keep it apart from read access. A reduced-RBAC kubeconfig per workload is a
-  follow-up, not built.
+  can create cluster-scoped objects), and `hermes.secretRef`, `openclaw.secretRef` and
+  `hermes.contextBundle.secretRef` can copy any Secret in the namespace into the cluster. Grant
+  it to the operators of the cluster, not to tenants, and keep it apart from read access. A
+  reduced-RBAC kubeconfig per workload is a follow-up, not built.
 - **One Workload per `targetNamespace`.** Two Workloads naming the same target namespace both
   manage it, and the first one deleted removes the namespace under the other.
 - **Delete Workloads before their `KubernetesCluster`, and wait for the cleanup.** Otherwise they
@@ -772,6 +917,10 @@ the Composition README has the contract.
 - **The `hermes` or `openclaw` source Secret is held while the Workload exists.** It carries a
   finalizer, so deleting it before the Workload hangs until the Workload is gone. If it is missing,
   the agent's pod waits in `CreateContainerConfigError` until it appears.
+- **The composed `Object` that copies a Secret holds that Secret's values**, in its spec on the
+  plane; how it rests and who can read it is under
+  [How a Secret is copied, and where the copy rests](../architecture/control-plane.md#the-workload-api)
+  on the Architecture page.
 - **An `openclaw` `host` needs `tlsSecretName` and `trustedProxies`, and is fixed at creation.**
   See "The rules for `host`" under [openclaw](#openclaw).
 - **`openclaw` needs a node with about 3 GiB of memory allocatable.** `s-1vcpu-2gb` is too small.

@@ -1,0 +1,29 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3, item 3). The
+# hermes preset with spec.hermes.contextBundle, applied onto the plane itself
+# through ProviderConfig local: the five Objects of the preset without a host
+# plus a second copied Secret (<name>-context, from hermes-context-probe,
+# secret-hermes-context.yaml), which the init container context-bundle alone
+# reads. No Pod runs here; verify reads the rendered Deployment and runs the
+# init container's script by hand against a local stub. The url is FAKE (the
+# reserved .invalid TLD) and not a secret; the stub serves under its path.
+# verify reads the url and derives its admission cases from this file with
+# sed (README.md, "Derived cases"): keep the contextBundle url on a line of
+# its own, indented by six spaces and unquoted, with a path, and the
+# contextBundle secretRef name on a line of its own, indented by eight spaces.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-hermes-bundle
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: hermes
+  targetNamespace: workload-hermes-bundle
+  hermes:
+    secretRef:
+      name: hermes-probe-env
+    contextBundle:
+      url: https://bundle.probe.invalid/api/deploy/hermes-context-bundle
+      secretRef:
+        name: hermes-context-probe

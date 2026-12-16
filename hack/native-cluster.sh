@@ -166,17 +166,45 @@
 # Admission baseline, with no ServiceAccount token, no privilege escalation and
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
-# Ready=False on the Deployment, since nothing schedules Pods here; the
-# openclaw preset must pass its admission cases, refuse a host or a
-# trustedProxies list changed after creation, and apply its seven objects
+# Ready=False on the Deployment, since nothing schedules Pods here; with
+# spec.hermes.contextBundle (workload-hermes-bundle.yaml, section 3a of
+# workload_probe) the XRD must refuse a bundle Secret that is also the env
+# Secret, a block without its url, and a url that is not https://, has a
+# query string or has user info; and the preset must render a second copied
+# Secret, <name>-context, holding the one key HERMES_CONTEXT_BUNDLE_TOKEN,
+# an init container context-bundle that alone reads it (same image, the url as
+# a plain env value, the token by secretKeyRef and no envFrom, CHOWN and
+# DAC_OVERRIDE added back after drop ALL) and status.objects one higher. The
+# copy goes through the Object <name>-context-secret, and provider-kubernetes
+# writes what it copies by patchesFrom into that Object's own
+# spec.forProvider.manifest.data on the plane, base64: so the token is in that
+# one Object's spec and in no other composed Object's, the Object is stored
+# encrypted in etcd like every other resource type, and neither the applier
+# nor the dashboard's read-only identity may read Objects through the API.
+# The hermes Workload without the block gets none of it. The init container's
+# script is then taken from the rendered Deployment and run with the host's
+# python3 against a local HTTPS stub that verify starts on 127.0.0.1:18099
+# (VERIFY_CONTEXT_BUNDLE_PORT; hack/fixtures/workload/context-bundle-stub.py,
+# a self-signed certificate made with openssl) and stops by its pid: a first
+# fetch that writes the four files and the marker (a timestamp and the sha256
+# of the URL), a 404 on a first boot, a wrong token over kept files, a 302
+# that is not followed, an http:// URL (the script's own refusal, behind the
+# XRD's), a failed fetch from another URL over files it must not keep, a
+# second fetch that replaces the files, three symbolic links planted in its
+# way (context, SOUL.md, a temporary name) that must not take a write outside
+# the home, and no token value in any output. VERIFY_SLOW_CONTEXT_BUNDLE=1
+# adds a body that drips past the script's 30 s deadline (about 100 s for its
+# three attempts, so it is opt-in and otherwise one SKIP line). Nothing is
+# pinned for that: without python3 or openssl on the host those runs are one
+# SKIP line. The openclaw preset must pass its admission cases, refuse a host
+# or a trustedProxies list changed after creation, and apply its seven objects
 # with a host (section 3b of workload_probe, whose comments own the list of
 # cases); without a host it must apply six, with no Ingress, no allowed origin
-# and no trusted proxy (section 3c); the helm
-# preset must render its Release, which is installed only with
-# VERIFY_LIVE_HELM=1 (provider-helm pulls the chart from the internet); and
-# deleting the XRs must remove Objects, Releases and target namespaces by
-# themselves. Harness only: `local` hands the plane's admin identity to anyone
-# who can create a Workload in workload-probe.
+# and no trusted proxy (section 3c); the helm preset must render its Release,
+# which is installed only with VERIFY_LIVE_HELM=1 (provider-helm pulls the
+# chart from the internet); and deleting the XRs must remove Objects, Releases
+# and target namespaces by themselves. Harness only: `local` hands the plane's
+# admin identity to anyone who can create a Workload in workload-probe.
 #
 # Workload publish (Phase 3 item 4): a Workload with spec.publish.railway names
 # a RailwayPublishTarget (targetRef.name), the cluster-scoped, operator-owned
@@ -427,6 +455,13 @@ export CONTROL_PLANE_DASHBOARD_PUBLIC="${CONTROL_PLANE_DASHBOARD_PUBLIC:-true}"
 export CONTROL_PLANE_DASHBOARD_PUBLIC_PORT="${CONTROL_PLANE_DASHBOARD_PUBLIC_PORT:-18097}"
 export CONTROL_PLANE_DASHBOARD_PUBLIC_BIND="${CONTROL_PLANE_DASHBOARD_PUBLIC_BIND:-127.0.0.1}"
 export RAILWAY_PUBLIC_DOMAIN="${RAILWAY_PUBLIC_DOMAIN:-control-plane.test}"
+# Not a port of the plane: `verify` itself listens here, on loopback, for the
+# seconds it runs the hermes context-bundle script against its HTTPS stub
+# (workload_context_bundle_runs). Beside the plane's shifted ports and past
+# 18098, which the dashboard checks name without binding; set it to move the
+# stub off a port something else on this host holds. Not exported: nothing the
+# supervisor starts reads it.
+VERIFY_CONTEXT_BUNDLE_PORT="${VERIFY_CONTEXT_BUNDLE_PORT:-18099}"
 # up and verify are separate processes, so the per-run password lives in a mode
 # 600 file under $HOME_DIR: `up` writes a fresh one, `verify` reads it, `down`
 # removes it. A CONTROL_PLANE_DASHBOARD_PASSWORD the caller exported wins and no file is
@@ -1911,12 +1946,35 @@ workload_publish_value() {
 # workload_publish_value_is NS NAME VALUE: publish Secret NAME holds VALUE.
 workload_publish_value_is() { [ "$(workload_publish_value "$1" "$2")" = "$3" ]; }
 
-# workload_jsonpath_is NS XR JSONPATH WANT: one field of a Workload, compared
-# exactly. A failed read is false, never an empty match.
-workload_jsonpath_is() {
+# workload_resource_jsonpath_is RESOURCE NS NAME JSONPATH WANT: one jsonpath
+# read of a namespaced object, compared exactly. A failed read is false, never
+# an empty match.
+workload_resource_jsonpath_is() {
   local got
-  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o "jsonpath=$3" 2>/dev/null)" || return 1
-  [ "$got" = "$4" ]
+  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$2" get "$1" "$3" -o "jsonpath=$4" 2>/dev/null)" || return 1
+  [ "$got" = "$5" ]
+}
+
+# workload_jsonpath_is NS XR JSONPATH WANT: one field of a Workload.
+workload_jsonpath_is() { workload_resource_jsonpath_is workloads.platform.railway.crossplane.io "$@"; }
+
+# workload_secret_keys NS NAME: the key names of a Secret's data, one per line
+# and sorted (a go-template over the map prints the names). No value is read.
+workload_secret_keys() {
+  "$BIN/kubectl" --kubeconfig "$KC" -n "$1" get secret "$2" \
+    -o 'go-template={{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null
+}
+
+# workload_secret_keys_match SRC_NS SRC DST_NS DST [WANT]: Secret DST holds the
+# keys of Secret SRC and no other: both lists read, the source's not empty,
+# the two equal. With WANT, the list must also be exactly WANT (the names
+# joined by one space). A failed read is false. Keys only, never a value.
+workload_secret_keys_match() {
+  local a b
+  a="$(workload_secret_keys "$1" "$2")" && [ -n "$a" ] || return 1
+  b="$(workload_secret_keys "$3" "$4")" || return 1
+  [ "$a" = "$b" ] || return 1
+  [ "$#" -lt 5 ] || [ "$(printf '%s' "$b" | tr '\n' ' ')" = "$5" ]
 }
 
 # workload_publish_status_is NS XR WANT: the whole publish verdict of a
@@ -2214,6 +2272,1016 @@ workload_publish_probe() {
     wait_until 120 workload_publish_removed "$ns" "$xr_p"
 }
 
+# ------------------------------------------------------------------------------
+# Helpers of the context-bundle checks (workload_probe, section 3a;
+# workload_context_bundle_probe at their end). workload_context_* like the
+# publish helpers above; they run inside verify (they read BIN and KC), except
+# the ones that only read the files of one script run, which take the work
+# directory as their first argument.
+# ------------------------------------------------------------------------------
+
+# The path the stub serves the bundle under: the path of the fixture's URL,
+# which workload_context_bundle_probe derives from the url it reads there
+# (workload_context_path), so it is written in the fixture alone. And the four
+# files the init container's script fetches, in its order: the harness's own
+# list, which one check compares with the script's FILES tuple.
+WORKLOAD_CONTEXT_PATH=""
+WORKLOAD_CONTEXT_FILES="SOUL.md soul.md system_prompt.md doctrine.md"
+# What the runs append to the bundle's URL to get "another bundle URL": a path
+# the stub does not serve, so every request there answers 404.
+WORKLOAD_CONTEXT_MOVED=-moved
+
+# workload_context_path URL: print the path of an https:// URL without a
+# trailing slash (what the script requests under); false when it has none.
+workload_context_path() {
+  local rest="${1#https://}"
+  case "$rest" in */?*) ;; *) return 1 ;; esac
+  rest="/${rest#*/}"
+  printf '%s' "${rest%/}"
+}
+
+# workload_context_deployment_is NS DEPLOYMENT JSONPATH WANT: one field of a
+# Deployment.
+workload_context_deployment_is() { workload_resource_jsonpath_is deployment "$@"; }
+
+# workload_context_env_keys NS ENV_SECRET TARGET_NS COPY: the agent's env
+# Secret COPY holds the keys of ENV_SECRET and nothing else, and no key of it
+# names the bundle (keys only, workload_secret_keys_match).
+workload_context_env_keys() {
+  local b
+  workload_secret_keys_match "$1" "$2" "$3" "$4" || return 1
+  b="$(workload_secret_keys "$3" "$4")" || return 1
+  case "$b" in *HERMES_CONTEXT_BUNDLE*) return 1 ;; esac
+  return 0
+}
+
+# workload_context_object_is NS XR TARGET_NS SOURCE: the Object
+# <XR>-context-secret, in two reads. First as the Composition renders it:
+# composed from XR under the name context-secret, its manifest an Opaque v1
+# Secret <XR>-context in TARGET_NS with no stringData, one patchesFrom
+# reference that copies `data` from Secret SOURCE in NS, and one dependsOn, on
+# <XR>-namespace. The reference fields are read with [*], which prints only the
+# entries that have them. Then as provider-kubernetes leaves it once it has
+# reconciled: it writes the value it copied into the Object's own
+# spec.forProvider.manifest.data (the Composition renders no data there), so
+# that map must hold exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN. Key names
+# only, by a go-template over the map: the value is never read. A failed read
+# or an empty map is false (the Object has not been reconciled yet; the caller
+# waits).
+workload_context_object_is() {
+  local got keys
+  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'jsonpath={.metadata.labels.crossplane\.io/composite}|{.metadata.annotations.crossplane\.io/composition-resource-name}|{.spec.forProvider.manifest.apiVersion}/{.spec.forProvider.manifest.kind}|{.spec.forProvider.manifest.metadata.name}|{.spec.forProvider.manifest.metadata.namespace}|{.spec.forProvider.manifest.type}|{.spec.forProvider.manifest.stringData}|{.spec.references[*].patchesFrom.kind}/{.spec.references[*].patchesFrom.name}/{.spec.references[*].patchesFrom.namespace}/{.spec.references[*].patchesFrom.fieldPath}>{.spec.references[*].toFieldPath}|{.spec.references[*].dependsOn.name}' 2>/dev/null)" || return 1
+  [ "$got" = "$2|context-secret|v1/Secret|$2-context|$3|Opaque||Secret/$4/$1/data>data|$2-namespace" ] || return 1
+  keys="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'go-template={{range $k, $v := .spec.forProvider.manifest.data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null)" || return 1
+  [ "$keys" = "HERMES_CONTEXT_BUNDLE_TOKEN" ]
+}
+
+# workload_context_deployment_waits NS XR: the Object that carries XR's
+# Deployment (found by its composition-resource-name) lists <XR>-context-secret
+# among its dependsOn references, so the Deployment is not applied before the
+# Secret its init container reads.
+workload_context_deployment_waits() {
+  local n refs
+  n="$(composed_resources "$BIN/kubectl" "$KC" "$1" "$2" object.kubernetes.m.crossplane.io | grep ' deployment$' | cut -d' ' -f1)" || return 1
+  [ -n "$n" ] || return 1
+  refs="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$n" \
+    -o 'jsonpath={.spec.references[*].dependsOn.name}' 2>/dev/null)" || return 1
+  case " $refs " in *" $2-context-secret "*) return 0 ;; esac
+  return 1
+}
+
+# workload_context_init_env NS DEPLOYMENT URL CONTEXT_SECRET: the environment
+# of the init container (initContainers[0]) as the Composition promises it:
+# exactly three variables, in this order: HERMES_HOME with the value
+# /opt/data, HERMES_CONTEXT_BUNDLE_URL with the value URL (the Workload's
+# spec.hermes.contextBundle.url, a plain value by design) and
+# HERMES_CONTEXT_BUNDLE_TOKEN with no value of its own, taken from the key
+# HERMES_CONTEXT_BUNDLE_TOKEN of Secret CONTEXT_SECRET by secretKeyRef; and no
+# envFrom at all, so no other key of that Secret, and no other Secret or
+# ConfigMap, reaches the container. Field by field, not one joined string: a
+# URL may hold the separator.
+workload_context_init_env() {
+  local c='{.spec.template.spec.initContainers[0]'
+  workload_context_deployment_is "$1" "$2" "${c}.env[*].name}" "HERMES_HOME HERMES_CONTEXT_BUNDLE_URL HERMES_CONTEXT_BUNDLE_TOKEN" || return 1
+  workload_context_deployment_is "$1" "$2" "${c}.env[0].value}" "/opt/data" || return 1
+  workload_context_deployment_is "$1" "$2" "${c}.env[1].value}" "$3" || return 1
+  workload_context_deployment_is "$1" "$2" "${c}.env[1].valueFrom}" "" || return 1
+  workload_context_deployment_is "$1" "$2" "${c}.env[2].value}" "" || return 1
+  workload_context_deployment_is "$1" "$2" \
+    "${c}.env[2].valueFrom.secretKeyRef.name}/${c}.env[2].valueFrom.secretKeyRef.key}" "$4/HERMES_CONTEXT_BUNDLE_TOKEN" || return 1
+  workload_context_deployment_is "$1" "$2" "${c}.envFrom}" ""
+}
+
+# The fixture's token and its base64 form (what a Secret's data holds), set by
+# workload_context_token for the helpers below. Never printed and never an
+# argument of a process.
+_workload_context_tok="" _workload_context_b64=""
+# workload_context_token SECRET_FIXTURE: read the token from SECRET_FIXTURE by
+# sed into _workload_context_tok and its base64 form into
+# _workload_context_b64 (base64 reads the value on stdin, from a builtin). A
+# fixture without the line, or an empty value, is false.
+workload_context_token() {
+  _workload_context_tok=""; _workload_context_b64=""
+  _workload_context_tok="$(sed -n 's/^  HERMES_CONTEXT_BUNDLE_TOKEN: //p' "$1")" || return 1
+  [ -n "${_workload_context_tok}" ] || return 1
+  _workload_context_b64="$(printf '%s' "${_workload_context_tok}" | base64 | tr -d '\n')" || return 1
+  [ -n "${_workload_context_b64}" ]
+}
+
+# workload_context_spec_scoped NS XR SECRET_FIXTURE: where the token is among
+# the Objects composed from XR. provider-kubernetes writes the value it copies
+# by patchesFrom into the copying Object's own spec.forProvider.manifest.data,
+# base64, so the token cannot be absent from every spec; what is asserted is
+# its scope. Each composed Object (names from composed_resources) is read on
+# its own, its spec in one piece as kubectl prints it:
+#   - <XR>-context-secret holds the base64 form (it is the one copy on the
+#     plane outside the two Secrets);
+#   - no other Object (the Deployment's manifest, the env Secret's Object, the
+#     namespace, the pvc, the service) holds the base64 form;
+#   - no Object at all holds the plain form;
+#   - the Deployment's Object names HERMES_CONTEXT_BUNDLE_TOKEN (the variable,
+#     with its secretKeyRef), so an empty or cut-off read does not pass.
+# The URL is in the Deployment's manifest by design and is not looked for. A
+# failed or empty read of any Object, or a list without the context-secret or
+# the deployment Object, is false. The values are compared with builtins
+# (workload_context_token), never printed.
+workload_context_spec_scoped() {
+  local list name crn spec holder=0 dep=0
+  workload_context_token "$3" || return 1
+  list="$(composed_resources "$BIN/kubectl" "$KC" "$1" "$2" object.kubernetes.m.crossplane.io)" || return 1
+  [ -n "$list" ] || return 1
+  while read -r name crn; do
+    [ -n "$name" ] || continue
+    spec="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$name" -o 'jsonpath={.spec}' 2>/dev/null)" || return 1
+    [ -n "$spec" ] || return 1
+    case "$spec" in *"${_workload_context_tok}"*) return 1 ;; esac
+    if [ "$name" = "$2-context-secret" ]; then
+      case "$spec" in *"${_workload_context_b64}"*) holder=1 ;; *) return 1 ;; esac
+    else
+      case "$spec" in *"${_workload_context_b64}"*) return 1 ;; esac
+    fi
+    if [ "$crn" = deployment ]; then
+      case "$spec" in *HERMES_CONTEXT_BUNDLE_TOKEN*) dep=1 ;; *) return 1 ;; esac
+    fi
+  done <<<"$list"
+  [ "$holder" = 1 ] && [ "$dep" = 1 ]
+}
+
+# What workload_context_object_encrypted read, for the caller's message after
+# a FAIL (check silences the helper): the first 24 bytes of the stored value,
+# unprintable bytes shown as '?', or nothing when the key could not be read.
+# The stated exception to "values are never printed": those bytes are where
+# the encryption header belongs, of a value that just failed the check, as the
+# "secrets are encrypted at rest" check prints them for its Secret.
+_workload_context_stored=""
+# workload_context_object_encrypted NS XR SECRET_FIXTURE: the Object
+# <XR>-context-secret, whose spec holds the token, is encrypted at rest. Its
+# etcd key, /registry/kubernetes.m.crossplane.io/objects/NS/<XR>-context-secret
+# (group, plural, namespace, name: the layout of every namespaced custom
+# resource), is read once with ectl; the value must start with
+# k8s:enc:secretbox:v1: and hold neither the token nor its base64 form.
+# The value is binary and a shell variable cannot hold it, so the one read is
+# kept as base64 (never written to a file): 21 bytes are seven groups of three,
+# so a value starts with the header exactly when its base64 starts with the
+# header's base64, and the search for the two forms is made on the decoded
+# bytes, the patterns handed to grep through a file descriptor from a builtin.
+# grep -c, not -q: it reads its whole input, so no pipe is closed early under
+# pipefail. A key that is missing or cannot be read is false.
+workload_context_object_encrypted() {
+  local key="/registry/kubernetes.m.crossplane.io/objects/$1/$2-context-secret" val pre n
+  _workload_context_stored=""
+  workload_context_token "$3" || return 1
+  val="$(ectl get "$key" --print-value-only 2>/dev/null | base64 | tr -d '\n')" || return 1
+  [ -n "$val" ] || return 1
+  _workload_context_stored="$(printf '%s' "${val:0:32}" | base64 -d 2>/dev/null | LC_ALL=C tr -c '[:print:]' '?')" || _workload_context_stored=""
+  pre="$(printf 'k8s:enc:secretbox:v1:' | base64 | tr -d '\n')" || return 1
+  case "$val" in "$pre"*) ;; *) return 1 ;; esac
+  n="$(printf '%s' "$val" | base64 -d 2>/dev/null \
+    | LC_ALL=C grep -caF -f <(printf '%s\n' "${_workload_context_tok}" "${_workload_context_b64}"))" || true
+  [ "$n" = 0 ]
+}
+
+# workload_context_status_clean NS XR SECRET_FIXTURE: what the Object
+# <XR>-context-secret reports of the target's copy. status.atProvider.manifest
+# must be there and be a Secret (an Object that has no observation yet, or a
+# failed read, is false: the caller waits), and, read in one piece, must hold
+# neither the token nor its base64 form: the supervisor starts
+# provider-kubernetes with --sanitize-secrets, which is expected to redact the
+# data of an observed Secret in the status (and does nothing for the spec, see
+# workload_context_spec_scoped). Compared with builtins, never printed.
+workload_context_status_clean() {
+  local kind st
+  workload_context_token "$3" || return 1
+  kind="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'jsonpath={.status.atProvider.manifest.kind}' 2>/dev/null)" || return 1
+  [ "$kind" = Secret ] || return 1
+  st="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" \
+    -o 'jsonpath={.status.atProvider.manifest}' 2>/dev/null)" || return 1
+  [ -n "$st" ] || return 1
+  case "$st" in *"${_workload_context_tok}"*|*"${_workload_context_b64}"*) return 1 ;; esac
+  return 0
+}
+
+# workload_context_objects_unreadable KUBECONFIG NS [KUBECTL ARGS...]: the
+# identity of KUBECONFIG may neither get nor list provider-kubernetes Objects
+# in NS, asked with its own credentials (reader_can_i: a "no" is read from the
+# answer, so an unreachable API server or an unreadable kubeconfig is false).
+# The Object <xr>-context-secret holds the bundle token in its spec, so this
+# is what keeps the token from an identity that cannot read Secrets either.
+workload_context_objects_unreadable() {
+  local kc="$1" ns="$2"; shift 2
+  reader_can_i no "$BIN/kubectl" "$kc" "$@" get objects.kubernetes.m.crossplane.io -n "$ns" \
+    && reader_can_i no "$BIN/kubectl" "$kc" "$@" list objects.kubernetes.m.crossplane.io -n "$ns"
+}
+
+# workload_context_agent_clean NS DEPLOYMENT ENV_SECRET CONTEXT_SECRET: the
+# bundle's token stays out of the agent. The Deployment's only container is
+# hermes, its envFrom names ENV_SECRET alone (no second Secret, no ConfigMap),
+# and nothing in the whole container, read as kubectl prints the object,
+# mentions CONTEXT_SECRET or either bundle variable. A read that fails or
+# comes back empty is false.
+workload_context_agent_clean() {
+  local c
+  workload_context_deployment_is "$1" "$2" \
+    '{.spec.template.spec.containers[*].name}|{.spec.template.spec.containers[0].envFrom[*].secretRef.name}|{.spec.template.spec.containers[0].envFrom[*].configMapRef.name}' \
+    "hermes|$3|" || return 1
+  c="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get deployment "$2" -o 'jsonpath={.spec.template.spec.containers[0]}' 2>/dev/null)" || return 1
+  [ -n "$c" ] || return 1
+  case "$c" in *"$4"*|*HERMES_CONTEXT_BUNDLE*) return 1 ;; esac
+  return 0
+}
+
+# workload_context_absent NS XR TARGET_NS: a hermes Workload without
+# spec.hermes.contextBundle got nothing of it: its Deployment has no
+# initContainers, there is no Object <XR>-context-secret and no Secret
+# <XR>-context, and its Objects are the six of the preset with a host. Every
+# read must succeed (--ignore-not-found turns "absent" into an empty answer),
+# so a dead API server cannot pass as "none".
+workload_context_absent() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") out
+  out="$("${k[@]}" -n "$3" get deployment "$2" -o 'jsonpath={.spec.template.spec.initContainers}' 2>/dev/null)" || return 1
+  [ -z "$out" ] || return 1
+  out="$("${k[@]}" -n "$1" get object.kubernetes.m.crossplane.io "$2-context-secret" --ignore-not-found -o name 2>/dev/null)" || return 1
+  [ -z "$out" ] || return 1
+  out="$("${k[@]}" -n "$3" get secret "$2-context" --ignore-not-found -o name 2>/dev/null)" || return 1
+  [ -z "$out" ] || return 1
+  out="$(composed_resources "$BIN/kubectl" "$KC" "$1" "$2" object.kubernetes.m.crossplane.io | cut -d' ' -f2 | sort | tr '\n' ' ')" || return 1
+  [ "$out" = "deployment ingress namespace pvc secret service " ]
+}
+
+# workload_context_tree DIR: print what DIR holds, for a before-and-after
+# comparison: one line per entry below it, sorted by path: a symbolic link
+# with its target (listed, never followed), a regular file with its mode and
+# sha256, a directory with its mode. Paths are relative to DIR, so two copies
+# of one tree print the same. Only find options every find has (the one on
+# this host has no -printf), with stat and readlink for the rest.
+#
+# All or nothing: the listing is built in a variable and printed only once it
+# is whole, so no caller compares a partial one. False, with nothing on stdout
+# and the reason (a path, never a content) on stderr, when DIR cannot be
+# entered; when find or sort fails (their output is collected and their status
+# read before the loop: a pipeline into the loop would report the loop's
+# status and hide theirs); when readlink, stat or sha256sum fails or answers
+# something that is not a target, a mode or a digest; or when an entry is gone
+# by the time it is looked at. An empty DIR is an empty listing and true: the
+# callers are the ones that refuse an empty .before.
+workload_context_tree() {
+  ( bad() { printf 'workload_context_tree: %s\n' "$*" >&2; exit 1; }
+    cd "$1" || exit 1
+    found="$(find . -mindepth 1)" || bad "find failed in $1"
+    [ -n "$found" ] || exit 0
+    sorted="$(LC_ALL=C sort <<< "$found")" || bad "sort failed on the entries of $1"
+    [ -n "$sorted" ] || bad "sort printed nothing for the entries of $1"
+    out=""
+    while IFS= read -r p; do
+      if [ -L "$p" ]; then
+        t="$(readlink "$p")" || bad "readlink failed on $1/$p"
+        [ -n "$t" ] || bad "readlink printed no target for $1/$p"
+        out+="l $p -> $t"$'\n'
+      elif [ -f "$p" ]; then
+        h="$(sha256sum < "$p")" || bad "sha256sum failed on $1/$p"
+        h="${h%% *}"
+        [[ "$h" =~ ^[0-9a-f]{64}$ ]] || bad "sha256sum printed no digest for $1/$p"
+        m="$(stat -c %a "$p")" || bad "stat failed on $1/$p"
+        [[ "$m" =~ ^[0-7]+$ ]] || bad "stat printed no mode for $1/$p"
+        out+="f $m $p $h"$'\n'
+      elif [ -d "$p" ]; then
+        m="$(stat -c %a "$p")" || bad "stat failed on $1/$p"
+        [[ "$m" =~ ^[0-7]+$ ]] || bad "stat printed no mode for $1/$p"
+        out+="d $m $p"$'\n'
+      elif [ -e "$p" ]; then
+        out+="o $p"$'\n'
+      else
+        bad "$1/$p was listed by find and is gone"
+      fi
+    done <<< "$sorted"
+    printf '%s' "$out" )
+}
+
+# workload_context_bundle_runs CTX PORT STUB SECRET_FIXTURE [SLOW]: start the
+# HTTPS stub (STUB, hack/fixtures/workload/context-bundle-stub.py) on
+# 127.0.0.1:PORT and run the init container's script, CTX/context-bundle.py as
+# extracted from the rendered Deployment, ten times against it with the host's
+# python3 (eleven when SLOW is 1). It asserts nothing about the runs: each
+# leaves CTX/<run>.out (stdout and stderr), CTX/<run>.rc (exit status) and
+# CTX/<run>.requests (what the stub saw during it) for the checks to read once
+# the stub is gone; CTX/url holds the bundle URL the runs used (not a secret)
+# and CTX/<dir>.before what workload_context_tree printed for <dir> before the
+# run that must leave it alone. Returns 1, with the reason in CTX/setup.err,
+# when the certificate, the stub or a home directory could not be made, or the
+# stub died on the way.
+#
+# The runs, in order (the four that fail on a 404 or a 302 cost about 4 s
+# each: three attempts, 2 s apart). "outside-<x>" is a directory beside the
+# homes, never under one:
+#   run-a  the stub serves "bundle-one"; empty home-a (kept as home-a.after-a)
+#   run-b  system_prompt.md answers 404; empty home-b
+#   run-c  the stub serves "bundle-two", the script has the wrong token; home-a
+#          again (kept as home-a.after-c)
+#   run-d  every file answers 302 to a path that would answer 200; empty home-d
+#   run-e  the URL is http://; empty home-e
+#   run-f  the URL is another one (the bundle's with -moved appended, where the
+#          stub answers 404); home-f, a copy of home-a.after-a
+#   run-g  the stub serves "bundle-two"; home-a again
+#   run-h  the stub serves "bundle-two"; home-h, whose context is a symbolic
+#          link to outside-h, a copy of the context directory run-a wrote (so
+#          a marker of this very URL can be reached through the link)
+#   run-i  the stub serves "bundle-two"; home-i, a copy of home-a.after-a whose
+#          SOUL.md is a symbolic link to the file outside-i/target
+#   run-j  the stub serves "bundle-two"; home-j, empty but for
+#          .SOUL.md.bundle-tmp (the script's temporary name for SOUL.md), a
+#          symbolic link to the file outside-j/target
+#   run-s  SLOW only: the stub sends the headers of SOUL.md and then one byte
+#          every 2 s for 45 s, past the script's 30 s deadline; empty home-s.
+#          Three attempts, so about 100 s.
+#
+# The body is a subshell, so the stub's lifetime is this function's: the EXIT
+# trap stops it, by its own pid and nothing else, on every way out (a failed
+# step, the end, a signal to verify), and the stub ends by itself once this
+# shell is gone, should the shell be KILLed. The subshell also drops the
+# harness's secrets and any proxy setting from the environment the stub and
+# the script inherit, and makes its files with umask 077.
+#
+# The tokens are fake, and still never an argument of a process: the one the
+# stub expects is the fixture's (SECRET_FIXTURE, read by workload_context_token
+# and written by a builtin into a file the stub opens), the wrong one a
+# literal written by a builtin, and the script gets either as an environment
+# variable read from its file by the shell.
+# SSL_CERT_FILE makes the stub's self-signed certificate the only trust root
+# of the script's TLS verification, which stays on.
+workload_context_bundle_runs() (
+  ctx="$1"; port="$2"; stub="$3"; secret="$4"; slow="${5:-}"
+  url="https://127.0.0.1:${port}${WORKLOAD_CONTEXT_PATH}"
+  stub_pid=""
+  fail() { printf '%s\n' "$*" > "$ctx/setup.err"; exit 1; }
+  # What a preparation step printed last (cp, ln, find: paths, never a value).
+  why() { tail -n 1 "$ctx/prep.err" 2>/dev/null | cut -c1-200; }
+  stop_stub() {
+    [ -n "$stub_pid" ] || return 0
+    kill "$stub_pid" 2>/dev/null || true
+    wait "$stub_pid" 2>/dev/null || true
+    stub_pid=""
+  }
+  trap stop_stub EXIT
+  trap 'exit 130' INT TERM HUP
+  umask 077
+  unset RAILWAY_TOKEN DIGITALOCEAN_TOKEN CONTROL_PLANE_ENCRYPTION_KEY CONTROL_PLANE_DASHBOARD_PASSWORD \
+    http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY SSL_CERT_DIR
+  export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+
+  [ -n "${WORKLOAD_CONTEXT_PATH}" ] || fail "the bundle's path is not set (workload_context_bundle_probe derives it from the fixture's url)"
+  mkdir "$ctx/stub" "$ctx/home-a" "$ctx/home-b" "$ctx/home-d" "$ctx/home-e" "$ctx/home-h" "$ctx/home-j" \
+    "$ctx/outside-i" "$ctx/outside-j" \
+    || fail "could not make the stub's state directory and the script's home directories under ${ctx}"
+  printf '%s' "$url" > "$ctx/url"
+  workload_context_token "$secret" || fail "no '  HERMES_CONTEXT_BUNDLE_TOKEN: <value>' line in ${secret##*/}: its layout changed"
+  printf '%s' "${_workload_context_tok}" > "$ctx/stub/token"
+  [ -s "$ctx/stub/token" ] || fail "the stub's token file could not be written under ${ctx}"
+  printf '%s' probe-wrong-token > "$ctx/wrong.token"
+  ! cmp -s "$ctx/stub/token" "$ctx/wrong.token" || fail "the token in ${secret##*/} is the harness's wrong-token value; change one of them"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$ctx/stub.key" -out "$ctx/stub.crt" -days 2 \
+    -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 >"$ctx/openssl.log" 2>&1 \
+    || fail "openssl could not make the stub's self-signed certificate (req -x509 -addext needs OpenSSL 1.1.1 or later): $(tail -n 1 "$ctx/openssl.log" 2>/dev/null | cut -c1-200)"
+
+  python3 "$stub" "$ctx/stub" "$port" "$ctx/stub.crt" "$ctx/stub.key" "${WORKLOAD_CONTEXT_PATH}" >"$ctx/stub.log" 2>&1 &
+  stub_pid=$!
+  printf '%s\n' "$stub_pid" > "$ctx/stub.pid"
+  i=0
+  while [ ! -f "$ctx/stub/ready" ]; do
+    kill -0 "$stub_pid" 2>/dev/null \
+      || fail "the stub exited before it listened on 127.0.0.1:${port} (if the port is taken, set VERIFY_CONTEXT_BUNDLE_PORT to a free one): $(tail -n 1 "$ctx/stub.log" 2>/dev/null | cut -c1-200)"
+    i=$((i+1))
+    [ "$i" -le 50 ] || fail "the stub was not listening on 127.0.0.1:${port} after 10 s"
+    sleep 0.2
+  done
+
+  # run NAME HOME URL TOKEN_FILE MODE: one run of the script with the stub in
+  # MODE. The log is emptied first, so NAME.requests is this run's alone.
+  run() {
+    local rc=0
+    printf '%s\n' "$5" > "$ctx/stub/mode"
+    : > "$ctx/stub/requests.log"
+    HERMES_HOME="$2" HERMES_CONTEXT_BUNDLE_URL="$3" HERMES_CONTEXT_BUNDLE_TOKEN="$(<"$4")" SSL_CERT_FILE="$ctx/stub.crt" \
+      python3 "$ctx/context-bundle.py" >"$ctx/$1.out" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$ctx/$1.rc"
+    cp "$ctx/stub/requests.log" "$ctx/$1.requests"
+  }
+  run run-a "$ctx/home-a" "$url" "$ctx/stub/token" "serve bundle-one"
+  # -p: the copies keep the modes the script gave its files, which the checks
+  # read off them (home-a itself is written again by run-g).
+  cp -Rp "$ctx/home-a" "$ctx/home-a.after-a" || fail "could not copy home-a after run-a"
+  run run-b "$ctx/home-b" "$url" "$ctx/stub/token" "missing bundle-one system_prompt.md"
+  run run-c "$ctx/home-a" "$url" "$ctx/wrong.token" "serve bundle-two"
+  cp -Rp "$ctx/home-a" "$ctx/home-a.after-c" || fail "could not copy home-a after run-c"
+  run run-d "$ctx/home-d" "$url" "$ctx/stub/token" "redirect bundle-one"
+  run run-e "$ctx/home-e" "http://127.0.0.1:${port}${WORKLOAD_CONTEXT_PATH}" "$ctx/stub/token" "serve bundle-one"
+  # The URL changed: the files and the marker of run-a, a URL the stub does
+  # not serve (404, whatever the mode), the right token.
+  { cp -Rp "$ctx/home-a.after-a" "$ctx/home-f" && workload_context_tree "$ctx/home-f" > "$ctx/home-f.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-f (a copy of home-a after run-a): $(why)"
+  run run-f "$ctx/home-f" "${url}${WORKLOAD_CONTEXT_MOVED}" "$ctx/stub/token" "serve bundle-two"
+  run run-g "$ctx/home-a" "$url" "$ctx/stub/token" "serve bundle-two"
+  # Symbolic links in the script's way, as an agent that owns the volume
+  # between two boots could leave them. The stub answers 200 to all three
+  # runs, so only the script stands between the download and the link. The
+  # links are absolute, and each outside directory is listed before its run.
+  { cp -Rp "$ctx/home-a.after-a/context" "$ctx/outside-h" && ln -s "$ctx/outside-h" "$ctx/home-h/context" \
+    && workload_context_tree "$ctx/outside-h" > "$ctx/outside-h.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-h (context a symbolic link to outside-h): $(why)"
+  run run-h "$ctx/home-h" "$url" "$ctx/stub/token" "serve bundle-two"
+  { cp -Rp "$ctx/home-a.after-a" "$ctx/home-i" && rm "$ctx/home-i/SOUL.md" \
+    && printf '%s\n' "outside-i target" > "$ctx/outside-i/target" && ln -s "$ctx/outside-i/target" "$ctx/home-i/SOUL.md" \
+    && workload_context_tree "$ctx/outside-i" > "$ctx/outside-i.before" \
+    && workload_context_tree "$ctx/home-i" > "$ctx/home-i.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-i (SOUL.md a symbolic link to outside-i/target): $(why)"
+  run run-i "$ctx/home-i" "$url" "$ctx/stub/token" "serve bundle-two"
+  { printf '%s\n' "outside-j target" > "$ctx/outside-j/target" && ln -s "$ctx/outside-j/target" "$ctx/home-j/.SOUL.md.bundle-tmp" \
+    && workload_context_tree "$ctx/outside-j" > "$ctx/outside-j.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-j (.SOUL.md.bundle-tmp a symbolic link to outside-j/target): $(why)"
+  run run-j "$ctx/home-j" "$url" "$ctx/stub/token" "serve bundle-two"
+  if [ "$slow" = 1 ]; then
+    mkdir "$ctx/home-s" || fail "could not make home-s under ${ctx}"
+    run run-s "$ctx/home-s" "$url" "$ctx/stub/token" "drip bundle-one"
+  fi
+
+  # A stub that died on the way would make "no request seen" trivially true.
+  kill -0 "$stub_pid" 2>/dev/null || fail "the stub died during the runs: $(tail -n 1 "$ctx/stub.log" 2>/dev/null | cut -c1-200)"
+  stop_stub
+  exit 0
+)
+
+# workload_context_exit CTX RUN STATUS LAST: RUN ended with exit status STATUS
+# and the last line it printed is "context-bundle: LAST".
+workload_context_exit() {
+  [ "$(cat "$1/$2.rc" 2>/dev/null)" = "$3" ] && [ "$(tail -n 1 "$1/$2.out" 2>/dev/null)" = "context-bundle: $4" ]
+}
+
+# workload_context_requests_at CTX RUN PATH ENTRY...: the stub's log of RUN
+# holds exactly the ENTRYs, in order, and nothing else. An ENTRY is "<file>
+# auth=<ok|bad|none> <status>" for a GET of PATH/<file>; with no ENTRY the log
+# must be there and empty.
+workload_context_requests_at() {
+  local ctx="$1" run="$2" path="$3" want="" e
+  shift 3
+  for e in "$@"; do want="${want}GET ${path}/${e}"$'\n'; done
+  [ -f "$ctx/$run.requests" ] && [ "$(cat "$ctx/$run.requests")" = "${want%$'\n'}" ]
+}
+
+# workload_context_requests CTX RUN ENTRY...: the same for the bundle's own
+# path, where every run but run-f asks.
+workload_context_requests() {
+  local ctx="$1" run="$2"
+  shift 2
+  workload_context_requests_at "$ctx" "$run" "${WORKLOAD_CONTEXT_PATH}" "$@"
+}
+
+# workload_context_requests_all CTX RUN: the stub answered 200 to all four
+# files of RUN, once each, in the script's order, each with the bearer token.
+workload_context_requests_all() {
+  workload_context_requests "$1" "$2" "SOUL.md auth=ok 200" "soul.md auth=ok 200" "system_prompt.md auth=ok 200" "doctrine.md auth=ok 200"
+}
+
+# workload_context_url_digest URL: print the sha256 of URL as the script
+# records it in the marker (64 lower-case hex over the URL's bytes, fed to
+# sha256sum on stdin from a builtin). False when no such digest comes back.
+workload_context_url_digest() {
+  local d
+  d="$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)" || return 1
+  [[ "$d" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$d"
+}
+
+# workload_context_marker HOME URL: the marker HOME/context/.bundle-fetched is
+# a regular file of mode 644 with exactly two lines and nothing else (98
+# bytes): a UTC timestamp as %Y-%m-%dT%H:%M:%SZ, then "url-sha256: " and the
+# digest of URL, computed here (workload_context_url_digest).
+workload_context_marker() {
+  local f="$1/context/.bundle-fetched" want l1="" l2=""
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
+  want="$(workload_context_url_digest "$2")" || return 1
+  [ "$(wc -l < "$f")" -eq 2 ] && [ "$(wc -c < "$f")" -eq 98 ] || return 1
+  { IFS= read -r l1 && IFS= read -r l2; } < "$f" || return 1
+  [[ "$l1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  [ "$l2" = "url-sha256: ${want}" ]
+}
+
+# workload_context_written HOME LABEL URL: HOME is what one successful run
+# from URL leaves: SOUL.md, and soul.md, system_prompt.md and doctrine.md
+# under context/, each a regular file of mode 644 holding the line the stub
+# serves for LABEL; the marker as workload_context_marker says; and nothing
+# else under HOME (six entries with the directory), so no .bundle-tmp name
+# either.
+workload_context_written() {
+  local home="$1" label="$2" n f
+  for n in ${WORKLOAD_CONTEXT_FILES}; do
+    f="$home/context/$n"; [ "$n" != SOUL.md ] || f="$home/SOUL.md"
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f")" = "$label $n" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
+  done
+  workload_context_marker "$home" "$3" || return 1
+  [ -z "$(find "$home" -name '*.bundle-tmp')" ] || return 1
+  [ "$(find "$home" -mindepth 1 | wc -l)" -eq 6 ]
+}
+
+# workload_context_untouched HOME: the script wrote nothing at all into HOME.
+workload_context_untouched() { [ -d "$1" ] && [ -z "$(ls -A "$1")" ]; }
+
+# workload_context_tree_same CTX DIR: CTX/DIR is what it was when the runs
+# listed it into CTX/DIR.before (workload_context_tree: every entry with its
+# type, mode and link target, every file's sha256), so nothing in it was
+# changed, added or removed. A listing that is missing or empty, on either
+# side, or that could not be made or read in full, is false.
+workload_context_tree_same() {
+  local now before
+  [ -s "$1/$2.before" ] || return 1
+  before="$(cat "$1/$2.before" 2>/dev/null)" || return 1
+  now="$(workload_context_tree "$1/$2" 2>/dev/null)" || return 1
+  [ -n "$before" ] && [ -n "$now" ] && [ "$now" = "$before" ]
+}
+
+# workload_context_outside_intact CTX DIR: the directory CTX/DIR, which is
+# under no home, is unchanged and gained no entry (workload_context_tree_same)
+# and holds nothing of what the stub served in the symbolic-link runs (the
+# label bundle-two, in any file below it). grep must answer 1, "read it all,
+# no match": a 2 (a file it could not read) is false, not "no match".
+workload_context_outside_intact() {
+  local rc=0
+  workload_context_tree_same "$1" "$2" || return 1
+  grep -rqF bundle-two "$1/$2" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ]
+}
+
+# The verdicts on the runs of workload_context_bundle_runs, one per check of
+# workload_context_bundle_probe; CTX is their only argument. The URL the runs
+# used is read from CTX/url.
+
+# run-a: exit 0, four files fetched at the first attempt, written as
+# workload_context_written says (the marker's two lines and its digest of the
+# run's URL included), and the stub saw the four paths once each, in the
+# script's order, each with the expected bearer header.
+workload_context_first_fetch() {
+  workload_context_exit "$1" run-a 0 "fetched and wrote 4 files" || return 1
+  [ "$(grep -cE '^context-bundle: [A-Za-z_.]+: HTTP 200, [0-9]+ bytes \(attempt 1 of 3\)$' "$1/run-a.out")" = 4 ] || return 1
+  [ -s "$1/url" ] || return 1
+  workload_context_written "$1/home-a.after-a" bundle-one "$(cat "$1/url")" || return 1
+  workload_context_requests_all "$1" run-a
+}
+
+# run-b: the third file answered 404 three times, the fourth was not asked
+# for, the two that had been downloaded were not written, exit 1.
+workload_context_first_failure() {
+  workload_context_exit "$1" run-b 1 "first fetch failed and there is nothing to keep" || return 1
+  grep -qxF "context-bundle: system_prompt.md: failed: HTTP 404 (3 attempts)" "$1/run-b.out" || return 1
+  grep -qxF "context-bundle: doctrine.md: not fetched (an earlier file failed)" "$1/run-b.out" || return 1
+  workload_context_untouched "$1/home-b" || return 1
+  workload_context_requests "$1" run-b "SOUL.md auth=ok 200" "soul.md auth=ok 200" \
+    "system_prompt.md auth=ok 404" "system_prompt.md auth=ok 404" "system_prompt.md auth=ok 404"
+}
+
+# run-c: the stub refused the wrong token (404) three times on the first file;
+# the home of run-a has the marker and the marker records this same URL, so
+# exit 0, and every file in it, the marker included, is byte for byte what
+# run-a left (still "bundle-one", though the stub would have served
+# "bundle-two" to the right token).
+workload_context_kept() {
+  workload_context_exit "$1" run-c 0 "fetch failed; the files already on the volume are kept" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: HTTP 404 (3 attempts)" "$1/run-c.out" || return 1
+  diff -r "$1/home-a.after-a" "$1/home-a.after-c" >/dev/null 2>&1 || return 1
+  workload_context_written "$1/home-a.after-c" bundle-one "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests "$1" run-c "SOUL.md auth=bad 404" "SOUL.md auth=bad 404" "SOUL.md auth=bad 404"
+}
+
+# run-f: the same files and marker, but the URL is another one and the fetch
+# from it fails (404 three times on the first file, with the right token): the
+# marker's digest is not this URL's, so the files are not kept as this
+# bundle's (the one line, exit 1), and nothing is deleted or changed: home-f
+# is entry for entry and hash for hash what it was, still the four files of
+# "bundle-one" and the marker of the first URL.
+workload_context_url_changed() {
+  local p="${WORKLOAD_CONTEXT_PATH}${WORKLOAD_CONTEXT_MOVED}"
+  workload_context_exit "$1" run-f 1 "fetch failed and the files on the volume are from another bundle URL; nothing is kept" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: HTTP 404 (3 attempts)" "$1/run-f.out" || return 1
+  workload_context_tree_same "$1" home-f || return 1
+  workload_context_written "$1/home-f" bundle-one "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_at "$1" run-f "$p" "SOUL.md auth=ok 404" "SOUL.md auth=ok 404" "SOUL.md auth=ok 404"
+}
+
+# run-d: three 302 answers, none followed: the log is those three requests and
+# holds no request for the redirect's target (which would have answered 200),
+# nothing was written, exit 1.
+workload_context_redirect() {
+  workload_context_exit "$1" run-d 1 "first fetch failed and there is nothing to keep" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: HTTP 302 (3 attempts)" "$1/run-d.out" || return 1
+  workload_context_untouched "$1/home-d" || return 1
+  workload_context_requests "$1" run-d "SOUL.md auth=ok 302" "SOUL.md auth=ok 302" "SOUL.md auth=ok 302" || return 1
+  ! grep -q redirect-target "$1/run-d.requests"
+}
+
+# run-e: an http:// URL is refused by the script itself: its message, exit 1
+# on the empty home, nothing written, and the stub (alive: run-g follows) saw
+# no request at all.
+workload_context_http() {
+  workload_context_exit "$1" run-e 1 "first fetch failed and there is nothing to keep" || return 1
+  grep -qxF "context-bundle: HERMES_CONTEXT_BUNDLE_URL does not start with https://" "$1/run-e.out" || return 1
+  workload_context_untouched "$1/home-e" || return 1
+  workload_context_requests "$1" run-e
+}
+
+# run-g: a second successful fetch replaces what the first wrote: home-a now
+# holds "bundle-two" in all four files, a marker, and nothing else.
+workload_context_replaced() {
+  workload_context_exit "$1" run-g 0 "fetched and wrote 4 files" || return 1
+  workload_context_written "$1/home-a" bundle-two "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_all "$1" run-g
+}
+
+# The three symbolic-link runs. In each the stub answered 200 to all four
+# files (asserted from its log), so the download succeeded and the script
+# alone decided what was written. What each must show is what the script
+# defines for it, read from the script, and in every case that the directory
+# outside the home is untouched (workload_context_outside_intact).
+
+# run-h: context is a symbolic link to a directory outside the home that
+# holds a marker of this very URL. The script refuses to write ("context is a
+# symbolic link"), does not read the marker through the link either, and so
+# keeps nothing: the "another bundle URL" line, exit 1. The home still holds
+# the link and nothing else.
+workload_context_link_context() {
+  workload_context_exit "$1" run-h 1 "fetch failed and the files on the volume are from another bundle URL; nothing is kept" || return 1
+  grep -qxF "context-bundle: refused to write: context is a symbolic link" "$1/run-h.out" || return 1
+  workload_context_outside_intact "$1" outside-h || return 1
+  [ -L "$1/home-h/context" ] && [ "$(find "$1/home-h" -mindepth 1 | wc -l)" -eq 1 ] || return 1
+  workload_context_requests_all "$1" run-h
+}
+
+# run-i: SOUL.md is a symbolic link to a file outside the home, on a volume
+# that otherwise holds the files and the marker of run-a. The script refuses
+# to write ("SOUL.md is a symbolic link"); the marker is a regular file that
+# records this URL, so it then takes the kept-files exit (0). Nothing in the
+# home changed either: the link is still a link, the three context files and
+# the marker are what run-a left.
+workload_context_link_file() {
+  workload_context_exit "$1" run-i 0 "fetch failed; the files already on the volume are kept" || return 1
+  grep -qxF "context-bundle: refused to write: SOUL.md is a symbolic link" "$1/run-i.out" || return 1
+  workload_context_outside_intact "$1" outside-i || return 1
+  [ -L "$1/home-i/SOUL.md" ] && workload_context_tree_same "$1" home-i || return 1
+  workload_context_requests_all "$1" run-i
+}
+
+# run-j: the script's temporary name for SOUL.md is a symbolic link to a file
+# outside the home. By design the script unlinks whatever has that name and
+# creates its own file there (O_EXCL and O_NOFOLLOW), so the run succeeds:
+# exit 0, the four files and the marker as after any fetch, the planted name
+# gone, and the file the link pointed at untouched.
+workload_context_link_tmp() {
+  workload_context_exit "$1" run-j 0 "fetched and wrote 4 files" || return 1
+  workload_context_outside_intact "$1" outside-j || return 1
+  workload_context_written "$1/home-j" bundle-two "$(cat "$1/url" 2>/dev/null)" || return 1
+  workload_context_requests_all "$1" run-j
+}
+
+# run-s (VERIFY_SLOW_CONTEXT_BUNDLE=1 only): the stub answered 200 and then
+# dripped the body past the script's 30 s deadline, three times; the script
+# gave each attempt up by the clock, wrote nothing, exit 1.
+workload_context_deadline() {
+  workload_context_exit "$1" run-s 1 "first fetch failed and there is nothing to keep" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: deadline (3 attempts)" "$1/run-s.out" || return 1
+  workload_context_untouched "$1/home-s" || return 1
+  workload_context_requests "$1" run-s "SOUL.md auth=ok 200" "SOUL.md auth=ok 200" "SOUL.md auth=ok 200"
+}
+
+# workload_context_files_listed SCRIPT: the FILES tuple of the extracted
+# script names exactly the harness's four files (WORKLOAD_CONTEXT_FILES), in
+# the same order, so the list the verdicts are written against cannot drift
+# from the one the script fetches. A script without one such line is false.
+workload_context_files_listed() {
+  local got
+  got="$(sed -n 's/^FILES = (\(.*\))$/\1/p' "$1" | tr -d '",')" || return 1
+  [ -n "$got" ] && [ "$got" = "${WORKLOAD_CONTEXT_FILES}" ]
+}
+
+# Every run printed something, and neither token value (the one the stub
+# expects, the wrong one of run-c) is in any of it; run-s is read when it was
+# made. The values are grep's pattern files, never an argument; an empty
+# pattern file would match nothing and pass, so both must hold a value.
+workload_context_no_token() {
+  local r runs="run-a run-b run-c run-d run-e run-f run-g run-h run-i run-j"
+  [ -s "$1/stub/token" ] && [ -s "$1/wrong.token" ] || return 1
+  [ ! -e "$1/run-s.rc" ] || runs="$runs run-s"
+  for r in $runs; do
+    [ -s "$1/$r.out" ] || return 1
+    ! grep -qF -f "$1/stub/token" "$1/$r.out" || return 1
+    ! grep -qF -f "$1/wrong.token" "$1/$r.out" || return 1
+  done
+}
+
+# workload_context_stub_stopped CTX: the stub's pid was recorded and no
+# process has it any more.
+workload_context_stub_stopped() {
+  local p
+  p="$(cat "$1/stub.pid" 2>/dev/null)" || return 1
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  ! kill -0 "$p" 2>/dev/null
+}
+
+# workload_context_show CTX RUN: after a FAIL, what RUN did, on stderr in one
+# line: its exit status, what the script printed and what the stub saw. The
+# output is withheld if it holds a token value (it never should: that is a
+# check of its own) or if the token files are not there to compare with.
+workload_context_show() {
+  local ctx="$1" run="$2" out
+  if [ -s "$ctx/stub/token" ] && [ -s "$ctx/wrong.token" ] \
+      && ! grep -qF -f "$ctx/stub/token" -f "$ctx/wrong.token" "$ctx/$run.out" 2>/dev/null; then
+    out="$(tr '\n' ';' < "$ctx/$run.out" 2>/dev/null | cut -c1-700)" || out=""
+  else
+    out="<withheld>"
+  fi
+  printf '%s: exit status %s; the script printed: %s; the stub saw: %s\n' "$run" \
+    "$(cat "$ctx/$run.rc" 2>/dev/null || true)" "${out:-<nothing>}" \
+    "$({ tr '\n' ';' < "$ctx/$run.requests" | cut -c1-700; } 2>/dev/null || true)" >&2
+}
+
+# workload_context_bundle_probe (caller's locals: k, fx, ns, xrk, obj, image,
+# env_secret, xr_h, ns_h, xr_hb, ns_hb, ctx_secret): the hermes preset with
+# spec.hermes.contextBundle (section 3a of workload_probe). Three parts.
+#
+# Admission, five server-side dry runs derived from the fixture like the other
+# cases: the XRD refuses a Workload whose bundle Secret is its env Secret
+# (every key of the env Secret reaches the agent's environment), a
+# contextBundle without its url, and a url that is http://, carries a query
+# string or carries user info (the schema's pattern; the script would append
+# the file names to a query string, and user info is a credential in a plain
+# field).
+#
+# Rendering, on the plane itself as for probe-hermes: six Objects without a
+# host; the copied Secret <xr>-context with exactly the one key
+# HERMES_CONTEXT_BUNDLE_TOKEN; the Object <xr>-context-secret as rendered
+# and, once reconciled, with the copy's one key in its own spec (the provider
+# writes what it copies by patchesFrom there, base64); the Deployment waiting
+# for it; the init container context-bundle
+# as the Composition promises it, its environment the fixture's url as a
+# plain value and the token by secretKeyRef, with no envFrom; the token in
+# that one Object's spec and in no other composed Object's (the url is in the
+# Deployment Object's manifest by design); that Object encrypted at rest in
+# etcd, its status.atProvider.manifest without the value, and Objects
+# readable by neither the applier nor the dashboard's read-only identity
+# (one SKIP line for the latter when the supervisor starts no dashboard); a
+# hermes container that knows nothing of the bundle; status.objects 6; and
+# probe-hermes, which has no contextBundle, with none of it. No Pod runs on
+# the plane, so none of this shows the init container running in the image.
+#
+# The script: taken out of the rendered Deployment (command[2], what the
+# kubelet would hand to python3 -c) and run by workload_context_bundle_runs
+# against a local stub, then judged from the files the runs left. The host's
+# python3 stands in for the image's, as the current user and not as root in a
+# container (so the chown to uid 10000 is not exercised unless verify runs as
+# root), and nothing is pinned for it: without python3 or openssl on the host
+# this part is one SKIP line. A stub that cannot start is one FAIL that says
+# why, and the verdicts on the runs are then left out (one cause, one FAIL).
+#
+# A failed setup step ends this probe only (workload_probe goes on); the XR,
+# its target namespace and the source Secret are left to section 7.
+workload_context_bundle_probe() {
+  local hb_ctx="${xr_hb}-context" hb_env="${xr_hb}-env" port="${VERIFY_CONTEXT_BUNDLE_PORT}"
+  local wl="$fx/workload-hermes-bundle.yaml" src="$fx/secret-hermes-context.yaml" stub="$fx/context-bundle-stub.py"
+  local ctx="" missing="" what hb_url slow="" n_runs=10
+
+  # The fixture's url, the value the init container's environment is compared
+  # with: a fake URL, not a secret, read here so it is written in the fixture
+  # alone. Without it nothing below could be judged.
+  hb_url="$(sed -n 's/^      url: //p' "$wl" 2>/dev/null)" || hb_url=""
+  case "$hb_url" in
+    *$'\n'*) hb_url="" ;;
+    https://*) ;;
+    *) hb_url="" ;;
+  esac
+  if [ -z "$hb_url" ]; then
+    printf 'FAIL  the context-bundle checks could not start: %s does not have exactly one "      url: https://..." line under contextBundle (its layout changed)\n' "${wl##*/}"; fails=$((fails+1))
+    return 0
+  fi
+  # The stub serves the bundle under the path of that URL, on loopback.
+  WORKLOAD_CONTEXT_PATH="$(workload_context_path "$hb_url")" || WORKLOAD_CONTEXT_PATH=""
+  if [ -z "${WORKLOAD_CONTEXT_PATH}" ]; then
+    printf 'FAIL  the context-bundle checks could not start: the url in %s has no path for the local stub to serve the bundle under (give it one, as in https://host/path)\n' "${wl##*/}"; fails=$((fails+1))
+    return 0
+  fi
+
+  checked "Secret ${ctx_secret} applies in ${ns} (one key, HERMES_CONTEXT_BUNDLE_TOKEN, with a fake token: the Secret spec.hermes.contextBundle.secretRef names)" \
+    "${k[@]}" apply -f "$src" || return 0
+  # The fixture with the bundle's secretRef pointed at the env Secret. Made
+  # while no probe-hermes-bundle exists, so it is a create, like the four
+  # cases after it. The url line stays as it is, so only the rule can answer.
+  workload_admission_case "Workload with spec.hermes.contextBundle.secretRef.name equal to spec.hermes.secretRef.name (${env_secret}) is refused by the XRD's CEL rule (the bundle token would reach the agent's environment)" \
+    'spec\.hermes\.contextBundle\.secretRef\.name must differ from spec\.hermes\.secretRef\.name' "$wl" "^        name: ${env_secret}\$" \
+    -e "s/^        name: ${ctx_secret}\$/        name: ${env_secret}/"
+  # The url: required in the block, and held to the schema's pattern. Each
+  # refusal must name the field, as the host cases do. The url line is turned
+  # into a comment, not deleted, so the derivation has a line to prove itself
+  # with; the three bad values are quoted, so YAML reads each as one string.
+  workload_admission_case "Workload with spec.hermes.contextBundle and no url (secretRef kept) is refused by the schema (url is required: the bundle's address is a field of the API, not a key of the Secret)" \
+    'spec\.hermes\.contextBundle\.url' "$wl" '^      # url removed$' \
+    -e 's|^      url: .*$|      # url removed|'
+  workload_admission_case "Workload with spec.hermes.contextBundle.url http://bundle.probe.invalid/x is refused (https:// only: the bearer token travels to that address)" \
+    'spec\.hermes\.contextBundle\.url' "$wl" '^      url: "http://bundle\.probe\.invalid/x"$' \
+    -e 's|^      url: .*$|      url: "http://bundle.probe.invalid/x"|'
+  workload_admission_case "Workload with spec.hermes.contextBundle.url https://bundle.probe.invalid/x?a=1 is refused (no query string: the url is a base the file names are appended to)" \
+    'spec\.hermes\.contextBundle\.url' "$wl" '^      url: "https://bundle\.probe\.invalid/x\?a=1"$' \
+    -e 's|^      url: .*$|      url: "https://bundle.probe.invalid/x?a=1"|'
+  workload_admission_case "Workload with spec.hermes.contextBundle.url https://u:p@bundle.probe.invalid/x is refused (no user info: a credential does not belong in a plain field)" \
+    'spec\.hermes\.contextBundle\.url' "$wl" '^      url: "https://u:p@bundle\.probe\.invalid/x"$' \
+    -e 's|^      url: .*$|      url: "https://u:p@bundle.probe.invalid/x"|'
+
+  checked "workload XR ${xr_hb} (preset hermes, contextBundle.url ${hb_url} and secretRef ${ctx_secret}, no host) applies" "${k[@]}" apply -f "$wl" || return 0
+  check "Workload ${xr_hb} rendered Objects namespace, secret, context-secret, pvc, deployment and service (one more than without contextBundle; no host, so no ingress)" \
+    wait_until 120 bash -c "$(declare -f composed_resources)"'
+      [ "$(composed_resources "$1" "$2" "$3" "$4" "$5" | cut -d" " -f2 | sort | tr "\n" " ")" = "context-secret deployment namespace pvc secret service " ]' \
+    _ "$BIN/kubectl" "$KC" "$ns" "$xr_hb" "$obj"
+  # Keys only, as for the env Secret: the two lists must be equal and the copy
+  # must hold exactly the fixture's one key (the URL is no key of the Secret
+  # any more). No value is read.
+  check "Secret ${ctx_secret} was copied into ${ns_hb} as ${hb_ctx} by provider-kubernetes references (exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN, as in the source; the value never printed)" \
+    wait_until 120 workload_secret_keys_match "$ns" "$ctx_secret" "$ns_hb" "$hb_ctx" HERMES_CONTEXT_BUNDLE_TOKEN
+  # After the copy on purpose: by now provider-kubernetes has reconciled the
+  # Object, and reconciling is what writes the copied data into the Object's
+  # own spec; the key list is read off an Object the copy went through, not
+  # off one nothing has touched yet.
+  check "Object ${xr_hb}-context-secret carries an Opaque Secret ${hb_ctx} for namespace ${ns_hb} with no stringData, copies data from Secret ${ctx_secret} in ${ns} through references.patchesFrom, depends on ${xr_hb}-namespace, and, once provider-kubernetes has reconciled it, holds the copy in its own spec.forProvider.manifest.data with exactly one key, HERMES_CONTEXT_BUNDLE_TOKEN (key names only; the value never read)" \
+    wait_until 60 workload_context_object_is "$ns" "$xr_hb" "$ns_hb" "$ctx_secret"
+  # The other half of the separation: the env Secret is still the copy of
+  # hermes-probe-env and nothing more, so the bundle's token key did not ride
+  # along (nor any other HERMES_CONTEXT_BUNDLE key).
+  check "Secret ${hb_env} in ${ns_hb} holds the keys of ${env_secret} and nothing else (no HERMES_CONTEXT_BUNDLE key is in the agent's env Secret)" \
+    wait_until 120 workload_context_env_keys "$ns" "$env_secret" "$ns_hb" "$hb_env"
+  check "the Deployment Object of ${xr_hb} depends on ${xr_hb}-context-secret (the Deployment is not applied before the Secret its init container reads)" \
+    wait_until 60 workload_context_deployment_waits "$ns" "$xr_hb"
+  # Rendered fields only: the init container has not run here (no Pod does).
+  # Both images are compared with the pinned one the hermes check uses, so
+  # "the same image" cannot pass on two equal wrong values.
+  check "Hermes Deployment ${xr_hb} in ${ns_hb} has exactly one init container, context-bundle, at the image of its only container hermes (${image}), with command python3 -c <script>" \
+    wait_until 120 workload_context_deployment_is "$ns_hb" "$xr_hb" \
+      '{.spec.template.spec.initContainers[*].name}|{.spec.template.spec.initContainers[0].image}|{.spec.template.spec.containers[*].name}|{.spec.template.spec.containers[0].image}|{.spec.template.spec.initContainers[0].command[0]} {.spec.template.spec.initContainers[0].command[1]}' \
+      "context-bundle|${image}|hermes|${image}|python3 -c"
+  # The environment has a check of its own: the URL is a plain value (the
+  # fixture's, read above), the token a reference to one key of the copied
+  # Secret, and there is no envFrom, so nothing else of that Secret arrives.
+  check "init container context-bundle has exactly the env HERMES_HOME=/opt/data, HERMES_CONTEXT_BUNDLE_URL=${hb_url} (the Workload's contextBundle.url, a plain value) and HERMES_CONTEXT_BUNDLE_TOKEN from secretKeyRef ${hb_ctx}/HERMES_CONTEXT_BUNDLE_TOKEN, in that order, and no envFrom" \
+    wait_until 60 workload_context_init_env "$ns_hb" "$xr_hb" "$hb_url" "$hb_ctx"
+  # Where the token is on the plane besides the two Secrets. The URL is in the
+  # Deployment Object's manifest by design; the token is in the spec of the
+  # one Object that copies it (provider-kubernetes writes it there, base64)
+  # and must be in no other. Awaited for the presence in that one Object only:
+  # waiting cannot make a value go away from another.
+  check "the bundle token is in the spec of exactly one Object composed from ${xr_hb}: ${xr_hb}-context-secret holds its base64 form (the copy provider-kubernetes writes by patchesFrom), no other composed Object's spec holds it plain or base64 (the rendered Deployment manifest names the variable and its secretKeyRef only), and no spec holds the plain form (each Object read on its own; the fixture's value is compared, never printed)" \
+    wait_until 60 workload_context_spec_scoped "$ns" "$xr_hb" "$src"
+  # That one Object is therefore as sensitive as the Secret it copies. Three
+  # things protect it: it is stored encrypted like every resource type (its
+  # own key read here; encryption_probe scans the whole keyspace), its status
+  # does not repeat the value, and the two non-admin identities of the plane
+  # cannot read Objects.
+  check "Object ${xr_hb}-context-secret is encrypted at rest: the value of its etcd key /registry/kubernetes.m.crossplane.io/objects/${ns}/${xr_hb}-context-secret starts with k8s:enc:secretbox:v1: and holds neither the bundle token nor its base64 form (one read, never printed)" \
+    workload_context_object_encrypted "$ns" "$xr_hb" "$src"
+  [ "${_check_ok}" = 1 ] || printf 'stored as (first 24 bytes): %s\n' "${_workload_context_stored:-<the key could not be read, or holds no value>}" >&2
+  check "Object ${xr_hb}-context-secret reports the target's copy in status.atProvider.manifest (kind Secret) without the bundle token, plain or base64 (provider-kubernetes runs with --sanitize-secrets; the fixture's value is compared, never printed)" \
+    wait_until 60 workload_context_status_clean "$ns" "$xr_hb" "$src"
+  # Asked with each identity's own kubeconfig, as dashboard_reader_probe and
+  # one_door_probe do. The applier has no off switch (one_door_probe runs on
+  # every plane), so a missing kubeconfig-applier is a FAIL; the dashboard's
+  # identity exists only when the supervisor starts a dashboard. With the
+  # Railway proxy simulated the applier kubeconfig points at a hostname that
+  # does not resolve here, so its question goes to the loopback API server.
+  local ctx_srv=() ctx_off
+  if [ -n "${railway_sim:-}" ]; then ctx_srv=(--server "https://127.0.0.1:${CONTROL_PLANE_APISERVER_PORT}"); fi
+  check "the applier (kubeconfig-applier) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in ${ns}, where ${xr_hb}-context-secret holds the bundle token: kubectl auth can-i answers no to both" \
+    workload_context_objects_unreadable "${HOME_DIR}/kubeconfig-applier" "$ns" ${ctx_srv[@]+"${ctx_srv[@]}"}
+  ctx_off="$(dashboard_off_reason)"
+  if [ -n "$ctx_off" ]; then
+    printf 'SKIP  the dashboard'"'"'s read-only kubeconfig (kubeconfig-dashboard) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in %s (%s)\n' "$ns" "$ctx_off"
+  else
+    check "the dashboard's read-only kubeconfig (kubeconfig-dashboard) may neither get nor list Objects (objects.kubernetes.m.crossplane.io) in ${ns}, where ${xr_hb}-context-secret holds the bundle token: kubectl auth can-i answers no to both" \
+      workload_context_objects_unreadable "${KC_READER}" "$ns"
+  fi
+  check "init container context-bundle has allowPrivilegeEscalation=false, drops ALL capabilities and adds exactly CHOWN and DAC_OVERRIDE (to write into a volume uid 10000 owns and hand the files over), with seccomp RuntimeDefault" \
+    wait_until 60 workload_context_deployment_is "$ns_hb" "$xr_hb" \
+      '{.spec.template.spec.initContainers[0].securityContext.allowPrivilegeEscalation}|{.spec.template.spec.initContainers[0].securityContext.capabilities.drop[*]}|{.spec.template.spec.initContainers[0].securityContext.capabilities.add[*]}|{.spec.template.spec.initContainers[0].securityContext.seccompProfile.type}' \
+      "false|ALL|CHOWN DAC_OVERRIDE|RuntimeDefault"
+  check "init container context-bundle requests 50m CPU and 64Mi memory, is limited to 250m and 128Mi, and mounts the volume data at /opt/data and nothing else" \
+    wait_until 60 workload_context_deployment_is "$ns_hb" "$xr_hb" \
+      '{.spec.template.spec.initContainers[0].resources.requests.cpu}|{.spec.template.spec.initContainers[0].resources.requests.memory}|{.spec.template.spec.initContainers[0].resources.limits.cpu}|{.spec.template.spec.initContainers[0].resources.limits.memory}|{.spec.template.spec.initContainers[0].volumeMounts[*].name}:{.spec.template.spec.initContainers[0].volumeMounts[*].mountPath}' \
+      "50m|64Mi|250m|128Mi|data:/opt/data"
+  check "the hermes container of ${xr_hb} takes its environment from Secret ${hb_env} alone (envFrom) and nothing in it mentions ${hb_ctx} or a HERMES_CONTEXT_BUNDLE variable (the token reaches the init container only)" \
+    wait_until 60 workload_context_agent_clean "$ns_hb" "$xr_hb" "$hb_env" "$hb_ctx"
+  check "Workload ${xr_hb} status reports objects 6 (the five of the preset without a host, plus the context Secret) and targetNamespace ${ns_hb}" \
+    wait_until 60 workload_jsonpath_is "$ns" "$xr_hb" '{.status.objects}|{.status.targetNamespace}' "6|${ns_hb}"
+  # The block is optional and must cost nothing when unset: probe-hermes of
+  # section 3 still stands, with a host and without contextBundle.
+  check "Workload ${xr_h}, which sets no contextBundle, got none of it: its Deployment in ${ns_h} has no initContainers, there is no Object ${xr_h}-context-secret and no Secret ${xr_h}-context, and its Objects are still namespace, secret, pvc, deployment, service and ingress" \
+    workload_context_absent "$ns" "$xr_h" "$ns_h"
+
+  # The script itself.
+  what="the context-bundle init container's script run with the host's python3 against a local HTTPS stub on 127.0.0.1:${port}: its FILES list, a first fetch that writes the four files and the marker, a 404 on a first boot, a wrong token over kept files, a 302 that is not followed, an http:// URL refused before any request, a changed URL over files that are not kept, a second fetch that replaces the files, three symbolic links that take no write outside the home, and no token value in any output"
+  command -v python3 >/dev/null 2>&1 || missing="python3 is"
+  if ! command -v openssl >/dev/null 2>&1; then
+    if [ -n "$missing" ]; then missing="python3 and openssl are"; else missing="openssl is"; fi
+  fi
+  if [ -n "$missing" ]; then
+    printf 'SKIP  %s (%s not installed on this host; nothing is pinned for these runs, the stub is Python and its certificate is made with openssl)\n' "$what" "$missing"
+    return 0
+  fi
+  ctx="$(mktemp -d "${NATIVE_WORK}/context-bundle.XXXXXX")" || ctx=""
+  if [ -z "$ctx" ]; then
+    printf 'FAIL  the context-bundle script could not be run: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
+    return 0
+  fi
+  # command[2] is the whole program, printed by jsonpath as the string it is.
+  # Its last line closes it, so a cut-off read does not pass.
+  checked "the context-bundle script is read out of the rendered Deployment ${xr_hb} (initContainers[0], named context-bundle: command python3 -c, command[2] written to a file in the harness's work directory, ending in sys.exit(main()))" bash -c '
+      [ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+        -o "jsonpath={.spec.template.spec.initContainers[0].name} {.spec.template.spec.initContainers[0].command[0]} {.spec.template.spec.initContainers[0].command[1]}")" = "context-bundle python3 -c" ] || exit 1
+      "$1" --kubeconfig "$2" -n "$3" get deployment "$4" -o "jsonpath={.spec.template.spec.initContainers[0].command[2]}" > "$5" || exit 1
+      [ "$(tail -n 1 "$5")" = "sys.exit(main())" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_hb" "$xr_hb" "$ctx/context-bundle.py" || { rm -rf "$ctx"; return 0; }
+  # The verdicts below are written against the harness's own list of the four
+  # names; this keeps it equal to the script's.
+  check "the context-bundle script's FILES tuple names exactly SOUL.md, soul.md, system_prompt.md and doctrine.md, in that order (the harness's own list of the four files, so the two cannot drift)" \
+    workload_context_files_listed "$ctx/context-bundle.py"
+  # The deadline run costs three attempts of 30 s, so it is opt-in.
+  if [ "${VERIFY_SLOW_CONTEXT_BUNDLE:-}" = "1" ]; then slow=1; n_runs=11; fi
+  check "a local HTTPS stub of the bundle starts on 127.0.0.1:${port} (hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate for IP 127.0.0.1 made with openssl), the extracted script is run against it ${n_runs} times with the host's python3, and the stub is alive until the last run" \
+    workload_context_bundle_runs "$ctx" "$port" "$stub" "$src" "$slow"
+  if [ "${_check_ok}" != 1 ]; then
+    # One cause, one FAIL: without the runs there is nothing to judge.
+    printf 'the context-bundle script runs were not made: %s\n' "$(head -n 1 "$ctx/setup.err" 2>/dev/null | cut -c1-500)" >&2
+    rm -rf "$ctx"
+    return 0
+  fi
+  check "the stub is stopped again (the pid verify started it with is gone)" \
+    workload_context_stub_stopped "$ctx"
+  check "context-bundle script, first boot: exit 0 and 'fetched and wrote 4 files'; SOUL.md and context/soul.md, system_prompt.md and doctrine.md hold what the stub served, with the marker context/.bundle-fetched (exactly two lines: a UTC timestamp, then 'url-sha256: ' and the sha256 of the bundle URL the run used, computed by the harness), all mode 644, no .bundle-tmp file left; the stub saw exactly the four paths, in that order, each with the bearer token" \
+    workload_context_first_fetch "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-a
+  check "context-bundle script, one file answering 404 on an empty home: exit 1 and 'first fetch failed and there is nothing to keep' after three attempts on system_prompt.md; doctrine.md is not requested and nothing is written (no SOUL.md, no marker), though two files had been downloaded" \
+    workload_context_first_failure "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-b
+  check "context-bundle script, wrong token (the stub answers 404) on the home of the first boot: exit 0 and 'fetch failed; the files already on the volume are kept'; SOUL.md, the three context files and the marker are unchanged" \
+    workload_context_kept "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-c
+  check "context-bundle script, a 302 answer is not followed: exit 1 on an empty home, nothing written, and the stub saw three requests for SOUL.md and none for the redirect's target (which would have answered 200)" \
+    workload_context_redirect "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-d
+  check "context-bundle script, an http:// URL: admission refuses it first (the XRD's pattern, above) and the script is the second layer, refusing it by itself ('HERMES_CONTEXT_BUNDLE_URL does not start with https://', exit 1 on an empty home) with no request reaching the stub" \
+    workload_context_http "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-e
+  check "context-bundle script, the bundle URL changed and the fetch from the new one fails (404) on the home of a first boot: exit 1 and 'fetch failed and the files on the volume are from another bundle URL; nothing is kept' (the marker records another URL's sha256); nothing is deleted or changed: SOUL.md, the three context files and the marker have the content hashes they had before the run" \
+    workload_context_url_changed "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-f
+  check "context-bundle script, a second successful fetch with other content replaces SOUL.md and the three context files (exit 0, all mode 644, a marker, no .bundle-tmp file left)" \
+    workload_context_replaced "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-g
+  # A root init container on a volume the agent owns: what the agent can put
+  # in the script's way must never turn a download into a write outside the
+  # home. The stub answers 200 in all three, so nothing but the script decides.
+  check "context-bundle script, context is a symbolic link to a directory outside the home (which holds a marker of the same URL), the stub answering 200: 'refused to write: context is a symbolic link', then exit 1 and 'fetch failed and the files on the volume are from another bundle URL; nothing is kept' (the marker is not read through the link); the outside directory is unchanged, gained no entry and holds nothing of the fetched bundle" \
+    workload_context_link_context "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-h
+  check "context-bundle script, SOUL.md is a symbolic link to a file outside the home on a volume with the files and the marker of a first boot, the stub answering 200: 'refused to write: SOUL.md is a symbolic link', then exit 0 and 'fetch failed; the files already on the volume are kept' (the marker records this URL); the outside file is unchanged, its directory gained no entry, and nothing in the home changed" \
+    workload_context_link_file "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-i
+  check "context-bundle script, its temporary name .SOUL.md.bundle-tmp is a symbolic link to a file outside the home, the stub answering 200: the script unlinks the planted name and writes its own file (exit 0, 'fetched and wrote 4 files', the four files and the marker in the home, no .bundle-tmp name left); the outside file is unchanged and its directory gained no entry" \
+    workload_context_link_tmp "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-j
+  if [ "$slow" = 1 ]; then
+    check "context-bundle script, a body that drips past the 30 s deadline (the stub answers 200 and then sends one byte every 2 s) on an empty home: 'SOUL.md: failed: deadline (3 attempts)', exit 1 and 'first fetch failed and there is nothing to keep', nothing written, three requests for SOUL.md" \
+      workload_context_deadline "$ctx"
+    [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-s
+  else
+    printf 'SKIP  context-bundle script, a body that drips past the 30 s deadline: SOUL.md fails with "deadline (3 attempts)" and exit 1 (set VERIFY_SLOW_CONTEXT_BUNDLE=1; the three attempts of 30 s take about 100 s)\n'
+  fi
+  check "context-bundle script: nothing it printed in the ${n_runs} runs holds a token value (the stub's, or the wrong one)" \
+    workload_context_no_token "$ctx"
+  rm -rf "$ctx"
+}
+
 # Round trip through hack/fixtures/workload against the plane's own Workload
 # API (cluster/compositions/workload, Phase 3 item 3), hermetic: ProviderConfig
 # `local` (kubernetes.m and helm.m, source Secret holding the plane's own
@@ -2230,7 +3298,14 @@ workload_publish_probe() {
 # without a ServiceAccount token, with allowPrivilegeEscalation=false and with
 # capabilities drop ALL plus the five the image's start-up needs, copy
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
-# nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); the
+# nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); with
+# spec.hermes.contextBundle (section 3a, workload_context_bundle_probe, whose
+# comment owns the list) the XRD must refuse a bundle Secret that is the env
+# Secret, a block without its url and a url outside the schema's pattern, the
+# preset must render the context Secret (one key, the token) and the init
+# container that alone reads it (the url a plain env value, the token by
+# secretKeyRef), and that container's script, run by hand against a
+# local HTTPS stub, must fetch, keep and refuse as it says; the
 # openclaw preset (sections 3b and 3c) must pass its own admission cases,
 # refuse a host or a trustedProxies list changed after creation, and render
 # and apply its seven objects with a host and its six without one, as the
@@ -2258,6 +3333,11 @@ workload_probe() {
   local xr_m=probe-manifests xr_h=probe-hermes xr_helm=probe-helm xr_hp=probe-hostpath xr_p=probe-publish
   local ns_m=workload-target ns_h=workload-hermes ns_helm=workload-helm ns_hp=workload-hostpath ns_p=workload-publish
   local kc_secret=local-kubeconfig env_secret=hermes-probe-env
+  # The hermes preset with a context bundle (section 3a;
+  # workload_context_bundle_probe reads these): its XR, its target namespace
+  # and the Secret spec.hermes.contextBundle.secretRef names (the bundle's
+  # token; the bundle's url is a field of the fixture, read there).
+  local xr_hb=probe-hermes-bundle ns_hb=workload-hermes-bundle ctx_secret=hermes-context-probe
   # The openclaw preset (section 3b). oc_host is the fixture's host; oc_image
   # is read from the applied CRD's default in 3b, so the pinned tag lives in
   # the XRD alone and a bump needs no edit here.
@@ -2330,7 +3410,7 @@ workload_probe() {
   # and a failed setup cascaded into the next check.
   [ "${_check_ok}" = 1 ] || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_hb" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
   # The publish probe's targets are cluster-scoped: nothing above removes one
   # an interrupted run left behind (possibly with its grant revoked).
@@ -2440,10 +3520,7 @@ workload_probe() {
   # Keys only: a go-template over .data prints the (sorted) key names of each
   # Secret and the two lists must be equal and non-empty. No value is read.
   check "Secret ${env_secret} was copied into ${ns_h} as ${xr_h}-env by provider-kubernetes references (keys match, values never printed)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ]' _ "$BIN/kubectl" "$KC" "$ns" "$env_secret" "$ns_h" "${xr_h}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+    wait_until 120 workload_secret_keys_match "$ns" "$env_secret" "$ns_h" "${xr_h}-env"
   check "Object deployment of ${xr_h} is Synced=True and Ready=False on the nodeless plane (readiness follows the Deployment's Available condition, which cannot be True without nodes)" \
     wait_until 120 bash -c "$(declare -f composed_resources)"'
       n=$(composed_resources "$1" "$2" "$3" "$4" "$5" | grep " deployment$" | cut -d" " -f1); [ -n "$n" ] || exit 1
@@ -2453,6 +3530,13 @@ workload_probe() {
   check "Workload ${xr_h} status.endpoint is http://hermes.probe.invalid (host set, no tlsSecretName, so the Ingress serves plain HTTP)" \
     wait_until 60 bash -c '"$1" --kubeconfig "$2" -n "$3" get "$5" "$4" -o jsonpath="{.status.endpoint}" | grep -qxF "http://hermes.probe.invalid"' \
     _ "$BIN/kubectl" "$KC" "$ns" "$xr_h" "$xrk"
+
+  # 3a. hermes preset with spec.hermes.contextBundle: a second XR, without a
+  # host, beside probe-hermes, which it is compared with. Admission, the
+  # rendering on the plane, then the init container's script run by hand
+  # against a local HTTPS stub (one SKIP line without python3 or openssl on
+  # the host). Its XR stands until section 7, like the others.
+  workload_context_bundle_probe
 
   # 3b. openclaw preset. Admission first, by server-side dry run while no
   # probe-openclaw exists (each case is a create): the admitted fixture with
@@ -2524,12 +3608,7 @@ workload_probe() {
   # Keys only, as for hermes: the two key lists must be equal, and the copy
   # must hold exactly the fixture's two keys. No value is read.
   check "Secret ${env_secret_o} was copied into ${ns_o} as ${xr_o}-env by provider-kubernetes references (exactly the keys ANTHROPIC_API_KEY and OPENCLAW_GATEWAY_TOKEN, as in the source; values never printed)" \
-    wait_until 120 bash -c '
-      a=$("$1" --kubeconfig "$2" -n "$3" get secret "$4" -o go-template="$7") && [ -n "$a" ] || exit 1
-      b=$("$1" --kubeconfig "$2" -n "$5" get secret "$6" -o go-template="$7") || exit 1
-      [ "$a" = "$b" ] || exit 1
-      [ "$(printf "%s" "$b" | tr "\n" " ")" = "ANTHROPIC_API_KEY OPENCLAW_GATEWAY_TOKEN" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$env_secret_o" "$ns_o" "${xr_o}-env" '{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+    wait_until 120 workload_secret_keys_match "$ns" "$env_secret_o" "$ns_o" "${xr_o}-env" "ANTHROPIC_API_KEY OPENCLAW_GATEWAY_TOKEN"
   check "ConfigMap ${xr_o}-config in ${ns_o} holds exactly the keys AGENTS.md and openclaw.json" \
     wait_until 120 bash -c '
       c=$("$1" --kubeconfig "$2" -n "$3" get configmap "$4" -o go-template="$5") || exit 1
@@ -2732,9 +3811,10 @@ workload_probe() {
   fi
 
   # 6. The admin dashboard (hack/admin-dashboard.sh), against the Workloads
-  # still standing: probe-manifests, probe-hermes and the two openclaw ones,
-  # all on clusterRef local, which is no KubernetesCluster. Reading "the target
-  # cluster" here is the script's whole credential path: ProviderConfig local
+  # still standing: probe-manifests, probe-hermes, probe-hermes-bundle and the
+  # two openclaw ones, all on clusterRef local, which is no KubernetesCluster.
+  # Reading "the target cluster" here is the script's whole credential path:
+  # ProviderConfig local
   # -> Secret local-kubeconfig, key kubeconfig -> a private temporary file ->
   # one raw read of the pod list (`kubectl get --raw`, at the server the
   # script vetted) in each target namespace of the plane itself. The plane
@@ -2860,7 +3940,7 @@ workload_probe() {
   # workload_teardown's is used for the leftovers of an interrupted run and by
   # the publish probe's own teardown. The probe namespace must still answer, so
   # a dead API server cannot pass this.
-  for x in "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm"; do
+  for x in "$xr_m" "$xr_h" "$xr_hb" "$xr_o" "$xr_om" "$xr_helm"; do
     "${k[@]}" -n "$ns" delete "$xrk" "$x" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
   # 300 s: when the publish round trip is skipped, nothing stands between the
@@ -2872,14 +3952,14 @@ workload_probe() {
       [ -z "$("$1" --kubeconfig "$2" -n "$3" get "$4" -l "$5" -o name 2>/dev/null)" ] || exit 1
       for x in $6; do ! "$1" --kubeconfig "$2" -n "$3" get "$7" "$x" >/dev/null 2>&1 || exit 1; done
       for n in $8; do ! "$1" --kubeconfig "$2" get ns "$n" >/dev/null 2>&1 || exit 1; done' \
-    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_o},${xr_om},${xr_helm},${xr_hp})" \
-    "$xr_m $xr_h $xr_o $xr_om $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp"
+    _ "$BIN/kubectl" "$KC" "$ns" "$obj,$rel" "crossplane.io/composite in (${xr_m},${xr_h},${xr_hb},${xr_o},${xr_om},${xr_helm},${xr_hp})" \
+    "$xr_m $xr_h $xr_hb $xr_o $xr_om $xr_helm $xr_hp" "$xrk" "$ns_m $ns_h $ns_hb $ns_o $ns_om $ns_helm $ns_hp"
   # The check above is the verdict; this is only cleanup. If the cascade was
   # too slow, finish it with the finalizer fallback before the probe namespace
   # goes: deleting the namespace under composed resources that are still there
   # takes ProviderConfig local away from them and leaves the namespace
   # Terminating for good, which fails the next run at its first step.
-  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_o $ns_om $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" || true
+  [ "${_check_ok}" = 1 ] || workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_o $ns_om $ns_helm $ns_hp" "$xr_m" "$xr_h" "$xr_hb" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" || true
   "${k[@]}" delete ns "$ns" --wait=false >/dev/null 2>&1 || true
 }
 

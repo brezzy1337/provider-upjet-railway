@@ -1171,10 +1171,12 @@ and 18093), `--certs-dir=""`, which its `main.go` documents as the way to run wi
 webhook out of cluster, `--no-enable-watches` and `--sanitize-secrets`: since v1.4.0 the provider
 keeps an informer per `Object` in the target cluster by default, which this plane does not need and
 cannot afford in memory, and `--sanitize-secrets` redacts a managed Secret's `data` from the
-Object's `status.atProvider.manifest`, so the `hermes` preset's copied env Secret is not mirrored
-into the plane's etcd or into anything that reads Object status. At startup it lists its `ProviderConfig`s to size its client cache and exits if that takes
-over 300 s, which is why it starts after the CRDs are established. The supervisor gates on `/healthz`,
-`/readyz` and the `object` controller's workers in the metrics.
+Object's `status.atProvider.manifest`, so a copied Secret is not repeated in Object status. The
+flag covers status only: an Object that copies a Secret holds the copied values in its spec, and
+so in the plane's etcd, encrypted ([The Workload API](#the-workload-api)). At startup it lists
+its `ProviderConfig`s to size its client cache and exits if that takes over 300 s, which is why
+it starts after the CRDs are established. The supervisor gates on `/healthz`, `/readyz` and the
+`object` controller's workers in the metrics.
 
 **provider-helm** (step 10) has the same loopback metrics and health ports (8094 and 8095; harness
 18094 and 18095) and two things the others do not. It has no `--certs-dir` flag: its `main.go`
@@ -1281,14 +1283,16 @@ argued from the function-auto-ready v0.7.4 and Crossplane 2.2.1 sources; on 2026
 composite, with both ProviderConfigs composed, reached Ready.
 
 **Four presets, one Composition.** `spec.preset` selects a branch of one inline Go template. The
-XRD carries sixteen CEL rules (since PR #30, merged on 2026-12-06 as `6260da7`). Eleven sit on
-`spec`: eight require exactly the block of the same name (`hermes`, `openclaw`, `helm` or
-`manifests`),
+XRD's CEL rules are in
+[`xrd.yaml`](../../cluster/compositions/workload/xrd.yaml), which is where to count them. Of
+those on `spec`, eight require exactly the block of the same name (`hermes`, `openclaw`, `helm`
+or `manifests`),
 `apiVersion` and `kind` on every manifest item, `allowClusterScoped` for a cluster-scoped kind,
 `url` or `repository` plus `name` for a chart, and `version` on a chart; the ninth allows
 `publish` only with the `hermes` preset and its `host` and `tlsSecretName`; the tenth and the
 eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
-`openclaw.trustedProxies`. Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
+`openclaw.trustedProxies`; one more keeps the context bundle's Secret apart from the env Secret
+(below). Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
 they were at creation. Two sit at the schema root and one on
 `spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
 branch and a new schema block, and the XR needs no selector.
@@ -1315,13 +1319,71 @@ proven minimum. `runAsNonRoot` cannot be set with this image, and `readOnlyRootF
 untested and not set ([The hermes container's
 capabilities](../../cluster/compositions/workload/README.md#the-hermes-containers-capabilities) in
 the Composition README has the contract, the [2026-12-05 report](../reports/2026-12-05.md) the
-account of the run). provider-kubernetes runs with `--sanitize-secrets` here, so the `data` of the
-Secret the `hermes` preset copies is redacted from the Object's status ([Tenancy and
-ordering](../../cluster/compositions/workload/README.md#tenancy-and-ordering)). The hermes Secret
-never passes through the Composition: the `secret` Object has no `data`, and provider-kubernetes
-copies it at reconcile time from the Secret `spec.hermes.secretRef` names in the XR's namespace
-(`spec.references[].patchesFrom`). Status carries `targetNamespace`, `providerConfig`, `endpoint`
+account of the run). Status carries `targetNamespace`, `providerConfig`, `endpoint`
 and `objects` from the first reconcile.
+
+**How a Secret is copied, and where the copy rests.** The template writes no secret value and the `Workload` holds only a reference. The `secret`
+Object is rendered without `data`; its `spec.references[]` carries a `patchesFrom` on the Secret
+that `spec.hermes.secretRef` names in the XR's namespace (`fieldPath: data`,
+`toFieldPath: data`). provider-kubernetes reads that
+Secret on every reconcile and sets the manifest's `data` from it before it applies the Secret to
+the target cluster. It writes the result into the Object itself: once reconciled, the Object on
+the plane holds the copied values, base64, in its own `spec.forProvider.manifest.data` (seen on
+the harness). An Object that copies a Secret is therefore handled as that Secret. This holds for
+the env Secret of the `hermes` and of the `openclaw` preset, since the `Workload` API first
+shipped, and for the token of the context bundle below. Three things bound who sees the copy:
+
+- **Its status does not repeat it.** provider-kubernetes runs with `--sanitize-secrets` here,
+  which redacts a managed Secret's `data` from the Object's `status.atProvider.manifest`. The
+  flag covers status only, not the spec.
+- **It is encrypted at rest.** The Object is stored in etcd under the encryption key, like every
+  resource type ([Encryption at rest](#secrets-audit-and-credential-lifetimes)).
+- **Reading it takes the right to read Objects.** That is `get` or `list` on
+  `objects.kubernetes.m.crossplane.io` in the namespace. The admin kubeconfig has it; the applier
+  and the dashboard's read-only identity do not ([The one door](#the-one-door)).
+
+The source Secret carries a finalizer while the Object exists
+([Tenancy and ordering](../../cluster/compositions/workload/README.md#tenancy-and-ordering) in
+the Composition README has the contract).
+
+**The hermes context bundle** (`spec.hermes.contextBundle`, optional; its status is on the
+[roadmap](../roadmap.md)). With the block set, the template renders one more Object,
+`<name>-context-secret`, which copies the Secret that `contextBundle.secretRef` names into the
+target namespace as `<name>-context`, by the mechanism above
+([How a Secret is copied, and where the copy rests](#the-workload-api)),
+and the Hermes Deployment gets one
+init container, `context-bundle`, which fetches the agent's identity files over HTTPS with a
+bearer token before the agent starts. A hermes `Workload` without the block renders as before.
+The token has a Secret of its own because the agent container takes the env Secret with
+`envFrom`, which hands it every key: a CEL rule, repeated by a `fail` in the template, refuses a
+bundle Secret that is the env Secret, and only the init container names the context Secret, by
+the one key. The fetch is an init container because the files have to be on the data volume
+before the agent starts and the token must not reach the agent; it runs the agent's image, so
+the preset has no second image pin.
+
+The init container runs as root, the image's default user, with
+`allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile and `ALL` capabilities
+dropped but two, both allowed by Pod Security `baseline`. `DAC_OVERRIDE`: the data volume's top
+directory is root-owned on a fresh volume and owned by `hermes` (uid 10000) after the first
+boot, so root needs it to write into a used volume. `CHOWN`: it gives the files to 10000:10000,
+which the image's entrypoint does not do for them. The Deployment Object gets a `dependsOn` on
+the `context-secret` Object, which orders deletion, not creation: the Secret Object is removed
+after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
+never the URL itself, so a failed fetch keeps the files on the volume, and lets the agent start,
+only when they came from the same URL; after a change of `url` a failed first fetch keeps
+nothing and the pod waits. What that means for a running agent (the agent is down while the pod
+waits, how long a failing start takes, what reverting `url` does) is under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
+
+The fetch rules, the timeouts and the init container's rights in full are in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+of the Composition README; the fields, an example and what a user sees are under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; the
+harness checks are under check 3, "With a context bundle", of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md), and the runs in
+[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)
+and, for the fix round, in the
+[2026-12-15 report](../reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51).
 
 **The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
 `6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on

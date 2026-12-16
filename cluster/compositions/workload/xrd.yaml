@@ -146,6 +146,12 @@ spec:
             # endpoint that answers 403 to everything except /healthz.
             - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.trustedProxies)"
               message: "spec.openclaw.host requires spec.openclaw.trustedProxies (the Gateway refuses requests through an ingress controller it does not trust); list the ingress controller's pod addresses or the cluster's pod range, or leave host unset"
+            # The context bundle's token has a Secret of its own: every key of
+            # spec.hermes.secretRef becomes an environment variable of the agent
+            # container, so naming the same Secret twice would hand the agent
+            # the token that only the init container may hold.
+            - rule: "!has(self.hermes) || !has(self.hermes.contextBundle) || self.hermes.contextBundle.secretRef.name != self.hermes.secretRef.name"
+              message: "spec.hermes.contextBundle.secretRef.name must differ from spec.hermes.secretRef.name (every key of the env Secret reaches the agent's environment, and the bundle token must reach only the init container); put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own"
             properties:
               clusterRef:
                 type: object
@@ -221,7 +227,9 @@ spec:
                       least API_SERVER_KEY (the bearer token of the agent's API) and one model key
                       such as ANTHROPIC_API_KEY or OPENROUTER_API_KEY, optionally channel tokens such
                       as TELEGRAM_BOT_TOKEN. provider-kubernetes copies its data into the target
-                      cluster at reconcile time; the Composition never sees it. The Secret carries a
+                      cluster at reconcile time; the Composition's template never sees it, but the
+                      composed Object <name>-secret holds the copy (base64) in its spec once
+                      reconciled, so treat that Object as the Secret. The Secret carries a
                       finalizer while the Workload exists.
                     properties:
                       name:
@@ -231,6 +239,65 @@ spec:
                         maxLength: 253
                     required:
                     - name
+                  contextBundle:
+                    type: object
+                    description: >-
+                      Optional: fetch the agent's identity files from a context bundle served
+                      over HTTPS (url) with a bearer token (secretRef). When set, an init
+                      container of the same image fetches SOUL.md, soul.md, system_prompt.md and
+                      doctrine.md from the bundle before the agent starts, and writes SOUL.md to
+                      /opt/data and the other three to /opt/data/context. The files are fetched
+                      at pod start only, so a changed bundle arrives at the next pod start.
+                      When a fetch fails, the agent starts on the files an earlier fetch from
+                      the same url wrote; on a first boot there are none, and the pod waits,
+                      retrying, until a fetch succeeds.
+                    properties:
+                      url:
+                        type: string
+                        description: >-
+                          Base URL of the bundle. The init container requests <url>/SOUL.md,
+                          <url>/soul.md, <url>/system_prompt.md and <url>/doctrine.md. https://
+                          only, then a host written as in spec.hermes.host (lower-case DNS
+                          labels; an IPv4 address fits the same shape), an optional port and an
+                          optional path. No user info, query string, fragment or whitespace (and
+                          so no @, ? or # anywhere); a trailing slash is allowed and ignored.
+                          Not a secret, and it must not carry one: it is readable in the
+                          Workload and in the rendered Deployment, and a marker on the data
+                          volume, which the agent can read, records its SHA-256. A change
+                          restarts the pod (the value is in the pod template) and the init
+                          container fetches from the new url. If that first fetch fails,
+                          nothing is kept: the pod waits, with the agent down, until a fetch
+                          succeeds or url is set back to its previous value.
+                        pattern: '^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$'
+                        maxLength: 2048
+                      secretRef:
+                        type: object
+                        description: >-
+                          A Secret in this namespace whose key HERMES_CONTEXT_BUNDLE_TOKEN is the
+                          bearer token of the bundle. The init container reads that one key by
+                          name, so no other key of the Secret reaches a container; the copy in
+                          the target cluster holds the whole Secret all the same, so it should
+                          hold only that key. The token reaches only the init container, never
+                          the agent container, so this must not be the Secret of
+                          spec.hermes.secretRef (a CEL rule). provider-kubernetes copies the
+                          Secret's data into the target cluster at reconcile time, as the Secret
+                          <name>-context; the Composition's template never sees it, but the
+                          composed Object <name>-context-secret holds the copy (base64) in its
+                          spec once reconciled, so treat that Object as the Secret. A changed
+                          value does not restart the pod: it is used at the next pod start, so
+                          restart the Deployment to pick it up. The Secret carries a finalizer
+                          while the Workload exists.
+                        properties:
+                          name:
+                            type: string
+                            description: Name of the Secret.
+                            pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                            maxLength: 253
+                        required:
+                        - name
+                    required:
+                    - url
+                    - secretRef
                   host:
                     type: string
                     description: >-
@@ -322,8 +389,10 @@ spec:
                       OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY). Nothing checks the
                       keys at admission: every key of the Secret becomes an environment variable
                       of the gateway container. provider-kubernetes copies its data into the
-                      target cluster at reconcile time, as the Secret <name>-env; the Composition
-                      never sees it. The Secret carries a finalizer while the Workload exists.
+                      target cluster at reconcile time, as the Secret <name>-env; the Composition's
+                      template never sees it, but the composed Object <name>-secret holds the copy
+                      (base64) in its spec once reconciled, so treat that Object as the Secret.
+                      The Secret carries a finalizer while the Workload exists.
                     properties:
                       name:
                         type: string
