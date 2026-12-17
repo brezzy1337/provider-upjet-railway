@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-15._
+_Last updated 2026-12-17._
 
 ## End goal
 
@@ -213,25 +213,26 @@ Decided 2026-11-26. In order:
      - Still not proven: a model call, the gateway token on the WebSocket protocol, the Control
        UI in a browser, the variant without `host`, memory over a long run.
    - `spec.hermes.contextBundle`, an optional block of the `hermes` preset: the pod fetches the
-     agent's identity files at start from an HTTPS server, with a bearer token from a Secret of
-     its own. **Built on the branch `phase-3/hermes-context-bundle`, PR #51 open, and
-     harness-proven only; not merged, not deployed, and no pod has run its init container.**
-     The five lenses reviewed it on 2026-12-14 (approve with notes). The fix round followed on
-     2026-12-15: the marker of a fetch is tied to the bundle URL, each download has a deadline,
-     and the harness runs the script for a change of URL and for the symbolic-link cases. The
-     harness plane has no nodes, so the fetch script was run on the host against a local HTTPS
-     stub; nothing was run on a real cluster. The block adds one composed Object, which copies
-     the token's Secret, and one init container, `context-bundle`. The same branch corrects the
-     docs on where a copied Secret rests: the composed Object that copies it holds its values
-     in its spec on the plane, encrypted at rest and out of reach of the applier and the
-     dashboard's read-only identity. How to use it is under
-     [The context bundle](platform/workload.md#the-context-bundle); the mechanism is in
-     [The Workload API](architecture/control-plane.md#the-workload-api); the first run and what
-     was not run are in
-     [Session 4 of the 2026-12-14 report](reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle),
-     the review, the fix round and its runs in the
-     [2026-12-15 report](reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51).
-     Open: a pod run of the init container on a real cluster, then the merge and the deploy.
+     agent's identity files at start from an HTTPS server. How to use it is under
+     [The context bundle](platform/workload.md#the-context-bundle); the mechanism, and why it was
+     chosen, is in [The Workload API](architecture/control-plane.md#the-workload-api).
+     - **First form, with a token copied from a Secret: merged on 2026-12-16 as PR #51
+       (`4cc3c54`) and deployed the same day (deployment `7d30cc5d`, `control plane UP`, booted
+       wrapped)** ([2026-12-16 report](reports/2026-12-16.md)). Harness-proven only, and nobody
+       has used it. It is what the plane on Railway runs until the next entry is merged.
+     - **Second form, with the pod's own identity: built on 2026-12-17 on the branch
+       `phase-3/hermes-identity-bundle`, replacing the first form fully; harness-proven (454 PASS, 0 FAIL, 6 SKIP), not
+       merged, not deployed.** The owner decided it before anyone used the first form. The block
+       keeps one field, `url`; the token Secret is gone, and the bundle's server checks a
+       10-minute token with the target cluster's public keys
+       ([Session 2 of the 2026-12-17 report](reports/2026-12-17.md#session-2-2026-12-17-the-pod-identity-replaces-the-token)).
+     - **The identity itself was checked live on one DOKS cluster on 2026-12-17**, with a probe
+       pod: its token verified with only the cluster's public keys, and a wrong audience, another
+       subject, an edited token and an expired one (the checker's clock moved past `exp`) were rejected
+       ([Session 1](reports/2026-12-17.md#session-1-2026-12-17-the-live-identity-check)).
+     - **Still unproven:** the init container in a pod (it has never run in one); a real bundle
+       server that verifies these tokens (being built separately); whether Hermes reads the files;
+       a key rotation of a DOKS cluster.
    - Optional later: a thin `HermesAgent` XRD that composes a `Workload` with `preset: hermes`, so
      both front doors exist on one implementation.
    The same model applies to `KubernetesCluster`: a namespaced composite resource, no claim.
@@ -266,10 +267,26 @@ merged:
 - **Off-volume copies of the etcd snapshots.** The supervisor snapshots etcd every maintenance pass
   and keeps two, on the same volume as etcd, so losing the volume loses the record and its
   snapshots together. A copy that survives the volume is the equivalent of Terraform's remote
-  backend. Its own change, in the Images and Harness domains.
+  backend. Its own change, in the Images and Harness domains. **Destination decided by the owner
+  on 2026-12-14 and 2026-12-15: DigitalOcean Spaces; not built.** The copy holds the etcd snapshot
+  and `pki.sealed`. The plane writes it with a Spaces key limited to that one bucket and separate
+  from `DIGITALOCEAN_TOKEN`. The encryption key and the wrap key are not in it: the owner holds
+  them outside Railway, so the bucket alone restores nothing. **It has to be built, and a restore
+  drilled, before the first user's cluster exists.**
 - **A rendered diff in CI.** Run `crossplane render` for Composition changes and post the rendered
   diff on the PR, so a person reads the effect of a Composition change before it merges. Not
   verified yet.
+
+Decided by the owner on 2026-12-17, planned, nothing of it built:
+
+- **One cluster per customer.** Each customer's agents run on a `KubernetesCluster` of their own.
+  The off-volume backup above comes first.
+- **Plans.** Customers will later choose a plan for the size of their cluster. Testing starts with
+  the smallest cluster.
+- **Autoscaling in `KubernetesCluster`.** A minimum and a maximum number of nodes. Today the
+  API has only the fixed `nodeCount`; the DigitalOcean provider already has
+  `autoScale`, `minNodes` and `maxNodes` on the node pool. To check first: what a change of
+  `nodeSize` does to an existing cluster. It has not been checked, and a plan change may need it.
 
 Done when a `Workload` with `preset: hermes` on a provisioned DOKS cluster answers on the cluster's
 ingress, and a `helm` or `manifests` workload lands beside it. The hermes Ingress needs an ingress
@@ -486,9 +503,9 @@ plane, was merged on 2026-12-07 as `99fd1a2` and deployed to Railway the same da
       [Railway's documentation](https://docs.railway.com/volumes/backups) read that day: daily
       backups are kept 6 days, weekly 27, monthly 89, a restore goes into the same project and
       environment, and wiping the volume deletes all backups. It covers corruption and a bad
-      deploy, not a wiped volume or a lost project or account. Still open: a copy outside
-      Railway, a backup of `state/pki/` for a restore onto a new volume, and an end-to-end
-      restore
+      deploy, not a wiped volume or a lost project or account. Still open: the copy outside
+      Railway, whose destination and contents are decided (DigitalOcean Spaces, above, under
+      "Off-volume copies of the etcd snapshots"), and an end-to-end restore
       ([Session 6](reports/2026-12-10.md#session-6-2026-12-10-live-test-of-the-door-the-applier-and-the-dashboard)).
 
 ### Phase 4: more clouds

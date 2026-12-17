@@ -52,11 +52,14 @@
 # right to read objects.kubernetes.m.crossplane.io in the namespace, which the
 # admin kubeconfig has and the applier and the dashboard's read-only identity
 # do not.
-# The Secret of spec.hermes.contextBundle (the bundle's bearer token) is
-# copied the same way, into a Secret of its own from which only the init
-# container reads, and only the key HERMES_CONTEXT_BUNDLE_TOKEN. The bundle's
-# URL is not a secret: it is the plain field spec.hermes.contextBundle.url,
-# which the template writes into the init container's environment.
+# spec.hermes.contextBundle copies no Secret. The init container that fetches
+# the bundle proves who it is with a ServiceAccount token: the kubelet requests
+# it from the target cluster, which signs it, and puts it in a projected volume
+# of the pod; it names the subject
+# system:serviceaccount:<targetNamespace>:<name>, is meant for the bundle's
+# origin only (its audience) and lives 10 minutes. The bundle's server verifies
+# it with the cluster's public keys, registered with that server beforehand.
+# The token never exists on the plane, and the bundle's URL is a plain field.
 # The one value the template itself writes is the endpoint URL of
 # spec.publish (see below): a URL, not a credential, and one the XR already
 # publishes in status.endpoint, placed in a composed Secret only because the
@@ -281,25 +284,18 @@ spec:
           {{- $memory := dig "memory" "4Gi" $res }}
           {{- $secretSource := $hm.secretRef.name }}
           {{- $envSecret := printf "%s-env" $name }}
-          {{- /* The optional context bundle (spec.hermes.contextBundle). Empty
-                 when the block is unset, and then nothing below renders for
-                 it: every line it adds sits under "if $ctxSource" (url and
-                 secretRef are both required in the block, so the Secret's
-                 name stands for the block). The URL is the plain field
-                 contextBundle.url, which the XRD's pattern checks at
-                 admission; only the token is in a Secret. The token has a
-                 Secret of its own because the agent container takes its env
-                 Secret with envFrom, which hands it every key: in the env
-                 Secret the token would be in the agent's environment, where
-                 the agent (and whatever it runs) could read it. The fail
-                 repeats the XRD's CEL rule, so the two are never the same
-                 Secret even if the rule were absent. */}}
-          {{- $ctxSource := dig "contextBundle" "secretRef" "name" "" $hm }}
+          {{- /* The optional context bundle (spec.hermes.contextBundle). The URL
+                 is empty when the block is unset, and then nothing below
+                 renders for it: every line it adds sits under "if $ctxURL"
+                 (url is the block's one field, and required in it).
+                 $ctxAudience is the audience of the pod's identity token: the
+                 URL's origin, which is everything before the first slash after
+                 https://, so scheme, host and the port when one is written.
+                 The XRD's pattern guarantees that shape (no user info, and no
+                 query or fragment directly after the host). The token is then
+                 of no use at another origin that checks the audience. */}}
           {{- $ctxURL := dig "contextBundle" "url" "" $hm }}
-          {{- $ctxSecret := printf "%s-context" $name }}
-          {{- if and $ctxSource (eq $ctxSource $secretSource) }}
-          {{- fail "spec.hermes.contextBundle.secretRef.name is the same Secret as spec.hermes.secretRef.name; the bundle token would reach the agent's environment, so put HERMES_CONTEXT_BUNDLE_TOKEN in a Secret of its own" }}
-          {{- end }}
+          {{- $ctxAudience := regexFind "^https://[^/]+" $ctxURL }}
           {{- $labels := dict "app.kubernetes.io/name" "hermes-agent" "app.kubernetes.io/instance" $name }}
           {{- /* The endpoint is what the rendered Ingress serves: https only
                  when a TLS Secret is named, plain http on the host otherwise,
@@ -351,27 +347,21 @@ spec:
                   labels:
                     {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
                 type: Opaque
-          {{- if $ctxSource }}
+          {{- if $ctxURL }}
           ---
-          # The context bundle's bearer token, for the init container only.
-          # Copied exactly as the env Secret above: no data in this
-          # template, patchesFrom reads the Secret
-          # spec.hermes.contextBundle.secretRef names in the composite's
-          # namespace at reconcile time and writes its data into this
-          # Object's spec on the plane (so the Object holds the token,
-          # base64, once reconciled), and that source Secret gets a
-          # finalizer while this Object exists. The whole data of the source
-          # Secret is copied, but only one key of the copy is read: the init
-          # container names HERMES_CONTEXT_BUNDLE_TOKEN with secretKeyRef, so
-          # any other key stays in the Secret. A changed token is copied on
-          # the provider's next poll (minutes) and does not restart the pod,
-          # as for the env Secret.
+          # The pod's identity towards the context bundle's server. A
+          # ServiceAccount of the Workload's own name, not the namespace's
+          # "default", so the token's subject,
+          # system:serviceaccount:<targetNamespace>:<name>, names this
+          # Workload. It holds no secret, no RoleBinding names it here, and
+          # automount is off, so a pod that uses it gets a token only by
+          # asking for one, as the Deployment below does.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
-            name: {{ $name }}-context-secret
+            name: {{ $name }}-serviceaccount
             annotations:
-              {{ setResourceNameAnnotation "context-secret" }}
+              {{ setResourceNameAnnotation "serviceaccount" }}
           spec:
             providerConfigRef:
               kind: ProviderConfig
@@ -380,23 +370,16 @@ spec:
             - dependsOn:
                 name: {{ $name }}-namespace
                 namespace: {{ $xrns | quote }}
-            - patchesFrom:
-                apiVersion: v1
-                kind: Secret
-                name: {{ $ctxSource | quote }}
-                namespace: {{ $xrns | quote }}
-                fieldPath: data
-              toFieldPath: data
             forProvider:
               manifest:
                 apiVersion: v1
-                kind: Secret
+                kind: ServiceAccount
                 metadata:
-                  name: {{ $ctxSecret | quote }}
+                  name: {{ $name | quote }}
                   namespace: {{ $ns | quote }}
                   labels:
                     {{- toYaml $labels | trimSuffix "\n" | nindent 12 }}
-                type: Opaque
+                automountServiceAccountToken: false
           {{- end }}
           ---
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
@@ -458,9 +441,9 @@ spec:
             - dependsOn:
                 name: {{ $name }}-pvc
                 namespace: {{ $xrns | quote }}
-            {{- if $ctxSource }}
+            {{- if $ctxURL }}
             - dependsOn:
-                name: {{ $name }}-context-secret
+                name: {{ $name }}-serviceaccount
                 namespace: {{ $xrns | quote }}
             {{- end }}
             forProvider:
@@ -498,20 +481,32 @@ spec:
                       securityContext:
                         seccompProfile:
                           type: RuntimeDefault
-                      {{- if $ctxSource }}
+                      {{- if $ctxURL }}
+                      # Used for the context bundle's identity token only. The
+                      # automatic token stays off (above), so no container gets
+                      # a credential for the cluster's own API.
+                      serviceAccountName: {{ $name | quote }}
                       # The context bundle: before the agent starts, fetch its
-                      # identity files over HTTPS with the bearer token and put
-                      # them on the data volume. Same image as the agent (no
-                      # second pin), with python3 in place of the image's
-                      # entrypoint. Its environment gets the bundle's URL as a
-                      # plain value (spec.hermes.contextBundle.url) and the
-                      # token from the one key HERMES_CONTEXT_BUNDLE_TOKEN of
-                      # the context Secret (secretKeyRef, not envFrom, so no
-                      # other key of that Secret reaches it). Only this
-                      # container names the context Secret, so the token is
-                      # never in the agent's environment, and the script never
-                      # puts it in argv or in a log line (errors are logged by
-                      # class name only).
+                      # identity files over HTTPS and put them on the data
+                      # volume. Same image as the agent (no second pin), with
+                      # python3 in place of the image's entrypoint.
+                      #
+                      # It authenticates with the pod's own identity, the
+                      # projected ServiceAccount token of the volume
+                      # context-identity: signed by this cluster, subject
+                      # system:serviceaccount:<targetNamespace>:<name>,
+                      # audience the origin of the bundle's URL, lifetime 600 s
+                      # (the shortest Kubernetes issues), replaced by the
+                      # kubelet before it expires. Only this container mounts
+                      # the volume, so the token is neither in the agent
+                      # container's files nor in any environment; the variable
+                      # HERMES_CONTEXT_BUNDLE_IDENTITY_FILE holds its path. The
+                      # script reads the file again before every attempt, so a
+                      # replaced token is used, and never puts the token in
+                      # argv or in a log line (errors are logged by class name
+                      # only). Whoever can create pods in this namespace under
+                      # this ServiceAccount, or administers the cluster, can
+                      # obtain such a token.
                       #
                       # It runs as root, the image's default user, with two
                       # capabilities added back: the volume's top directory is
@@ -546,15 +541,13 @@ spec:
                       # body, each of which waits at most TIMEOUT, so a slow
                       # body ends an attempt after 30 to 40 s. Connecting, TLS
                       # and the response headers are not under the deadline;
-                      # they are bounded per socket operation by TIMEOUT. (The
-                      # script's own comment in fetch_once says a dripping
-                      # server "cannot stretch an attempt much past DEADLINE":
-                      # read that as the body.) A failing start stops at the
-                      # first file that fails, after its three attempts 2 s
-                      # apart: with a slow body about a minute and a half,
-                      # two minutes at the outside (3 x 30 to 40 s plus 4 s),
-                      # before the container exits; the kubelet's restart
-                      # back-off comes on top of that.
+                      # they are bounded per socket operation by TIMEOUT. A
+                      # failing start stops at the first file that fails, after
+                      # its three attempts 2 s apart (at once when the identity
+                      # token cannot be read): with a slow body about a minute
+                      # and a half, two minutes at the outside (3 x 30 to 40 s
+                      # plus 4 s), before the container exits; the kubelet's
+                      # restart back-off comes on top of that.
                       #
                       # The files are fetched at pod start only: a changed
                       # bundle arrives at the next restart of the pod. Stock
@@ -570,6 +563,7 @@ spec:
                           import datetime
                           import hashlib
                           import os
+                          import re
                           import stat
                           import sys
                           import time
@@ -581,6 +575,7 @@ spec:
                           MARKER_PREFIX = "url-sha256: "
                           MARKER_MAX = 4096
                           MAX_BYTES = 1024 * 1024
+                          TOKEN_MAX = 16 * 1024
                           CHUNK = 64 * 1024
                           TIMEOUT = 10
                           DEADLINE = 30
@@ -600,15 +595,38 @@ spec:
                                   return None
 
 
+                          def read_token(path):
+                              # The identity token, or "" when there is none to use: the
+                              # file cannot be read, is empty, is over TOKEN_MAX, or holds
+                              # a character no JWT has (it would otherwise reach a header).
+                              # The path is followed through symlinks on purpose: the
+                              # kubelet swaps a symlink to replace the token, and the
+                              # volume is mounted in this container only.
+                              try:
+                                  with open(path, "rb") as handle:
+                                      data = handle.read(TOKEN_MAX + 1)
+                              except (OSError, ValueError):
+                                  return ""
+                              if len(data) > TOKEN_MAX:
+                                  return ""
+                              data = data.strip()
+                              if not re.fullmatch(rb"[A-Za-z0-9._-]+", data):
+                                  return ""
+                              return data.decode("ascii")
+
+
                           def fetch_once(opener, url, token):
                               # Returns (body, outcome). Only class names and status codes
                               # go into the outcome: an exception's text can carry the URL
                               # or the header value.
-                              # TIMEOUT bounds one socket operation, DEADLINE the whole
-                              # attempt by the clock. The deadline is checked between two
-                              # reads of the body; read1 returns after one socket read, so
-                              # each waits at most TIMEOUT and a server that drips bytes
-                              # cannot stretch an attempt much past DEADLINE.
+                              # TIMEOUT bounds one socket operation, DEADLINE the body by
+                              # the clock, counted from the start of the attempt. The
+                              # deadline is checked between two reads of the body; read1
+                              # returns after one socket read, so each waits at most
+                              # TIMEOUT and a server that drips the body is cut off at most
+                              # one read past DEADLINE. Connecting, TLS and the response
+                              # headers are not under the deadline: TIMEOUT bounds each of
+                              # their socket operations, not their sum.
                               started = time.monotonic()
                               try:
                                   request = urllib.request.Request(url, method="GET")
@@ -644,9 +662,18 @@ spec:
                               return body, "HTTP 200"
 
 
-                          def fetch(opener, base, token, name):
+                          def fetch(opener, base, identity, name):
+                              # The token is read anew before each attempt: the kubelet
+                              # replaces the file while the attempts go on. Without a
+                              # usable token nothing is sent and the file has failed; it
+                              # is not tried again, since the kubelet replaces the token
+                              # in one step and never leaves the file missing meanwhile.
                               outcome = "not tried"
                               for attempt in range(1, ATTEMPTS + 1):
+                                  token = read_token(identity)
+                                  if not token:
+                                      log("the identity token could not be read")
+                                      return None
                                   body, outcome = fetch_once(opener, base + "/" + name, token)
                                   if body is not None:
                                       log(name + ": " + outcome + ", " + str(len(body)) + " bytes (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ")")
@@ -660,7 +687,7 @@ spec:
                           def download():
                               # All four bodies in memory, or None.
                               base = os.environ.get("HERMES_CONTEXT_BUNDLE_URL", "").strip()
-                              token = os.environ.get("HERMES_CONTEXT_BUNDLE_TOKEN", "").strip()
+                              identity = os.environ.get("HERMES_CONTEXT_BUNDLE_IDENTITY_FILE", "").strip()
                               if not base:
                                   log("HERMES_CONTEXT_BUNDLE_URL is missing or empty")
                                   return None
@@ -670,8 +697,8 @@ spec:
                               if "?" in base or "#" in base:
                                   log("HERMES_CONTEXT_BUNDLE_URL has a query string or a fragment; it must be a base URL")
                                   return None
-                              if not token:
-                                  log("HERMES_CONTEXT_BUNDLE_TOKEN is missing or empty")
+                              if not identity:
+                                  log("HERMES_CONTEXT_BUNDLE_IDENTITY_FILE is missing or empty")
                                   return None
                               base = base.rstrip("/")
                               opener = urllib.request.build_opener(NoRedirect)
@@ -681,7 +708,7 @@ spec:
                                   if failed:
                                       log(name + ": not fetched (an earlier file failed)")
                                       continue
-                                  body = fetch(opener, base, token, name)
+                                  body = fetch(opener, base, identity, name)
                                   if body is None:
                                       failed = True
                                   else:
@@ -850,11 +877,8 @@ spec:
                           value: /opt/data
                         - name: HERMES_CONTEXT_BUNDLE_URL
                           value: {{ $ctxURL | quote }}
-                        - name: HERMES_CONTEXT_BUNDLE_TOKEN
-                          valueFrom:
-                            secretKeyRef:
-                              name: {{ $ctxSecret | quote }}
-                              key: HERMES_CONTEXT_BUNDLE_TOKEN
+                        - name: HERMES_CONTEXT_BUNDLE_IDENTITY_FILE
+                          value: /var/run/secrets/context-bundle/token
                         securityContext:
                           allowPrivilegeEscalation: false
                           capabilities:
@@ -875,6 +899,9 @@ spec:
                         volumeMounts:
                         - name: data
                           mountPath: /opt/data
+                        - name: context-identity
+                          mountPath: /var/run/secrets/context-bundle
+                          readOnly: true
                       {{- end }}
                       containers:
                       - name: hermes
@@ -930,6 +957,15 @@ spec:
                       - name: data
                         persistentVolumeClaim:
                           claimName: {{ $name }}-data
+                      {{- if $ctxURL }}
+                      - name: context-identity
+                        projected:
+                          sources:
+                          - serviceAccountToken:
+                              path: token
+                              audience: {{ $ctxAudience | quote }}
+                              expirationSeconds: 600
+                      {{- end }}
             readiness:
               policy: DeriveFromCelQuery
               celQuery: object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')
@@ -967,7 +1003,7 @@ spec:
                     targetPort: 8642
                     protocol: TCP
           {{- $objects = 5 }}
-          {{- if $ctxSource }}
+          {{- if $ctxURL }}
           {{- $objects = add1 $objects }}
           {{- end }}
           {{- if $host }}
