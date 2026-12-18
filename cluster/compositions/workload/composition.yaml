@@ -52,14 +52,11 @@
 # right to read objects.kubernetes.m.crossplane.io in the namespace, which the
 # admin kubeconfig has and the applier and the dashboard's read-only identity
 # do not.
-# spec.hermes.contextBundle copies no Secret. The init container that fetches
-# the bundle proves who it is with a ServiceAccount token: the kubelet requests
-# it from the target cluster, which signs it, and puts it in a projected volume
-# of the pod; it names the subject
-# system:serviceaccount:<targetNamespace>:<name>, is meant for the bundle's
-# origin only (its audience) and lives 10 minutes. The bundle's server verifies
-# it with the cluster's public keys, registered with that server beforehand.
-# The token never exists on the plane, and the bundle's URL is a plain field.
+# spec.hermes.contextBundle copies no Secret: the pod identifies itself to the
+# bundle's server with a ServiceAccount token that the target cluster signs and
+# that never exists on the plane. What the token says is described once, at the
+# projected volume context-identity of the hermes Deployment below; what the
+# server must check is in README.md, "The hermes context bundle".
 # The one value the template itself writes is the endpoint URL of
 # spec.publish (see below): a URL, not a credential, and one the XR already
 # publishes in status.endpoint, placed in a composed Secret only because the
@@ -288,14 +285,33 @@ spec:
                  is empty when the block is unset, and then nothing below
                  renders for it: every line it adds sits under "if $ctxURL"
                  (url is the block's one field, and required in it).
-                 $ctxAudience is the audience of the pod's identity token: the
-                 URL's origin, which is everything before the first slash after
-                 https://, so scheme, host and the port when one is written.
-                 The XRD's pattern guarantees that shape (no user info, and no
-                 query or fragment directly after the host). The token is then
-                 of no use at another origin that checks the audience. */}}
+                 $ctxAudience is the URL's origin, everything before the first
+                 slash after https://, a shape the XRD's pattern guarantees;
+                 what it is for is said at the volume context-identity below. */}}
           {{- $ctxURL := dig "contextBundle" "url" "" $hm }}
           {{- $ctxAudience := regexFind "^https://[^/]+" $ctxURL }}
+          {{- if $ctxURL }}
+          {{- /* Guards behind the XRD's rules, for the day one of those is
+                 absent. An empty audience is not "no audience": Kubernetes then
+                 takes the API server's own, and the token sent to the bundle's
+                 server would be a credential for the cluster's API. */}}
+          {{- if not $ctxAudience }}
+          {{- fail "spec.hermes.contextBundle.url has no https:// origin to use as the token's audience; an empty audience would become the cluster API's own, so set an https:// URL with a public DNS name" }}
+          {{- end }}
+          {{- /* The ServiceAccount takes the Workload's name. "default" exists in
+                 every namespace and is what every pod that names none gets, so
+                 the subject would not name this Workload. */}}
+          {{- if eq $name "default" }}
+          {{- fail "a Workload with spec.hermes.contextBundle must not be named default; its ServiceAccount would be the one every pod of the namespace gets, so rename the Workload" }}
+          {{- end }}
+          {{- /* The namespace is the other half of the subject, and kube-
+                 namespaces are the cluster's. $ns also holds the default,
+                 metadata.name, which the XRD's rule on targetNamespace does
+                 not see. */}}
+          {{- if hasPrefix "kube-" $ns }}
+          {{- fail (printf "spec.hermes.contextBundle is not allowed in the system namespace %s; set spec.targetNamespace to a name that does not start with kube-" $ns) }}
+          {{- end }}
+          {{- end }}
           {{- $labels := dict "app.kubernetes.io/name" "hermes-agent" "app.kubernetes.io/instance" $name }}
           {{- /* The endpoint is what the rendered Ingress serves: https only
                  when a TLS Secret is named, plain http on the host otherwise,
@@ -349,13 +365,11 @@ spec:
                 type: Opaque
           {{- if $ctxURL }}
           ---
-          # The pod's identity towards the context bundle's server. A
-          # ServiceAccount of the Workload's own name, not the namespace's
-          # "default", so the token's subject,
-          # system:serviceaccount:<targetNamespace>:<name>, names this
-          # Workload. It holds no secret, no RoleBinding names it here, and
-          # automount is off, so a pod that uses it gets a token only by
-          # asking for one, as the Deployment below does.
+          # The ServiceAccount behind the pod's identity token (see the volume
+          # context-identity below). It has the Workload's own name, so that
+          # the token names this Workload. It holds no secret, no RoleBinding
+          # names it here, and automount is off, so a pod that uses it gets a
+          # token only by asking for one, as the Deployment below does.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
@@ -491,22 +505,15 @@ spec:
                       # volume. Same image as the agent (no second pin), with
                       # python3 in place of the image's entrypoint.
                       #
-                      # It authenticates with the pod's own identity, the
-                      # projected ServiceAccount token of the volume
-                      # context-identity: signed by this cluster, subject
-                      # system:serviceaccount:<targetNamespace>:<name>,
-                      # audience the origin of the bundle's URL, lifetime 600 s
-                      # (the shortest Kubernetes issues), replaced by the
-                      # kubelet before it expires. Only this container mounts
-                      # the volume, so the token is neither in the agent
-                      # container's files nor in any environment; the variable
-                      # HERMES_CONTEXT_BUNDLE_IDENTITY_FILE holds its path. The
-                      # script reads the file again before every attempt, so a
-                      # replaced token is used, and never puts the token in
-                      # argv or in a log line (errors are logged by class name
-                      # only). Whoever can create pods in this namespace under
-                      # this ServiceAccount, or administers the cluster, can
-                      # obtain such a token.
+                      # It authenticates with the token of the volume
+                      # context-identity (described there). Only this container
+                      # mounts that volume, so the token is neither in the
+                      # agent container's files nor in any environment; the
+                      # variable HERMES_CONTEXT_BUNDLE_IDENTITY_FILE holds its
+                      # path. The script reads the file again before every
+                      # attempt, so a replaced token is used, and never puts
+                      # the token in argv or in a log line (errors are logged
+                      # by class name only).
                       #
                       # It runs as root, the image's default user, with two
                       # capabilities added back: the volume's top directory is
@@ -958,6 +965,21 @@ spec:
                         persistentVolumeClaim:
                           claimName: {{ $name }}-data
                       {{- if $ctxURL }}
+                      # The pod's identity token, a JWT signed by the target
+                      # cluster; the bundle's server verifies it with the
+                      # cluster's public keys, registered with it beforehand.
+                      # Subject: system:serviceaccount:<targetNamespace>:<name>,
+                      # the ServiceAccount above, which says which Workload
+                      # asks. Audience: the origin of the bundle's URL (scheme,
+                      # host, and the port when one is written), so the token
+                      # is of no use at another server that checks the
+                      # audience, the cluster's own API included. Lifetime:
+                      # 600 s, the shortest Kubernetes issues. The kubelet
+                      # requests the token when it sets up the volume and
+                      # replaces the file before the token expires while the
+                      # pod runs. Whoever can create pods in this namespace
+                      # under this ServiceAccount, or administers the cluster,
+                      # can obtain such a token.
                       - name: context-identity
                         projected:
                           sources:

@@ -166,49 +166,14 @@
 # Admission baseline, with no ServiceAccount token, no privilege escalation and
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
-# Ready=False on the Deployment, since nothing schedules Pods here; with
-# spec.hermes.contextBundle (workload-hermes-bundle.yaml, section 3a of
-# workload_probe) the XRD must refuse a block with a secretRef (it has no such
-# field), a block without its url, and a url that is not https://, has a
-# query string or has user info; and the preset must render a ServiceAccount
-# named like the Workload, a projected ServiceAccount token (audience the
-# origin of the url, 600 s) that the init container context-bundle alone
-# mounts, read-only, that container (same image, the url and the token file's
-# path as plain env values, no envFrom, CHOWN and DAC_OVERRIDE added back after
-# drop ALL) and status.objects one higher, with no Secret for a bundle token
-# anywhere. The one copied Secret left is the env Secret. provider-kubernetes
-# writes what it copies by patchesFrom into the copying Object's own
-# spec.forProvider.manifest.data on the plane, base64: so its values are in
-# the spec of the Object <name>-secret and in no other composed Object's, that
-# Object is stored encrypted in etcd like every other resource type, and
-# neither the applier nor the dashboard's read-only identity may read Objects
-# through the API. The hermes Workload without the block gets none of it.
-# A token minted on the plane for that ServiceAccount is then checked the way
-# a bundle's server would (hack/cluster-identity-keys.sh prints the plane's
-# issuer and public keys, context-identity-check.py beside the fixtures checks
-# signature, issuer, audience, subject and lifetime), and one for another
-# audience must be refused. The init container's
-# script is then taken from the rendered Deployment and run with the host's
-# python3 against a local HTTPS stub that verify starts on 127.0.0.1:18099
-# (VERIFY_CONTEXT_BUNDLE_PORT; hack/fixtures/workload/context-bundle-stub.py,
-# a self-signed certificate made with openssl) and stops by its pid: a first
-# fetch that writes the four files and the marker (a timestamp and the sha256
-# of the URL), a 404 on a first boot, a wrong token over kept files, a 302
-# that is not followed, an http:// URL (the script's own refusal, behind the
-# XRD's), a failed fetch from another URL over files it must not keep, a
-# second fetch that replaces the files, three symbolic links planted in its
-# way (context, SOUL.md, a temporary name) that must not take a write outside
-# the home, five identity files it must not send (no variable, no file, an
-# empty one, a line break in the token, one over 16 KiB), a token replaced
-# between two attempts, and no token value in any output. VERIFY_SLOW_CONTEXT_BUNDLE=1
-# adds a body that drips past the script's 30 s deadline (about 100 s for its
-# three attempts, so it is opt-in and otherwise one SKIP line). Nothing is
-# pinned for that: without python3 or openssl on the host those runs are one
-# SKIP line. The openclaw preset must pass its admission cases, refuse a host
-# or a trustedProxies list changed after creation, and apply its seven objects
-# with a host (section 3b of workload_probe, whose comments own the list of
-# cases); without a host it must apply six, with no Ingress, no allowed origin
-# and no trusted proxy (section 3c); the helm preset must render its Release,
+# Ready=False on the Deployment, since nothing schedules Pods here; what
+# spec.hermes.contextBundle must do is listed at workload_context_bundle_probe
+# (VERIFY_SLOW_CONTEXT_BUNDLE=1 adds its one slow run). The openclaw preset
+# must pass its admission cases, refuse a host or a trustedProxies list changed
+# after creation, and apply its seven objects with a host (section 3b of
+# workload_probe, whose comments own the list of cases); without a host it must
+# apply six, with no Ingress, no allowed origin and no trusted proxy (section
+# 3c); the helm preset must render its Release,
 # which is installed only with VERIFY_LIVE_HELM=1 (provider-helm pulls the
 # chart from the internet); and deleting the XRs must remove Objects, Releases
 # and target namespaces by themselves. Harness only: `local` hands the plane's
@@ -1861,6 +1826,12 @@ workload_admission_refuses() {
   printf '%s' "$out" | grep -qE "$2"
 }
 
+# workload_admission_answer FILE: what the API server says to a server-side dry
+# run of FILE, on one line, for the message after a FAIL. Never fails.
+workload_admission_answer() {
+  "$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$1" 2>&1 | tr '\n' ' ' || true
+}
+
 # workload_admission_case DESC REGEX SRC PROOF SED_ARGS...: one admission
 # check. Derives the case from fixture SRC (workload_derive_case) and requires
 # the API server to refuse it with REGEX (workload_admission_refuses). A case
@@ -1875,7 +1846,7 @@ workload_admission_case() {
   if workload_derive_case "$src" "$tmp" "$proof" "$@"; then
     check "$desc" workload_admission_refuses "$tmp" "$re"
     if [ "${_check_ok}" != 1 ]; then
-      msg="$("$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$tmp" 2>&1 | tr '\n' ' ')" || true
+      msg="$(workload_admission_answer "$tmp")"
       printf 'the API server answered: %s (wanted a refusal matching: %s)\n' "${msg:-<nothing>}" "$re" >&2
     fi
   else
@@ -3259,16 +3230,169 @@ workload_context_show() {
     "$({ tr '\n' ';' < "$ctx/$run.requests" | cut -c1-700; } 2>/dev/null || true)" >&2
 }
 
+# What the admission helpers below saw when they failed, one line for the
+# caller's message after the FAIL (check runs them in this shell and silences
+# them), and which layer refused the Workload named default. Neither can hold a
+# credential: the API server's answers quote rules and the fixture.
+_workload_context_case="" _workload_context_default=""
+
+# workload_context_urls WANT SRC URL...: one server-side dry run of the fixture
+# SRC per URL, put in place of its contextBundle.url. WANT is the word
+# accepted, or a regex each refusal must match on its own
+# (workload_admission_refuses). Stops at the first URL that does otherwise,
+# which _workload_context_case then names with the API server's answer.
+workload_context_urls() {
+  local want="$1" src="$2" tmp u rc=0; shift 2
+  _workload_context_case=""
+  [ "$#" -ge 1 ] && tmp="$(mktemp)" || return 1
+  for u in "$@"; do
+    if ! workload_derive_case "$src" "$tmp" "^      url: \"${u//./\\.}\"\$" -e "s|^      url: .*\$|      url: \"${u}\"|"; then
+      _workload_context_case="${u}: the case could not be derived from ${src##*/} (its layout changed)"; rc=1
+    elif [ "$want" = accepted ]; then
+      "$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$tmp" >/dev/null 2>&1 || rc=1
+    else
+      workload_admission_refuses "$tmp" "$want" || rc=1
+    fi
+    [ "$rc" = 1 ] || continue
+    [ -n "${_workload_context_case}" ] || _workload_context_case="${u}: the API server answered: $(workload_admission_answer "$tmp") (wanted: ${want})"
+    break
+  done
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# workload_context_system_namespace SRC: the fixture SRC with targetNamespace
+# kube-system is refused with the rule's message while it has its
+# contextBundle, and accepted once the block is taken out (dry runs), so the
+# rule is about the block and not about the namespace alone.
+workload_context_system_namespace() {
+  local tmp rc=0 ns_line='s/^  targetNamespace: .*$/  targetNamespace: kube-system/'
+  _workload_context_case=""
+  tmp="$(mktemp)" || return 1
+  if ! workload_derive_case "$1" "$tmp" '^  targetNamespace: kube-system$' -e "$ns_line" || ! grep -q '^    contextBundle:$' "$tmp"; then
+    _workload_context_case="the case could not be derived from ${1##*/} (its layout changed)"; rc=1
+  elif ! workload_admission_refuses "$tmp" 'targetNamespace must not be a system namespace'; then
+    _workload_context_case="with contextBundle the API server answered: $(workload_admission_answer "$tmp") (wanted a refusal)"; rc=1
+  elif ! workload_derive_case "$1" "$tmp" '^  targetNamespace: kube-system$' -e "$ns_line" -e '/^    contextBundle:$/d' -e '/^      url: /d' \
+      || grep -qE 'contextBundle:|url:' <(grep -v '^#' "$tmp"); then
+    _workload_context_case="the case without contextBundle could not be derived from ${1##*/} (its layout changed)"; rc=1
+  elif ! "$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$tmp" >/dev/null 2>&1; then
+    _workload_context_case="without contextBundle the API server answered: $(workload_admission_answer "$tmp") (wanted it accepted)"; rc=1
+  fi
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# workload_context_reports NS XR TEXT: a condition of Workload XR, or an event
+# about this very object (by uid: an event outlives the object it is about, so
+# one of an earlier run must not count), holds TEXT. A failed read is false.
+workload_context_reports() {
+  local uid out
+  uid="$(workload_context_field "$1" "$2" '{.metadata.uid}')" && [ -n "$uid" ] || return 1
+  out="$(workload_context_field "$1" "$2" '{range .status.conditions[*]}{.message}{"\n"}{end}')" || return 1
+  case "$out" in *"$3"*) return 0 ;; esac
+  out="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get events --field-selector "involvedObject.uid=${uid}" \
+    -o 'jsonpath={range .items[*]}{.message}{"\n"}{end}' 2>/dev/null)" || return 1
+  case "$out" in *"$3"*) return 0 ;; esac
+  return 1
+}
+
+# workload_context_field NS XR JSONPATH: print one field of a Workload.
+workload_context_field() {
+  "$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o "jsonpath=$3" 2>/dev/null
+}
+
+# workload_context_default_refused SRC (caller's locals ns, xr_hd, ns_hd): the
+# fixture SRC, renamed default and given the target namespace ns_hd, is
+# refused with "must not be named default". The rule reads metadata.name, so it
+# sits at the root of the XRD's schema and works at admission only if Crossplane
+# carries it into the CRD; behind it the template fails. Either will do, and
+# _workload_context_default says which it was. A refusal of the dry run for any
+# other reason is false. When the dry run is admitted the Workload is created
+# for real, and must report the text within 120 s, in a condition or an event,
+# and compose no ServiceAccount Object; it is then deleted and must be gone,
+# whatever was seen (workload_teardown). workload_probe's setup removes one an
+# interrupted run left.
+workload_context_default_refused() {
+  local want='must not be named default' tmp out rc=0
+  _workload_context_default="" _workload_context_case=""
+  tmp="$(mktemp)" || return 1
+  if ! workload_derive_case "$1" "$tmp" "^  name: ${xr_hd}\$" -e "s/^  name: .*\$/  name: ${xr_hd}/" -e "s/^  targetNamespace: .*\$/  targetNamespace: ${ns_hd}/" \
+      || ! grep -qx "  targetNamespace: ${ns_hd}" "$tmp" || ! grep -qx '    contextBundle:' "$tmp"; then
+    _workload_context_case="the case could not be derived from ${1##*/} (its layout changed)"
+    rm -f "$tmp"; return 1
+  fi
+  if ! out="$("$BIN/kubectl" --kubeconfig "$KC" apply --dry-run=server -f "$tmp" 2>&1)"; then
+    rm -f "$tmp"
+    case "$out" in *"$want"*) _workload_context_default="refused at admission (the XRD's rule, server-side dry run)"; return 0 ;; esac
+    _workload_context_default="refused at admission for another reason"
+    _workload_context_case="the API server answered: ${out//$'\n'/ }"
+    return 1
+  fi
+  _workload_context_default="admitted, and not refused by the Composition's template either"
+  if ! "$BIN/kubectl" --kubeconfig "$KC" apply -f "$tmp" >/dev/null 2>&1; then
+    _workload_context_case="the dry run was admitted and the create failed"; rc=1
+  elif ! wait_until 120 workload_context_reports "$ns" "$xr_hd" "$want"; then
+    out="$(workload_context_field "$ns" "$xr_hd" '{range .status.conditions[*]}{.type}={.status} {.message}; {end}')" || out=""
+    _workload_context_case="no condition or event of Workload ${xr_hd} said so within 120 s; its conditions: ${out:-<none>}"; rc=1
+  elif ! out="$(composed_resources "$BIN/kubectl" "$KC" "$ns" "$xr_hd" object.kubernetes.m.crossplane.io)" || grep -q ' serviceaccount$' <<<"$out"; then
+    _workload_context_default="admitted and reported by the Composition's template, which composed a ServiceAccount Object all the same"
+    _workload_context_case="Objects composed from Workload ${xr_hd} (name, resource name): ${out//$'\n'/; }"; rc=1
+  else
+    _workload_context_default="admitted, then refused by the Composition's template (reported by the Workload, no ServiceAccount Object composed)"
+  fi
+  rm -f "$tmp"
+  if ! workload_teardown "$ns" "$ns_hd" "$xr_hd"; then
+    _workload_context_case="${_workload_context_case:+${_workload_context_case}; }Workload ${xr_hd} or what it composed could not be removed again"; rc=1
+  fi
+  return "$rc"
+}
+
+# The scratch directory of the identity checks and the script runs, which holds
+# real tokens for a few seconds, and the traps that were set when it was made.
+# The pattern of encryption_probe: workload_context_work_open DIR arms an EXIT
+# trap that removes DIR, so an aborted or interrupted verify leaves no token
+# file; workload_context_work_close removes it on the normal ways out and puts
+# the earlier traps back (none, where verify calls the probe today). The stub's
+# own traps are set in a subshell (workload_context_bundle_runs), which neither
+# inherits nor changes these. A verify that is KILLed still leaves DIR.
+WORKLOAD_CONTEXT_WORK="" WORKLOAD_CONTEXT_TRAPS=""
+workload_context_work_remove() {
+  [ -z "${WORKLOAD_CONTEXT_WORK}" ] || rm -rf -- "${WORKLOAD_CONTEXT_WORK}" 2>/dev/null || true
+  WORKLOAD_CONTEXT_WORK=""
+}
+workload_context_work_open() {
+  WORKLOAD_CONTEXT_TRAPS="$(trap -p EXIT INT TERM)"
+  WORKLOAD_CONTEXT_WORK="$1"
+  trap workload_context_work_remove EXIT
+  trap 'exit 130' INT TERM
+}
+workload_context_work_close() {
+  workload_context_work_remove
+  trap - EXIT INT TERM
+  [ -z "${WORKLOAD_CONTEXT_TRAPS}" ] || eval "${WORKLOAD_CONTEXT_TRAPS}"
+  WORKLOAD_CONTEXT_TRAPS=""
+}
+
 # workload_context_bundle_probe (caller's locals: k, fx, ns, xrk, obj, image,
-# env_secret, xr_h, ns_h, xr_hb, ns_hb): the hermes preset with
-# spec.hermes.contextBundle (section 3a of workload_probe). Four parts.
+# env_secret, xr_h, ns_h, xr_hb, ns_hb, xr_hd, ns_hd): the hermes preset with
+# spec.hermes.contextBundle (section 3a of workload_probe). This comment is the
+# one list of what it asserts in this file; the fixtures README describes the
+# lines one by one. Four parts.
 #
-# Admission, five server-side dry runs derived from the fixture like the other
-# cases: the API server refuses a contextBundle with a secretRef (no such
-# field: the bundle takes no Secret), one without its url, and a url that is
-# http://, carries a query string or carries user info (the schema's pattern;
-# the script would append the file names to a query string, and user info is a
-# credential in a plain field).
+# Admission, cases derived from the fixture like the other ones, server-side
+# dry runs. Refused: a contextBundle with a secretRef (the bundle takes no
+# Secret and the field does not exist; the refusal is strict field validation,
+# which kubectl asks for by default, while for a client that does not ask the
+# API server drops the field); one without its url; a url that is http://,
+# carries a query string or carries user info (the schema's pattern; the script
+# would append the file names to a query string, and user info is a credential
+# in a plain field); a url whose host is no public DNS name, six hosts, since
+# its origin is the token's audience and must not be one the cluster's API
+# accepts; targetNamespace kube-system, which is accepted without the block;
+# and a Workload named default, at admission or else by the template
+# (workload_context_default_refused, the one case that may create something).
+# Accepted: a url with a port, and the fixture's own.
 #
 # Rendering, on the plane itself as for probe-hermes: six Objects without a
 # host; the ServiceAccount named like the XR, as rendered and as applied; the
@@ -3296,7 +3420,10 @@ workload_context_show() {
 #
 # The script: taken out of the rendered Deployment (command[2], what the
 # kubelet would hand to python3 -c) and run by workload_context_bundle_runs
-# against a local stub, then judged from the files the runs left. The host's
+# against a local stub on 127.0.0.1:VERIFY_CONTEXT_BUNDLE_PORT, then judged
+# from the files the runs left; the runs are listed there. One of them, a body
+# that drips past the script's deadline, takes about 100 s and is made only
+# with VERIFY_SLOW_CONTEXT_BUNDLE=1 (one SKIP line otherwise). The host's
 # python3 stands in for the image's, as the current user and not as root in a
 # container (so the chown to uid 10000 is not exercised unless verify runs as
 # root), and nothing is pinned for it: without python3 or openssl on the host
@@ -3337,8 +3464,8 @@ workload_context_bundle_probe() {
 
   # The fixture with a secretRef in the block, as a manifest written for a
   # bundle behind a static token would have it. Made while no
-  # probe-hermes-bundle exists, so it is a create, like the four cases after
-  # it. kubectl asks for strict field validation, so the unknown field is an
+  # probe-hermes-bundle exists, so it is a create, like the cases after it.
+  # kubectl asks for strict field validation, so the unknown field is an
   # error; a client that does not ask has it dropped, not honoured.
   workload_admission_case "Workload with spec.hermes.contextBundle.secretRef is refused as an unknown field (strict field validation, kubectl's default: the bundle takes no Secret)" \
     'unknown field "spec\.hermes\.contextBundle\.secretRef"' "$wl" "^      secretRef: \\{name: ${env_secret}\\}\$" \
@@ -3360,6 +3487,27 @@ workload_context_bundle_probe() {
   workload_admission_case "Workload with spec.hermes.contextBundle.url https://u:p@bundle.probe.invalid/x is refused (no user info: a credential does not belong in a plain field)" \
     'spec\.hermes\.contextBundle\.url' "$wl" '^      url: "https://u:p@bundle\.probe\.invalid/x"$' \
     -e 's|^      url: .*$|      url: "https://u:p@bundle.probe.invalid/x"|'
+  # The host: the url's origin becomes the token's audience, so a name the
+  # cluster's own API may answer to is refused (a CEL rule on the url). Six
+  # hosts in one line, each required to be refused with the rule's message; the
+  # next line shows that the rule takes no offence at a port or at the fixture.
+  check "Workload with spec.hermes.contextBundle.url at a host that is no public DNS name is refused, each with 'must be a public DNS name' (the token's audience must not be one the cluster's own API accepts): kubernetes.default.svc.cluster.local, kubernetes.default.svc, the same with port 443, kubernetes.default, localhost and 10.0.0.1" \
+    workload_context_urls 'must be a public DNS name' "$wl" https://kubernetes.default.svc.cluster.local/x https://kubernetes.default.svc/x \
+      https://kubernetes.default.svc:443/x https://kubernetes.default/x https://localhost/x https://10.0.0.1/x
+  [ "${_check_ok}" = 1 ] || printf '%s\n' "${_workload_context_case:-no case was tried}" >&2
+  check "Workload with spec.hermes.contextBundle.url https://bundle.example.com:8443/x is accepted (a public DNS name with a port), and so is ${hb_url} (the fixture's own)" \
+    workload_context_urls accepted "$wl" https://bundle.example.com:8443/x "$hb_url"
+  [ "${_check_ok}" = 1 ] || printf '%s\n' "${_workload_context_case:-no case was tried}" >&2
+  check "Workload with a contextBundle and targetNamespace kube-system is refused ('targetNamespace must not be a system namespace': the namespace is half of the subject the bundle's server authorises); the same Workload without the contextBundle is accepted" \
+    workload_context_system_namespace "$wl"
+  [ "${_check_ok}" = 1 ] || printf '%s\n' "${_workload_context_case:-no case was tried}" >&2
+  # The name. Run before its check line, so the line can say which layer
+  # refused it: the XRD's rule at the root of the CRD, or the template.
+  local def_ok=0
+  if workload_context_default_refused "$wl"; then def_ok=1; fi
+  check "Workload named ${xr_hd} with a contextBundle is refused with 'must not be named default' (its ServiceAccount would be the one every pod of the namespace gets); seen: ${_workload_context_default:-nothing}" \
+    test "$def_ok" = 1
+  [ "${_check_ok}" = 1 ] || printf '%s\n' "${_workload_context_case:-no reason recorded}" >&2
 
   checked "workload XR ${xr_hb} (preset hermes, contextBundle.url ${hb_url} and no other field, no host) applies" "${k[@]}" apply -f "$wl" || return 0
   check "Workload ${xr_hb} rendered Objects namespace, secret, serviceaccount, pvc, deployment and service (one more than without contextBundle; no host, so no ingress)" \
@@ -3465,11 +3613,14 @@ workload_context_bundle_probe() {
     printf 'FAIL  the context-bundle script could not be run: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
     return 0
   fi
+  # From here on the directory goes on every way out, an interrupt included.
+  workload_context_work_open "$ctx"
   # What a bundle's server would do with the pod's token, with a real one. The
   # ServiceAccount is on the plane (ProviderConfig local), whose API server
   # signs; the tokens are real credentials for ten minutes, if only for the
   # fake audiences, so they live in files of the scratch directory (mode 700)
-  # and are gone with it. Only the checker's verdict is ever printed.
+  # and are removed right after their checks. Only the checker's verdict is
+  # ever printed.
   check "hack/cluster-identity-keys.sh refuses a key set with a private member (an RSA key's d, a symmetric key), an empty one and one that cannot be read: exit 1, nothing on stdout, the private value not printed; the same key without d passes (a stand-in for kubectl answers; the plane is not asked)" \
     workload_context_keys_refuse "$KC" "$ctx"
   check "hack/cluster-identity-keys.sh prints the plane's issuer and its ServiceAccount signing keys, public members only" \
@@ -3498,7 +3649,7 @@ workload_context_bundle_probe() {
         -o "jsonpath={.spec.template.spec.initContainers[0].name} {.spec.template.spec.initContainers[0].command[0]} {.spec.template.spec.initContainers[0].command[1]}")" = "context-bundle python3 -c" ] || exit 1
       "$1" --kubeconfig "$2" -n "$3" get deployment "$4" -o "jsonpath={.spec.template.spec.initContainers[0].command[2]}" > "$5" || exit 1
       [ "$(tail -n 1 "$5")" = "sys.exit(main())" ]' \
-    _ "$BIN/kubectl" "$KC" "$ns_hb" "$xr_hb" "$ctx/context-bundle.py" || { rm -rf "$ctx"; return 0; }
+    _ "$BIN/kubectl" "$KC" "$ns_hb" "$xr_hb" "$ctx/context-bundle.py" || { workload_context_work_close; return 0; }
   # The verdicts below are written against the harness's own list of the four
   # names; this keeps it equal to the script's.
   check "the context-bundle script's FILES tuple names exactly SOUL.md, soul.md, system_prompt.md and doctrine.md, in that order (the harness's own list of the four files, so the two cannot drift)" \
@@ -3510,7 +3661,7 @@ workload_context_bundle_probe() {
   if [ "${_check_ok}" != 1 ]; then
     # One cause, one FAIL: without the runs there is nothing to judge.
     printf 'the context-bundle script runs were not made: %s\n' "$(head -n 1 "$ctx/setup.err" 2>/dev/null | cut -c1-500)" >&2
-    rm -rf "$ctx"
+    workload_context_work_close
     return 0
   fi
   check "the stub is stopped again (the pid verify started it with is gone)" \
@@ -3577,7 +3728,7 @@ workload_context_bundle_probe() {
   fi
   check "context-bundle script: nothing it printed in the ${n_runs} runs holds a piece of a token value (the stub's, the wrong one, the one with a line break, the oversized one)" \
     workload_context_no_token "$ctx"
-  rm -rf "$ctx"
+  workload_context_work_close
 }
 
 # Round trip through hack/fixtures/workload against the plane's own Workload
@@ -3596,19 +3747,12 @@ workload_context_bundle_probe() {
 # without a ServiceAccount token, with allowPrivilegeEscalation=false and with
 # capabilities drop ALL plus the five the image's start-up needs, copy
 # the env Secret (compared by keys), stay Ready=False on the Deployment (no
-# nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); with
-# spec.hermes.contextBundle (section 3a, workload_context_bundle_probe, whose
-# comment owns the list) the XRD must refuse a block with a secretRef, one
-# without its url and a url outside the schema's pattern, the preset must
-# render a ServiceAccount and the init container that alone mounts its
-# projected token (audience the url's origin), with no Secret for the bundle,
-# a token minted on the plane for it must pass the checks of a bundle's
-# server, and that container's script, run by hand against a
-# local HTTPS stub, must fetch, keep and refuse as it says; the
-# openclaw preset (sections 3b and 3c) must pass its own admission cases,
-# refuse a host or a trustedProxies list changed after creation, and render
-# and apply its seven objects with a host and its six without one, as the
-# comments there say; the
+# nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); what
+# spec.hermes.contextBundle must do (section 3a) is listed at
+# workload_context_bundle_probe; the openclaw preset (sections 3b and 3c) must
+# pass its own admission cases, refuse a host or a trustedProxies list changed
+# after creation, and render and apply its seven objects with a host and its
+# six without one, as the comments there say; the
 # helm preset must render its Release (installed only with VERIFY_LIVE_HELM=1:
 # provider-helm pulls the chart from the internet); deleting the XRs must
 # take Objects, Releases and target namespaces with them. Phase 3 item 4 adds
@@ -3636,6 +3780,9 @@ workload_probe() {
   # workload_context_bundle_probe reads these): its XR and its target
   # namespace (the bundle's url is a field of the fixture, read there).
   local xr_hb=probe-hermes-bundle ns_hb=workload-hermes-bundle
+  # The Workload that must be refused for its name, default, and the target
+  # namespace it would get were it not (section 3a deletes both again).
+  local xr_hd=default ns_hd=workload-hermes-default
   # The openclaw preset (section 3b). oc_host is the fixture's host; oc_image
   # is read from the applied CRD's default in 3b, so the pinned tag lives in
   # the XRD alone and a bump needs no edit here.
@@ -3708,7 +3855,7 @@ workload_probe() {
   # and a failed setup cascaded into the next check.
   [ "${_check_ok}" = 1 ] || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_hb" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_hd $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_hb" "$xr_hd" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
   # The publish probe's targets are cluster-scoped: nothing above removes one
   # an interrupted run left behind (possibly with its grant revoked).

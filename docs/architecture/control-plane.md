@@ -1291,10 +1291,11 @@ or `manifests`),
 `url` or `repository` plus `name` for a chart, and `version` on a chart; the ninth allows
 `publish` only with the `hermes` preset and its `host` and `tlsSecretName`; the tenth and the
 eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
-`openclaw.trustedProxies`. Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
-they were at creation. Two sit at the schema root and one on
-`spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
-branch and a new schema block, and the XR needs no selector.
+`openclaw.trustedProxies`. The rules of the context bundle are described with it, below. Two sit
+on `spec.openclaw` and keep `host` and `trustedProxies` as they were at creation. Two of the three
+at the schema root and the one on `spec.publish.railway.variableName` belong to publishing, below;
+the third at the root is the context bundle's. A new preset is a new branch and a new schema block,
+and the XR needs no selector.
 `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
 `metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
@@ -1354,24 +1355,19 @@ hermes `Workload` without the block renders as before. The fetch is an init cont
 files have to be on the data volume before the agent starts and the token must not reach the
 agent; it runs the agent's image, so the preset has no second image pin.
 
-How the identity works:
-
-- **What is rendered.** One more Object, `<name>-serviceaccount`, makes a ServiceAccount of the
-  Workload's name in the target namespace, with no Secret and no RoleBinding. The Deployment uses
-  it and gets a projected volume that asks for a token with the origin of `contextBundle.url` as
-  its audience and a lifetime of 600 seconds, the shortest Kubernetes issues. Only the init
-  container mounts the volume, and the automatic token for the cluster's API stays off.
-- **Who signs and who verifies.** The target cluster signs the token. The bundle's server verifies
-  it with that cluster's public keys, then checks the audience, the expiry and the subject
-  `system:serviceaccount:<targetNamespace>:<name>`. The plane takes no part in a fetch.
-- **Why the keys are registered beforehand.** On the DOKS cluster of 2026-12-17 the endpoints that
-  publish the keys answered 403 without a credential, so a server cannot fetch them by itself.
-  `hack/cluster-identity-keys.sh` prints them. The issuer there is the Kubernetes default,
-  `https://kubernetes.default.svc.cluster.local`, which every such cluster shares, so a server has
-  to tell clusters apart by the key that verified the token, not by the issuer.
+The identity is a short-lived ServiceAccount token that the target cluster signs and the bundle's
+server verifies with that cluster's public keys; the contract, with the server's checklist, is in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+of the Composition README, the steps, the refusals at admission and the caveats under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page. On the one
+DOKS cluster checked (2026-12-17) the endpoints that publish the keys answered 403 without a
+credential, so the keys are registered with the server beforehand. That cluster used the
+Kubernetes default issuer, `https://kubernetes.default.svc.cluster.local`, which every cluster
+that keeps the default shares, so a server tells clusters apart by the key that verified the
+token.
 
 **Why the pod's identity, and not something else** (decided by the owner on 2026-12-17, replacing
-the token Secret that PR #51 had shipped the day before and nobody had used yet):
+the token Secret that PR #51 had shipped on 2026-12-16 and nobody had used yet):
 
 | Option | Why not |
 |--------|---------|
@@ -1379,10 +1375,6 @@ the token Secret that PR #51 had shipped the day before and nobody had used yet)
 | A one-time enrolment code | Whoever uses the code first gets in, the exchange leaves a permanent secret on the agent's disk, and the server has to track which codes were used. |
 | Tokens signed by the plane | One signing key whose leak exposes every agent on every cluster. |
 | SPIRE or Vault | A further service to run and secure, too much at this size. |
-
-What the identity does not give: whoever administers the target cluster, or can create pods in
-the target namespace, can obtain such a token, and a copied token works at that one audience until
-it expires.
 
 The init container runs as root, the image's default user, with
 `allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile and `ALL` capabilities
@@ -1398,12 +1390,8 @@ nothing and the pod waits. What that means for a running agent (the agent is dow
 waits, how long a failing start takes, what reverting `url` does) is under
 [The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
 
-The token's claims, what the bundle's server must check, the fetch rules, the timeouts and the
-init container's rights in full are in
-[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
-of the Composition README; the field, an example and what a user sees are under
-[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; the
-harness checks are under check 3, "With a context bundle", of
+The fetch rules, the timeouts and the init container's rights in full are in the same section of
+the Composition README. The harness checks are under check 3, "With a context bundle", of
 [`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The live check of
 the identity and the change from the token Secret are in the
 [2026-12-17 report](../reports/2026-12-17.md); the earlier runs of the fetch script, with the

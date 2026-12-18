@@ -198,9 +198,9 @@ the block renders as before. Whether it is merged and deployed, and what has bee
 on the [roadmap](../roadmap.md).
 
 You configure no credential for it. The pod proves who it is with its own identity: a
-ServiceAccount token that the target cluster signs for this pod, valid for 10 minutes and only
-for this bundle's server. The server checks the token with the cluster's public keys, so it has
-to know them, and the `Workload`'s name, before the first fetch. Set it up in this order:
+ServiceAccount token that the target cluster signs for this pod, valid for 10 minutes and meant
+for this bundle's server. The server checks the token with the cluster's public keys, so register
+the keys and the `Workload`'s subject with it before you apply the `Workload`:
 
 1. **Print the cluster's public keys**, once the `KubernetesCluster` is `Ready=True`, with a
    kubeconfig of the target cluster, not the plane's
@@ -219,7 +219,8 @@ to know them, and the `Workload`'s name, before the first fetch. Set it up in th
    `system:serviceaccount:<targetNamespace>:<name>`, where `<name>` is the `Workload`'s name. For
    the example below, which sets no `targetNamespace`, that is
    `system:serviceaccount:hermes-dev:hermes-dev`. Authorise it for that cluster's keys only: two
-   clusters can hold the same namespace and name, and on DOKS the issuer does not tell them apart.
+   clusters can hold the same namespace and name, and every cluster that keeps Kubernetes'
+   default issuer shares that issuer, as the one DOKS cluster checked did (2026-12-17).
 4. **Apply the `Workload`** with the bundle's URL:
 
 ```yaml
@@ -241,22 +242,34 @@ spec:
 
 | Field | Type | Required | Rules |
 |-------|------|----------|-------|
-| `contextBundle.url` | string | yes, the block's one field | The bundle's base URL. `https://` only, then a host of lower-case DNS labels (an IPv4 address has the same shape), an optional port and an optional path. No user info, no query string, no fragment and no whitespace, so no `@`, `?` or `#` anywhere. At most 2048 characters. A trailing slash is allowed and ignored. |
+| `contextBundle.url` | string | yes, the block's one field | The bundle's base URL. `https://` only, then a public DNS name in lower case, an optional port and an optional path. No user info, no query string, no fragment and no whitespace, so no `@`, `?` or `#` anywhere. At most 2048 characters. A trailing slash is allowed and ignored. |
 
 The rules are checked at admission. The `url` is not a secret and must not carry one: it is
 readable in the `Workload` and in the rendered Deployment, and its SHA-256 is written to the data
 volume after a fetch.
 
-The token's audience, the one server it is meant for, is the origin of the `url`: scheme, host
-and the port if one is written. In the example it is `https://bundle.example.com`. The server
-has to compare it with its own origin, written the same way. What the server must check in full
-is in [The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+With the block set, three more things are refused at admission:
+
+- **A host that is not a public DNS name:** one without a dot, `kubernetes.default`, a name that
+  ends in `.svc` or `.cluster.local`, or an IPv4 address. A token meant for such an address could
+  be valid for the cluster's own API. The check knows these shapes only: a short in-cluster name
+  with one dot (`<service>.<namespace>`) passes, and whether a name resolves is not checked. Do not
+  use such a name, or the address of the cluster's own API.
+- **A `targetNamespace` that starts with `kube-`.**
+- **A `Workload` named `default`.** Its ServiceAccount would be the namespace's own `default` one,
+  which other pods use.
+
+The token's audience, the server it is meant for, is the origin of the `url`: scheme, host and
+the port if one is written. In the example it is `https://bundle.example.com`. This limits the
+token to that server only if servers check the audience. Everything the bundle's server must
+check is in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
 of the Composition README.
 
 **What happens at pod start.** With the block, the Composition adds a ServiceAccount named after
 the `Workload` in the target namespace, and one init container, `context-bundle`, which runs
 before the agent on the same image. The kubelet puts the identity token in a file that only this
-init container can see. The container requests `SOUL.md`, `soul.md`, `system_prompt.md` and
+init container mounts. The container requests `SOUL.md`, `soul.md`, `system_prompt.md` and
 `doctrine.md` under the URL with that token, and writes them to the data volume only when all
 four were fetched: `SOUL.md` to `/opt/data/SOUL.md` and the other three to `/opt/data/context/`.
 Stock Hermes reads only `SOUL.md`; the three files under `context/` are there for whatever else
@@ -276,6 +289,16 @@ files on the volume came from:
   the init container fails and the kubelet restarts it until a fetch succeeds. The pod waits and
   the agent does not start meanwhile. After a change of `url`, the files of the earlier URL stay
   on the volume, and the agent is not started with them.
+
+**If the pod stays in `Init:CrashLoopBackOff`** on a first boot, read the init container's log on
+the target cluster (`kubectl -n hermes-dev logs <pod> -c context-bundle`). The 404 and
+the token message were seen on the harness; a 401 takes the same path and was not tried, and the
+pod state is expected Kubernetes behaviour, not run:
+
+| The log shows | Likely cause |
+|---------------|--------------|
+| `SOUL.md: failed: HTTP 401` or `HTTP 404` | The server does not know the cluster's key or the subject (which status it answers is up to the server), or it has no such bundle. Check steps 2 and 3 above. |
+| `the identity token could not be read` | The token file is missing or not usable. No request was sent. |
 
 Three consequences after a change of `url`, none of them run in a pod:
 
@@ -304,8 +327,8 @@ token, the URL nor any file content.
   the files are fetched at pod start only. Restart the Deployment on the target cluster to bring
   it forward (`kubectl -n hermes-dev rollout restart deployment hermes-dev`).
 - **A recreated cluster, or a cluster whose signing key was rotated,** signs with keys the server
-  does not know. Print them again with the script and register them; until then every fetch
-  fails, with the two outcomes above.
+  does not know. Nothing alerts you: running agents go on, and new pod starts fail to fetch, with
+  the two outcomes above. Print the keys again with the script and register them.
 
 **To take access away**, remove the subject's authorisation or the cluster's keys at the
 bundle's server. It takes effect at the next fetch, which is the next pod start, and it does not
@@ -316,13 +339,15 @@ starts with them. To stop the agent, delete the `Workload`, which deletes its da
 **Security notes for the context bundle.**
 
 - **The token is never on the plane.** It is in no Secret, not in etcd, not in an `Object` and not
-  in the `Workload`. It exists in the pod, for the init container only: the agent container does
-  not mount it, and no container gets a token for the cluster's own API.
+  in the `Workload`. In the pod only the init container mounts it: the agent container does not,
+  and no container gets a token for the cluster's own API.
+- **Whoever chooses `spec.hermes.image` holds the token**, because the init container runs that
+  image. Name only an image you trust with the bundle.
 - **Whoever can create pods in the target namespace can obtain such a token**, by running one
   under the `Workload`'s ServiceAccount, and so can whoever administers the cluster. They can then
   read the bundle. This is one more reason to keep one `Workload` per `targetNamespace`.
-- **It is a bearer token while it lives.** A copy works for anyone, at this one server, until it
-  expires.
+- **It is a bearer token while it lives.** A copy works for anyone until it expires, at the
+  bundle's server and at any other that trusts the cluster's keys and skips the audience check.
 - **The init container runs as root** with two capabilities, `CHOWN` and `DAC_OVERRIDE`; its
   security context and the reason for it are under "The hermes context bundle" in
   [The Workload API](../architecture/control-plane.md#the-workload-api) on the Architecture page.

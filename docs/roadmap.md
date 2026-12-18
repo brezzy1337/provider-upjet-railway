@@ -217,19 +217,22 @@ Decided 2026-11-26. In order:
      [The context bundle](platform/workload.md#the-context-bundle); the mechanism, and why it was
      chosen, is in [The Workload API](architecture/control-plane.md#the-workload-api).
      - **First form, with a token copied from a Secret: merged on 2026-12-16 as PR #51
-       (`4cc3c54`) and deployed the same day (deployment `7d30cc5d`, `control plane UP`, booted
+       (`4cc3c54`) and deployed on 2026-12-16 (deployment `7d30cc5d`, `control plane UP`, booted
        wrapped)** ([2026-12-16 report](reports/2026-12-16.md)). Harness-proven only, and nobody
        has used it. It is what the plane on Railway runs until the next entry is merged.
      - **Second form, with the pod's own identity: built on 2026-12-17 on the branch
-       `phase-3/hermes-identity-bundle`, replacing the first form fully; harness-proven (454 PASS, 0 FAIL, 6 SKIP), not
-       merged, not deployed.** The owner decided it before anyone used the first form. The block
-       keeps one field, `url`; the token Secret is gone, and the bundle's server checks a
-       10-minute token with the target cluster's public keys
-       ([Session 2 of the 2026-12-17 report](reports/2026-12-17.md#session-2-2026-12-17-the-pod-identity-replaces-the-token)).
+       `phase-3/hermes-identity-bundle`, replacing the first form fully; PR #52 open, reviewed
+       and its fix round done on 2026-12-17; not merged, not deployed.** The owner decided it
+       before anyone used the first form. The block keeps one field, `url`; the token Secret is
+       gone, and the bundle's server checks a 10-minute token with the target cluster's public
+       keys. The first commit, `04ad60a`, passed the harness (454 PASS, 0 FAIL, 6 SKIP;
+       [Session 2 of the 2026-12-17 report](reports/2026-12-17.md#session-2-2026-12-17-the-pod-identity-replaces-the-token)).
+       The fix round adds three refusals at admission; its harness result is in
+       [Session 3](reports/2026-12-17.md#session-3-2026-12-17-the-review-and-fix-round-of-pr-52).
      - **The identity itself was checked live on one DOKS cluster on 2026-12-17**, with a probe
        pod: its token verified with only the cluster's public keys, and a wrong audience, another
-       subject, an edited token and an expired one (the checker's clock moved past `exp`) were rejected
-       ([Session 1](reports/2026-12-17.md#session-1-2026-12-17-the-live-identity-check)).
+       subject, an edited token and an expired one (the checker's clock moved past `exp`)
+       were rejected ([Session 1](reports/2026-12-17.md#session-1-2026-12-17-the-live-identity-check)).
      - **Still unproven:** the init container in a pod (it has never run in one); a real bundle
        server that verifies these tokens (being built separately); whether Hermes reads the files;
        a key rotation of a DOKS cluster.

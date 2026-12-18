@@ -115,16 +115,17 @@ block last in the file, `variableNames` on one line; for openclaw the `preset` l
 `openclaw:` line with its block last in the file, `host`, `tlsSecretName` and `trustedProxies`
 with its list on that one line; for the minimal openclaw fixture the `openclaw:` line; for
 `workload-hermes-bundle.yaml` the `contextBundle:` line, indented by four spaces, and its `url` on
-the next, indented by six spaces and unquoted, with a path). From that fixture come five cases: a
-`secretRef` line added to the block after the `url`, the block emptied (`contextBundle: {}`, the
-`url` line turned into a comment), and the `url` replaced by
-`"http://bundle.probe.invalid/x"`, `"https://bundle.probe.invalid/x?a=1"` and
-`"https://u:p@bundle.probe.invalid/x"`. A case that cannot be derived because a layout changed is
-a FAIL that says so, never a silent pass. The
-openclaw cases that take a line away to show a rule replace it with a comment line instead of
-deleting it, so the derivation can be checked on the result. After a FAIL of a derived case
-`verify` repeats the dry run and prints the API server's answer on one line, so the output says
-whether the case was admitted or refused for another reason.
+the next, indented by six spaces and unquoted, with a path, and `name` and `targetNamespace`,
+indented by two). From that fixture come these cases: a `secretRef` line added to the block after
+the `url`; the block emptied (`contextBundle: {}`, the `url` line turned into a comment); the `url`
+replaced, by `"http://bundle.probe.invalid/x"`, `"https://bundle.probe.invalid/x?a=1"`,
+`"https://u:p@bundle.probe.invalid/x"`, six URLs whose host is no public DNS name and one with a
+port (step 3 lists them); `targetNamespace: kube-system`, with the block and with its two lines
+deleted; and the name `default`. A case that cannot be derived because a layout changed is a FAIL
+that says so, never a silent pass. The openclaw cases that take a line away to show a rule replace
+it with a comment line instead of deleting it, so the derivation can be checked on the result.
+After a FAIL of a derived case `verify` repeats the dry run and prints the API server's answer on
+one line, so the output says whether the case was admitted or refused for another reason.
 
 ## What `verify` does with it (`workload_probe`)
 
@@ -142,15 +143,16 @@ Setup (a failure at any step ends the probe instead of cascading):
    `Makefile`).
 2. Creates `workload-probe`, builds `local-kubeconfig` as above, applies `providerconfig-local.yaml`
    `secret-hermes-env.yaml` and `secret-openclaw-env.yaml`.
-3. Removes leftovers of an interrupted run: the nine XRs (`probe-manifests`, `probe-hermes`,
-   `probe-hermes-bundle`, `probe-openclaw`, `probe-openclaw-min`, `probe-helm`, `probe-hostpath`,
-   `probe-publish`, `probe-publish-second`), their composed Objects, Releases, publish Secret and
-   Variable (found by the label `crossplane.io/composite`; finalizers stripped after 60 s if any
-   remain) and the nine target namespaces `workload-target`, `workload-hermes`,
-   `workload-hermes-bundle`, `workload-openclaw`,
+3. Removes leftovers of an interrupted run: the ten XRs (`probe-manifests`, `probe-hermes`,
+   `probe-hermes-bundle`, `default`, `probe-openclaw`, `probe-openclaw-min`, `probe-helm`,
+   `probe-hostpath`, `probe-publish`, `probe-publish-second`), their composed Objects, Releases,
+   publish Secret and Variable (found by the label `crossplane.io/composite`; finalizers stripped
+   after 60 s if any remain) and the ten target namespaces `workload-target`, `workload-hermes`,
+   `workload-hermes-bundle`, `workload-hermes-default`, `workload-openclaw`,
    `workload-openclaw-min`, `workload-helm`, `workload-hostpath`, `workload-publish`,
-   `workload-publish-second` (deleted by hand in this setup path only), waiting up to 120 s for all
-   of it to be gone; then the cluster-scoped targets `probe-website` and `probe-closed`.
+   `workload-publish-second` (deleted by hand here, and `workload-hermes-default` also in step 3,
+   if its case had to create it), waiting up to 120 s for all of it to be gone; then the
+   cluster-scoped targets `probe-website` and `probe-closed`.
 
 Checks, in order (composed resources are found by the label `crossplane.io/composite=<xr>` and
 told apart by the **annotation** `crossplane.io/composition-resource-name`, which Crossplane sets
@@ -161,9 +163,9 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `data.hello: world` (so the Composition overwrote `should-be-overwritten`); for the XR to be
    `Ready=True`; and for `status.targetNamespace workload-target`, `status.providerConfig local`
    and `status.objects 2` (an integer: the namespace plus one per item); then, only when the
-   CRD column-list check of setup step 1 passed, `kubectl get` on the XR (default output) must print a table whose header starts `NAME PRESET CLUSTER ENDPOINT` and
-   whose row starts `probe-manifests manifests local` (compared no further: `ENDPOINT` is empty
-   for this preset).
+   CRD column-list check of setup step 1 passed, `kubectl get` on the XR (default output) must
+   print a table whose header starts `NAME PRESET CLUSTER ENDPOINT` and whose row starts
+   `probe-manifests manifests local` (compared no further: `ENDPOINT` is empty for this preset).
 2. **Guardrails.** `kubectl apply --dry-run=server` of `workload-manifests-denied.yaml` must fail
    with a message containing `allowClusterScoped`; the same dry run of `workload-manifests.yaml`
    with a `hermes: {secretRef: {name: x}}` block inserted (by `sed`, after the `preset: manifests`
@@ -196,9 +198,9 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `url`). The init container that fetches the bundle authenticates with the pod's own identity, a
    projected ServiceAccount token. The part prints:
 
-   - 52 check lines and one SKIP line (the opt-in deadline run) by default;
-   - 53 check lines and no SKIP line with `VERIFY_SLOW_CONTEXT_BUNDLE=1`;
-   - 27 check lines and one SKIP line when `python3` or `openssl` is not installed on the host,
+   - 56 check lines and one SKIP line (the opt-in deadline run) by default;
+   - 57 check lines and no SKIP line with `VERIFY_SLOW_CONTEXT_BUNDLE=1`;
+   - 31 check lines and one SKIP line when `python3` or `openssl` is not installed on the host,
      with or without the opt-in (no token is checked and the script is not run at all then);
    - in each case one check line fewer and one SKIP line more when the supervisor starts no
      dashboard.
@@ -206,17 +208,31 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    Before the first line `verify` reads the fixture's `url` with `sed`; a fixture without exactly
    one such `https://` line, or with a `url` that has no path, is one FAIL that ends this part.
 
-   Admission and rendering, 27 lines. Five server-side dry runs of `workload-hermes-bundle.yaml`
-   with one thing wrong, each a create (no such XR exists yet): with a
+   Admission, 9 lines, all from `workload-hermes-bundle.yaml` with one thing changed, as
+   server-side dry runs of a create (no such XR exists yet). Five lines of one case each: with a
    `secretRef: {name: hermes-probe-env}` in the block, refused with `unknown field
-   "spec.hermes.contextBundle.secretRef"` (kubectl asks for strict field validation; a client that
-   does not has the field dropped); with the block empty; with
-   `url: "http://bundle.probe.invalid/x"`; with
-   `url: "https://bundle.probe.invalid/x?a=1"` (a query string); and with
-   `url: "https://u:p@bundle.probe.invalid/x"` (user info). The last four must be refused with an
-   answer that names `spec.hermes.contextBundle.url` (the field is required and has a pattern).
-   The fixture applies; its Objects must be exactly `namespace`, `secret`, `serviceaccount`, `pvc`,
-   `deployment`, `service` (no `host`, so no `ingress`). The Object
+   "spec.hermes.contextBundle.secretRef"` (kubectl asks for strict field validation by default; for
+   a client that does not, the API server drops the field); with the block empty; with
+   `url: "http://bundle.probe.invalid/x"`; with `url: "https://bundle.probe.invalid/x?a=1"` (a
+   query string); and with `url: "https://u:p@bundle.probe.invalid/x"` (user info). The last four
+   must be refused with an answer that names `spec.hermes.contextBundle.url` (the field is required
+   and has a pattern). Then four lines on what the pod's token may say:
+   - The URL's origin becomes the token's audience, so a host that is no public DNS name is
+     refused: `https://` followed by `kubernetes.default.svc.cluster.local`,
+     `kubernetes.default.svc`, `kubernetes.default.svc:443`, `kubernetes.default`, `localhost` and
+     `10.0.0.1`, each with the path `/x` and each with an answer that contains `must be a public DNS
+     name`. The first one that is not refused so is named on stderr.
+   - `https://bundle.example.com:8443/x` (a port) and the fixture's own `url` are accepted.
+   - `targetNamespace: kube-system` is refused with `targetNamespace must not be a system
+     namespace`, and accepted when the `contextBundle` is taken out.
+   - A Workload named `default` is refused with `must not be named default`. The line ends with
+     which layer did it. Normally that is admission (a dry run). If the dry run is admitted, the
+     Workload is created with `targetNamespace: workload-hermes-default`, must report the text in a
+     condition or an event within 120 s and compose no `serviceaccount` Object, and is then deleted
+     and must be gone.
+
+   Rendering, 22 lines. The fixture applies; its Objects must be exactly `namespace`, `secret`,
+   `serviceaccount`, `pvc`, `deployment`, `service` (no `host`, so no `ingress`). The Object
    `probe-hermes-bundle-serviceaccount` must carry a `v1 ServiceAccount` `probe-hermes-bundle` for
    `workload-hermes-bundle` with `automountServiceAccountToken: false`, no `patchesFrom` and one
    `dependsOn`, on `probe-hermes-bundle-namespace`; and that ServiceAccount must exist there with
@@ -307,7 +323,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `CONTROL_PLANE_DASHBOARD_PASSWORD` and the proxy variables out of the environment first. The
    stub logs each request as `GET <path> auth=<ok|bad|none> <status>`, never a header value, and
    each run's output, exit status and request log are kept in the scratch directory and judged
-   after the stub is gone; the directory is removed at the end.
+   after the stub is gone. The directory is removed at the end, and by an exit trap when `verify`
+   is interrupted or aborts (not when it is killed with `KILL`).
 
    The marker the script writes after a fetch, `<HERMES_HOME>/context/.bundle-fetched`, has
    exactly two lines (98 bytes, mode 644): a UTC timestamp as `%Y-%m-%dT%H:%M:%SZ`, then
@@ -410,10 +427,14 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    one line; the output is withheld if it holds a piece of a token value. The four runs that fail
    on a 404 or a 302 take about 4 s each (three attempts, 2 s apart).
 
-   What was run: on 2026-12-17, `verify` with the opt-in, 454 PASS, 0 FAIL, 6 SKIP, on an unwrapped plane. Before the token was the pod's own (a static bearer token from a
-   Secret of its own), the part had 39 lines, 40 with the opt-in, and passed on 2026-12-15 in a
-   `verify` of 440 PASS, 0 FAIL, 7 SKIP (441 / 0 / 6 with the opt-in), with the documented fake
-   tokens and an unwrapped plane; those figures say nothing about the lines that changed.
+   What was run: on 2026-12-17, `verify` of commit `04ad60a` with the opt-in, 454 PASS, 0 FAIL, 6
+   SKIP, on an unwrapped plane; that commit had none of the four lines on the token's audience,
+   namespace and name. With them: 458 PASS, 0 FAIL, 6 SKIP, the same day
+   and the same way. Before the token was the pod's own (a static bearer
+   token from a Secret of its own), the part had 39 lines, 40 with the opt-in, and passed on
+   2026-12-15 in a `verify` of 440 PASS, 0 FAIL, 7 SKIP (441 / 0 / 6 with the opt-in), with the
+   documented fake tokens and an unwrapped plane; those figures say nothing about the lines that
+   changed.
 4. **openclaw preset.** 37 check lines (29 for `probe-openclaw`, 8 for `probe-openclaw-min`).
    Admission first, seven server-side dry runs of
    `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
@@ -922,9 +943,9 @@ including the `<readable>-<hash>` names, the `status.publishedValue` checks and 
 the frozen Secret. Without the token variables step 6 passes and step 7 prints its SKIP line.
 
 On 2026-12-05 the openclaw step, with the checks added after the run on a real cluster, passed on a
-plane booted with the fake tokens: 228 PASS, 0 FAIL, 2 SKIP for the whole of `verify` (the two skips are the opt-in
-live round trips). The preset also ran on a real DOKS cluster on 2026-12-05; what that run showed
-is under
+plane booted with the fake tokens: 228 PASS, 0 FAIL, 2 SKIP for the whole of `verify` (the two
+skips are the opt-in live round trips). The preset also ran on a real DOKS cluster on 2026-12-05;
+what that run showed is under
 [What is proven for openclaw](../../../docs/platform/workload.md#what-is-proven-for-openclaw).
 
 Both comparisons are made inside the shell, so the value is never an argument of a process.
@@ -943,64 +964,67 @@ container that cannot escalate privileges and holds only the five capabilities l
 provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
 well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
-is set without `tlsSecretName`, hermes only); deletion cascades. For the hermes context bundle
-(by the run named in step 3): the API server refuses a `contextBundle` with a `secretRef`, one
-without a `url`, and a `url` that is `http://`, has a query string
-or has user info (one value each; the rest of the pattern is not tried); the pod gets a
-ServiceAccount of its own, without the automatic token, and one projected token for the origin of
-the `url`, which only the init container mounts; no Secret for the bundle exists on the plane or in
-the target namespace; a token the cluster signs for that ServiceAccount with that audience verifies
-against the issuer and the public keys `hack/cluster-identity-keys.sh` prints, and one for another
-audience does not; the copy of the env Secret
-lands, base64, in the spec of the one Object that makes it (`<name>-secret`, written
-there by provider-kubernetes) and in no other composed Object's spec, that Object is encrypted
-at rest in etcd with every other resource type and does not repeat the values in its status, and
-it can be read through the API only by an identity that may read Objects, which neither the
-applier nor the dashboard's read-only identity is; the bundle's URL
-reaches the init container as a plain value, equal to the Workload's field; and the init
-container's script, as
-rendered, fetches the four files with the token it reads from the file, again for every attempt,
-sends no request when that file is missing, empty, oversized or holds a line break, and writes the
-files with the marker (a
-timestamp and the sha256 of the URL), writes nothing when a file fails on a first boot, keeps the
-earlier files when a later fetch from the same URL fails, does not keep them, and deletes
-nothing, when the failing fetch is from another URL, does not follow a redirect, refuses an
-`http://` URL without a request, and never prints the token; and with a
-symbolic link planted as `context`, as `SOUL.md` or as the temporary name of `SOUL.md`, it
-changes nothing outside the home: it refuses to write in the first two cases and replaces the
-planted name in the third. In the `SOUL.md` case the script exits 0 on the kept files, so the
-agent would start with a `SOUL.md` that is its own link, not the bundle's file.
-That last part is the host's `python3` running the script as the user who runs `verify`, against
-a stub on loopback: not the image's Python, not root in a container with `CHOWN` and
-`DAC_OVERRIDE` (the chown to uid 10000 runs only if `verify` itself is root, and a root process
-is what the link refusals are for), not a volume the agent has used, and not a real bundle
-server. Not exercised: the kubelet's part (the projected volume in a running pod, the file's mode
-and owner as the init container sees them, the replacement of the token before it expires: the
-file in the runs is an ordinary one, and the stub replaces it), the script with a token the plane
-signed (the stub compares with a fake literal; the real token is checked apart from the script),
-a token bound to a pod, an expired token, the issuer and keys of a DOKS cluster or of any cluster
-but the plane, an EC signing key, a bundle `url` with a port (so an audience with one); the script
-as root (the harness runs it as an ordinary user, so the chown
-path and the two capabilities are unexercised), a body over 1 MiB, the socket timeout as
-distinct from the 30 s deadline (which runs only with
+is set without `tlsSecretName`, hermes only); deletion cascades.
+
+For the hermes context bundle (by the runs named in step 3): the API server refuses a
+`contextBundle` with a `secretRef` (for a client that asks for strict field validation, as kubectl
+does by default; for another the field is dropped), one without a `url`, and a `url` that is
+`http://`, has a query string or has user info (one value each; the rest of the pattern is not
+tried). It refuses the six hosts listed there that are no public DNS name, and `kube-system` as
+the target namespace; a Workload named `default` is refused by the layer its line names. The pod
+gets a ServiceAccount of its own, without the automatic token, and one projected token for the
+origin of the `url`, which only the init container mounts; no Secret for the bundle exists on the
+plane or in the target namespace; a token the cluster signs for that ServiceAccount with that
+audience verifies against the issuer and the public keys `hack/cluster-identity-keys.sh` prints,
+and one for another audience does not. The copy of the env Secret lands, base64, in the spec of the
+one Object that makes it (`<name>-secret`, written there by provider-kubernetes) and in no other
+composed Object's spec; that Object is encrypted at rest in etcd with every other resource type and
+does not repeat the values in its status, and it can be read through the API only by an identity
+that may read Objects, which neither the applier nor the dashboard's read-only identity is. The
+bundle's URL reaches the init container as a plain value, equal to the Workload's field.
+
+The init container's script, as rendered, fetches the four files with the token it reads from the
+file, again for every attempt; sends no request when that file is missing, empty, oversized or
+holds a line break; writes the files with the marker (a timestamp and the sha256 of the URL);
+writes nothing when a file fails on a first boot; keeps the earlier files when a later fetch from
+the same URL fails; does not keep them, and deletes nothing, when the failing fetch is from another
+URL; does not follow a redirect; refuses an `http://` URL without a request; and never prints the
+token. With a symbolic link planted as `context`, as `SOUL.md` or as the temporary name of
+`SOUL.md`, it changes nothing outside the home: it refuses to write in the first two cases and
+replaces the planted name in the third. In the `SOUL.md` case the script exits 0 on the kept files,
+so the agent would start with a `SOUL.md` that is its own link, not the bundle's file. All of this
+is the host's `python3` running the script as the user who runs `verify`, against a stub on
+loopback: not the image's Python, not root in a container with `CHOWN` and `DAC_OVERRIDE` (the
+chown to uid 10000 runs only if `verify` itself is root, and a root process is what the link
+refusals are for), not a volume the agent has used, and not a real bundle server.
+
+Not exercised for the context bundle: the kubelet's part (the projected volume in a running pod,
+the file's mode and owner as the init container sees them, the replacement of the token before it
+expires: the file in the runs is an ordinary one, and the stub replaces it), the script with a
+token the plane signed (the stub compares with a fake literal; the real token is checked apart from
+the script), a token bound to a pod, an expired token, the issuer and keys of a DOKS cluster or of
+any cluster but the plane, an EC signing key, a bundle `url` with a port once admitted (the audience
+rendered with one), a `kube-` namespace other than `kube-system`, the template's own
+refusals behind the XRD's rules (a Workload whose name starts with `kube-` and that sets no
+`targetNamespace` among them), the script as root (so the chown path and the two capabilities), a
+body over 1 MiB, the socket timeout as distinct from the 30 s deadline (which runs only with
 `VERIFY_SLOW_CONTEXT_BUNDLE=1`), a missing or empty `HERMES_HOME` or `HERMES_CONTEXT_BUNDLE_URL`,
-an identity token with a bad character other than a line break, the script's own refusal of
-a URL with a query string or a fragment (admission refuses the query string; the script is not
-handed one), a rejected URL over an existing marker, a marker that is itself a symbolic link or
-has no `url-sha256:` line, a link planted as one of the three `context/` files or as the marker,
-any run in a pod, and whether Hermes reads the files. For the openclaw preset: the API
-server refuses the seven malformed creates of step 4 (among them a `host` without
-`trustedProxies` and an empty `image`), the three updates that change, remove or add `host` on an
-existing Workload and the one that changes `trustedProxies`; the seven objects are rendered and
-applied with the names,
-the image the XRD defaults to, the single-replica `Recreate` Deployment, the uid-1000,
-read-only-root, drop-`ALL` security context on both the `gateway` and the `init-config`
-container, the state volume mounted whole in `init-config` and by its `home` child in `gateway`,
-an init script that makes that child with mode 0700 and seeds into it,
-the copied env Secret taken with `envFrom`, the default resources, the seeded
-`openclaw.json` (bind, port, auth mode, the one allowed origin, the trusted proxies) and the
-Ingress with TLS and the
-two timeout annotations; `status.endpoint` is `https://<host>` when `host` and `tlsSecretName`
+an identity token with a bad character other than a line break, the script's own refusal of a URL
+with a query string or a fragment (admission refuses the query string; the script is not handed
+one), a rejected URL over an existing marker, a marker that is itself a symbolic link or has no
+`url-sha256:` line, a link planted as one of the three `context/` files or as the marker, any run
+in a pod, and whether Hermes reads the files.
+
+For the openclaw preset: the API server refuses the seven malformed creates of step 4 (among them a
+`host` without `trustedProxies` and an empty `image`), the three updates that change, remove or add
+`host` on an existing Workload and the one that changes `trustedProxies`; the seven objects are
+rendered and applied with the names, the image the XRD defaults to, the single-replica `Recreate`
+Deployment, the uid-1000, read-only-root, drop-`ALL` security context on both the `gateway` and the
+`init-config` container, the state volume mounted whole in `init-config` and by its `home` child in
+`gateway`, an init script that makes that child with mode 0700 and seeds into it, the copied env
+Secret taken with `envFrom`, the default resources, the seeded `openclaw.json` (bind, port, auth
+mode, the one allowed origin, the trusted proxies) and the Ingress with TLS and the two timeout
+annotations; `status.endpoint` is `https://<host>` when `host` and `tlsSecretName`
 are set; without `host`, six objects and no Ingress, the in-cluster Service URL as
 `status.endpoint`, no allowed origin and no trusted proxy in `openclaw.json`, and a
 `resources.memory` used as both

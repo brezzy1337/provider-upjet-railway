@@ -9,7 +9,8 @@
 # under its path. verify reads the url and derives its admission cases from
 # this file with sed (README.md, "Derived cases"): keep "contextBundle:" on a
 # line of its own, indented by four spaces, and its url on the next, indented
-# by six spaces and unquoted, with a path.
+# by six spaces and unquoted, with a path, and keep metadata.name and
+# targetNamespace each on a line of its own, indented by two spaces.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:

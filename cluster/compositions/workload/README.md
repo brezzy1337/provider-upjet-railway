@@ -16,7 +16,7 @@ verify` applies the same directory.
 
 | File               | What it is                                                                                                                                                                   |
 |--------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, CEL rules on `spec`, at the schema root, on `spec.openclaw` and on `spec.publish.railway.variableName` (the file holds the literal rules). |
+| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, CEL rules on `spec`, at the schema root, on `spec.hermes.contextBundle.url`, on `spec.openclaw` and on `spec.publish.railway.variableName` (the file holds the literal rules). |
 | `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset, the publish block and the XR status), `ready` (function-auto-ready). |
 | `README.md`        | This file.                                                                                                                                                                   |
 
@@ -44,7 +44,7 @@ verify` applies the same directory.
 | `volumeSize`                   | string  | no       | `10Gi`                               | Size of the data volume mounted at `/opt/data`. A Kubernetes quantity.                                                                                                                                                    |
 | `storageClassName`             | string  | no       | unset                                | StorageClass of the data volume; unset takes the cluster default (`do-block-storage` on DOKS).                                                                                                                             |
 | `secretRef.name`               | string  | yes      |                                      | A Secret in the XR's namespace whose keys are Hermes environment variables: at least `API_SERVER_KEY` and one model key (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, ...), optionally channel tokens such as `TELEGRAM_BOT_TOKEN`. |
-| `contextBundle.url`            | string  | no       | unset                                | The block `contextBundle` is optional; this is its one field, required inside it. The bundle's base URL: an init container fetches the agent's identity files from `<url>/SOUL.md`, `<url>/soul.md`, `<url>/system_prompt.md` and `<url>/doctrine.md` before the agent starts. Not a secret. At most 2048 characters, pattern `^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$`: `https://`, a host written as `host` below, an optional port and path; no user info, query string, fragment or whitespace. Its origin is the audience of the pod's identity token. A change restarts the pod. See [The hermes context bundle](#the-hermes-context-bundle). |
+| `contextBundle.url`            | string  | no       | unset                                | The block `contextBundle` is optional; this is its one field, required inside it. The bundle's base URL: an init container fetches the agent's identity files from `<url>/SOUL.md`, `<url>/soul.md`, `<url>/system_prompt.md` and `<url>/doctrine.md` before the agent starts. Not a secret. At most 2048 characters, pattern `^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$`: `https://`, a host written as `host` below, an optional port and path; no user info, query string, fragment or whitespace. A CEL rule further requires a public DNS name. Its origin is the audience of the pod's identity token. A change restarts the pod. See [The hermes context bundle](#the-hermes-context-bundle). |
 | `host`                         | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear. A DNS-1123 subdomain of at most 253 characters (a bare host name: no scheme, user info, port, path or query), because the endpoint URL is built from it. |
 | `ingressClassName`             | string  | no       | `nginx`                              | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                                         |
 | `tlsSecretName`                | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
@@ -109,14 +109,16 @@ own)`); `spec.openclaw.host` is set only with `spec.openclaw.tlsSecretName`
 (`!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.tlsSecretName)`, message
 `spec.openclaw.host requires spec.openclaw.tlsSecretName (without TLS the gateway token and the
 Control UI would travel over plain HTTP); set tlsSecretName, or leave host unset and reach the
-Gateway inside the cluster`); and `spec.openclaw.host` is set only with
+Gateway inside the cluster`); `spec.openclaw.host` is set only with
 `spec.openclaw.trustedProxies` (`!has(self.openclaw) || !has(self.openclaw.host) ||
 has(self.openclaw.trustedProxies)`, message `spec.openclaw.host requires
 spec.openclaw.trustedProxies (the Gateway refuses requests through an ingress controller it does
 not trust); list the ingress controller's pod addresses or the cluster's pod range, or leave host
-unset`). The rules on `spec.openclaw`
-are transition rules (they read `oldSelf`, so they run on updates only, when the block exists
-before and after). `host` is the same as before, an absent `host` counting as empty
+unset`); and with `spec.hermes.contextBundle`, `spec.targetNamespace` does not start with `kube-`.
+The rule on `spec.hermes.contextBundle.url` requires a public DNS name as its host (both are
+explained under [The hermes context bundle](#the-hermes-context-bundle)). The rules on
+`spec.openclaw` are transition rules (they read `oldSelf`, so they run on updates only, when the
+block exists before and after). `host` is the same as before, an absent `host` counting as empty
 (`(has(oldSelf.host) ? oldSelf.host : '') == (has(self.host) ? self.host : '')`, message
 `spec.openclaw.host cannot be changed after creation: the Control UI's allowed origin is written
 to the state volume on first boot only; recreate the Workload, or keep the host`).
@@ -125,11 +127,12 @@ to the state volume on first boot only; recreate the Workload, or keep the host`
 self.trustedProxies : [])`, message `spec.openclaw.trustedProxies cannot be changed after
 creation: the list is written to the state volume on first boot only; recreate the Workload, or
 keep the list`). The rule on `spec.publish.railway.variableName` refuses the reserved names. The
-rules at the schema root, the only place that can read `metadata.name`, apply when `spec.publish`
-is set without `variableName`: `metadata.name` must then match `^[a-z]([-a-z0-9]*[a-z0-9])?$` (a
-name with a dot or a leading digit would derive an invalid variable name) and must not start with
-`railway-` (it would derive a reserved one). The literal rules, and so their number, are in
-`xrd.yaml`.
+rules at the schema root are there because it is the only place that can read `metadata.name`. Two
+apply when `spec.publish` is set without `variableName`: `metadata.name` must then match
+`^[a-z]([-a-z0-9]*[a-z0-9])?$` (a name with a dot or a leading digit would derive an invalid
+variable name) and must not start with `railway-` (it would derive a reserved one). One applies
+when `spec.hermes.contextBundle` is set: `metadata.name` must not be `default`. The literal rules,
+and so their number, are in `xrd.yaml`.
 
 `status`:
 
@@ -273,8 +276,9 @@ became Ready. An image set through `spec.hermes.image` gets the same `securityCo
 `Workload`, in the rendered objects or in git: the pod pulls them at start from a context bundle
 served over HTTPS, and authenticates with its own identity: a short-lived ServiceAccount token
 that the target cluster signs and the bundle's server verifies. No credential for the bundle is
-configured on the plane or copied to the cluster. A hermes `Workload` without the block
-renders exactly as before.
+configured on the plane or copied to the cluster. A hermes `Workload` without the block renders
+exactly as before. This section is also the contract for whoever runs a bundle's server: see "What
+the bundle's server must do" below.
 
 **What has been run.** The block was written on 2026-12-11 from the image's source at tag v0.23.4,
 with a static bearer token copied from a Secret; the rendering and the script of that version were
@@ -286,37 +290,78 @@ HTTPS stub). The pod identity replaced the static token on 2026-12-17.
   subject `system:serviceaccount:<namespace>:<serviceaccount>`, lived 600 seconds and verified with
   nothing but the cluster's public keys (its JWKS). A wrong audience, another subject, an edited
   token and an expired token (the checker's clock moved past `exp`) were each rejected.
-- **On the harness, this version:** 454 PASS, 0 FAIL, 6 SKIP on 2026-12-17 (`verify` with
+- **On the harness, commit `04ad60a`:** 454 PASS, 0 FAIL, 6 SKIP on 2026-12-17 (`verify` with
   `VERIFY_SLOW_CONTEXT_BUNDLE=1`). The extracted script ran on the host against a local stub, and a
   token minted on the plane verified against the keys `hack/cluster-identity-keys.sh` prints.
+- **On the harness, with the refusals below, which were added after that commit:** 458 PASS,
+  0 FAIL, 6 SKIP on 2026-12-17, with the same option. The template's `kube-` refusal was tried by
+  hand on that plane, outside `verify`.
 - **Not run:** the init container in a pod, on the harness or live, and so the whole path from
   the kubelet's token to the files on the volume.
 
 **The URL.** `contextBundle.url` is the bundle's base URL, a plain field, checked at admission.
 It is not a secret and must not carry one: it is readable in the `Workload` and in the pod
 template of the rendered Deployment, and its SHA-256 is in the marker on the data volume, which
-the agent can read. The schema's pattern (in the field table above) admits `https://` only, a host of lower-case DNS
-labels (an IPv4 address has the same shape), an optional port and an optional path, at most 2048
-characters in all; user info, a query string, a fragment and whitespace are refused (no `@`, `?`
-or `#` anywhere), and a trailing slash is allowed and ignored. The script checks the value again
-as a second layer: it refuses one that does not start with `https://` or that holds `?` or `#`.
+the agent can read. The schema's pattern (in the field table above) admits `https://` only, a host
+of lower-case DNS labels, an optional port and an optional path, at most 2048 characters in all;
+user info, a query string, a fragment and whitespace are refused (no `@`, `?` or `#` anywhere), and
+a trailing slash is allowed and ignored. The script checks the value again as a second layer: it
+refuses one that does not start with `https://` or that holds `?` or `#`.
 
-**The identity token.** The kubelet requests it from the target cluster's API server for the pod
-and keeps it in a projected volume. It says:
+**What is refused.** The block is refused when the identity it would produce is unsafe. Each row
+below is a CEL rule at admission. The template repeats the last two, and it alone covers a
+`targetNamespace` that defaults to a name starting with `kube-`: its `fail` leaves the `Workload`
+admitted but `Synced=False`, with the message.
 
-| Claim            | Value                                                                                                                                                             |
-|------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `sub`            | `system:serviceaccount:<targetNamespace>:<name>`, `<name>` being the `Workload`'s name.                                                                           |
-| `aud`            | The origin of `contextBundle.url`: scheme, host and the port if one is written; no path, no trailing slash. `https://a.example:8443/x/y` gives `https://a.example:8443`. |
-| `exp` - `iat`    | 600 seconds (`expirationSeconds: 600`, the shortest Kubernetes issues). The kubelet replaces the file before the token expires.                                  |
+| Refused                                                                                                                                  | Why                                                                                                                                                                                                                  |
+|------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| A `url` whose host has no dot, is `kubernetes.default`, ends in `.svc` or `.cluster.local`, or is an IPv4 address (last label all digits) | The host becomes the token's audience. One that the cluster's own API server accepts would make the token a credential for that API, in the hands of the bundle's server. The port and the path play no part.          |
+| `targetNamespace` starting with `kube-`                                                                                                  | Those namespaces are the cluster's, and the namespace is part of the identity. A `metadata.name` starting with `kube-` is refused by the template when `targetNamespace` is unset, because the namespace is then the name. |
+| A `Workload` named `default`                                                                                                             | Its ServiceAccount would be the `default` one that every namespace has and that every pod naming none gets.                                                                                                           |
 
-**What the bundle's server must do.** Have the target cluster's public keys registered beforehand:
-the cluster's JWKS endpoint answered 403 without a credential on the DOKS cluster of 2026-12-17, so
-the server cannot fetch them by itself. On each request, verify the signature with those keys,
-check the audience (its own origin, written exactly as above) and the expiry, and authorise the
-subject for the bundle it asks for. The subject does not name the cluster: two clusters can hold
-the same namespace and name, so the server has to tie a subject to the cluster whose key verified
-the token.
+The rule on the host is a list of known shapes, not proof that a name is public: a short in-cluster
+name with one dot (`<service>.<namespace>`) passes it, and so does a cluster's public API address or
+an in-cluster name under another cluster domain. Do not use a `url` whose origin is an audience of
+the target cluster's API. An existing ServiceAccount with the `Workload`'s name in the target
+namespace is taken over, and deleted with the `Workload`. The template has one more guard, not
+reachable through an admitted `Workload`: it refuses an empty audience, which Kubernetes would
+replace with the API server's own.
+
+**The identity token.** The kubelet requests it from the target cluster's API server when it sets
+up the pod's projected volume, and refreshes it while the pod runs, which is why the script reads
+the file again before every attempt. It is a JWT, signed with RS256 on the DOKS cluster checked,
+and says:
+
+| Claim         | Value                                                                                                                                                                    |
+|---------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `iss`         | The cluster's issuer. The one DOKS cluster checked used the Kubernetes default, `https://kubernetes.default.svc.cluster.local`.                                          |
+| `sub`         | `system:serviceaccount:<targetNamespace>:<name>`, `<name>` being the `Workload`'s name.                                                                                  |
+| `aud`         | The origin of `contextBundle.url`: scheme, host and the port if one is written; no path, no trailing slash. `https://a.example:8443/x/y` gives `https://a.example:8443`. |
+| `exp` - `iat` | 600 seconds (`expirationSeconds: 600`, the shortest Kubernetes issues).                                                                                                  |
+
+**What the bundle's server must do.** Before the first fetch, the issuer and the public keys of the
+target cluster are registered with the server, as one entry per cluster.
+`hack/cluster-identity-keys.sh --kubeconfig FILE` prints both. The server cannot fetch them by
+itself: the JWKS endpoint of the DOKS cluster of 2026-12-17 answered 403 without a credential. On
+every request, the server must do all of this, and refuse the request when one check fails:
+
+1. **Algorithm.** Accept RS256 only, whatever the token's header says. No `none`, no HMAC.
+2. **Key.** Select the key by the header's `kid`, from the registered keys only. Never use a key or
+   a URL that the token itself carries (`jwk`, `jku`, `x5c`, `x5u`). Verify the signature with it
+   before trusting any claim.
+3. **Issuer.** Compare `iss` with the issuer registered for that key's cluster. Identify the cluster
+   by the key that verified, never by `iss`: every cluster that keeps the Kubernetes default issuer
+   shares it, so the issuer cannot identify the cluster.
+4. **Audience.** `aud` must contain the server's own origin, compared as an exact string:
+   `https://h` and `https://h:443` are different audiences, so the `url` in the `Workload` has to be
+   written the way the server expects. Never use an audience that is also an audience of a cluster's
+   API: the token would then be a credential for that API.
+5. **Time.** Check `exp` and `nbf` with a small clock skew, and refuse a token whose lifetime
+   (`exp` - `iat`) is over 600 seconds plus that skew.
+6. **Subject.** Authorise exact subjects, each tied to one cluster and to the bundle it may read.
+   Two clusters can hold the same subject. Never authorise a namespace pattern or a prefix: whoever
+   writes the `Workload` chooses its name and its `targetNamespace`, so a pattern would let them
+   choose an identity it matches.
 
 **What it adds.** One more composed `Object`, `<xr name>-serviceaccount` (resource name
 `serviceaccount`), which manages `v1 ServiceAccount <name>` in the target namespace, with
@@ -324,7 +369,9 @@ the token.
 `dependsOn` on that Object, `serviceAccountName: <name>`, the projected volume `context-identity`
 and one init container, `context-bundle`. The pod's own `automountServiceAccountToken: false`
 stays, so no container gets a token for the cluster's API. The `hermes` container is unchanged and
-does not mount `context-identity`.
+does not mount `context-identity`. When the `Workload` is deleted, that `dependsOn` makes
+provider-kubernetes hold the ServiceAccount Object, with a finalizer, until the Deployment Object is
+gone.
 
 **Its limits.**
 
@@ -332,8 +379,11 @@ does not mount `context-identity`.
   the target namespace under that ServiceAccount (or request a token for it), can obtain one and
   read the bundle. That is one more reason for one `Workload` per `targetNamespace` (see
   [Tenancy and ordering](#tenancy-and-ordering)).
-- **It is a bearer token while it lives.** Whoever holds a copy can use it at that audience until
-  it expires, at most 10 minutes later.
+- **Whoever chooses the image holds the token.** The init container runs `spec.hermes.image` as root
+  with the token mounted, so the image can do with it what it likes, whatever the script does.
+- **It is a bearer token while it lives.** Whoever holds a copy can use it until it expires, at most
+  10 minutes later. It is for the bundle's server only as far as servers check the audience: one
+  that trusts the cluster's keys and skips that check accepts it too.
 - **A key rotation of the cluster** makes fetches fail until the server has the new key. Files
   already fetched from the same `url` are kept meanwhile; a first boot waits.
 - **Revocation is done at the server**, by no longer authorising the subject or by removing the
@@ -346,14 +396,14 @@ does not mount `context-identity`.
 only. Three environment variables and no `envFrom`: `HERMES_HOME=/opt/data`,
 `HERMES_CONTEXT_BUNDLE_URL` with the value of `contextBundle.url`, and
 `HERMES_CONTEXT_BUNDLE_IDENTITY_FILE=/var/run/secrets/context-bundle/token`, the token's path. The
-data volume is at `/opt/data` and `context-identity` at `/var/run/secrets/context-bundle`, read-only;
-requests are 50m CPU and 64Mi memory under limits of 250m and 128Mi. The token is read from the
-file: it is not in an environment variable, in the container's arguments or in the rendered
-manifest, and the script logs neither the token, the URL nor any file content (errors are logged
-by class name or HTTP status only). The file is read again before every attempt, so a token the
-kubelet has replaced is used. One that cannot be read, is empty, is over 16 KiB or holds a
-character outside `A-Za-z0-9._-` is not sent: the script prints `context-bundle: the identity token
-could not be read`, and the fetch has failed without a further attempt.
+data volume is at `/opt/data` and `context-identity`, read-only, at
+`/var/run/secrets/context-bundle`; requests are 50m CPU and 64Mi memory under limits of 250m and
+128Mi. The token is read from the file: it is not in an environment variable, in the container's
+arguments or in the rendered manifest, and the script logs neither the token, the URL nor any file
+content (errors are logged by class name or HTTP status only). A token that cannot be read, is
+empty, is over 16 KiB or holds a character outside `A-Za-z0-9._-` is not sent: the script prints
+`context-bundle: the identity token could not be read`, and the fetch has failed without a further
+attempt.
 
 **Its rights.** It runs as root, the image's default user, with `allowPrivilegeEscalation: false`,
 the `RuntimeDefault` seccomp profile and `ALL` capabilities dropped but two: `DAC_OVERRIDE` and
@@ -366,11 +416,11 @@ Both are allowed by Pod Security `baseline`. An image set through `spec.hermes.i
 **What it fetches.** `GET <url>/<file>` with `Authorization: Bearer <token>` for `SOUL.md`,
 `soul.md`, `system_prompt.md` and `doctrine.md`. Per file: up to 3 attempts 2 seconds apart; a
 10 second timeout on each socket operation and a 30 second deadline on the body, by the clock from
-the start of the attempt; only status 200 counts, a redirect is a failure (it is not followed, so the token goes to
-one host), and so is a body over 1 MiB. The deadline is checked between two reads of the body,
-each of which waits at most the 10 seconds, so a slow body cannot stretch an attempt past about
-40 seconds; an attempt past the deadline fails with the reason `deadline` in the file's failure
-line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. The deadline
+the start of the attempt; only status 200 counts, a redirect is a failure (it is not followed, so
+the token goes to one host), and so is a body over 1 MiB. The deadline is checked between two reads
+of the body, each of which waits at most the 10 seconds, so a slow body cannot stretch an attempt
+past about 40 seconds; an attempt past the deadline fails with the reason `deadline` in the file's
+failure line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. The deadline
 bounds the body only: connecting, TLS and the response headers are bounded by the 10 second
 socket timeout on each operation, not by the deadline, which is first noticed at the first read
 of the body. Once a file has failed, the remaining ones are not requested, so a failing start
@@ -391,11 +441,11 @@ destination and a rename, mode 0644, never through a symlink (a symlinked destin
 SHA-256 of the bundle URL as the script requests from it (surrounding whitespace and trailing
 slashes removed). Only the digest is written, never the URL. A failed download (a missing or
 empty variable, an identity token that cannot be read, a URL that is not `https://`, a failed
-fetch) and a refused write replace no
-file. A `url` the script itself rejects is a failed fetch like any other, decided by the marker
-below; it cannot occur through admission, which refuses such a value first. A failed write can leave a mixed set: the four renames and the marker's are five separate
-steps, so a write that fails midway (a full volume) leaves the files renamed so far beside the
-older ones; the marker is renamed last, so it still describes the earlier fetch.
+fetch) and a refused write replace no file. A `url` the script itself rejects is a failed fetch like
+any other, decided by the marker below; it cannot occur through admission, which refuses such a
+value first. A failed write can leave a mixed set: the four renames and the marker's are five
+separate steps, so a write that fails midway (a full volume) leaves the files renamed so far beside
+the older ones; the marker is renamed last, so it still describes the earlier fetch.
 
 Then the marker decides, and nothing is deleted in any case:
 
@@ -426,8 +476,8 @@ failed (expected Kubernetes behaviour, not run).
 agent at the pod's next restart (`kubectl rollout restart` on the target cluster). A changed
 `contextBundle.url` changes the Deployment's pod template, so the pod is replaced and the init
 container fetches from the new URL (expected Deployment behaviour, not run). A new origin is also a
-new audience, which the server there has to accept. If that first fetch
-fails, the marker records the old URL's digest, so nothing is kept and the pod waits in `Init`.
+new audience, which the server there has to accept. If that first fetch fails, the marker records
+the old URL's digest, so nothing is kept and the pod waits in `Init`.
 The Deployment's strategy is `Recreate`, so the old pod is already gone and the agent is down
 for as long as the pod waits. To recover from a `url` that cannot be fetched, set `url` back to
 its previous value: the pod is replaced once more, the marker matches again, and the agent
@@ -895,8 +945,8 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
 - **The namespace is the tenancy boundary.** `create workloads` in a namespace is, in effect, read
   of every Secret in it (`hermes.secretRef` and `openclaw.secretRef` make provider-kubernetes copy
   any Secret the provider can read in that namespace into the target cluster) and admin on every
-  cluster whose
-  ProviderConfigs live there (the Objects and Releases run with the cluster-admin kubeconfig). Keep
+  cluster whose ProviderConfigs live there (the Objects and Releases run with the cluster-admin
+  kubeconfig). Keep
   Workload RBAC apart from view RBAC: a user who may only read Workloads must not be able to create
   them, and a namespace that holds a `KubernetesCluster` is for the operators of that cluster.
 - **One `Workload` per `targetNamespace`.** Two Workloads naming the same target namespace each
@@ -925,10 +975,10 @@ The custom presets apply arbitrary manifests with the target cluster's admin cre
 - **Secret data stays out of Object status, not out of Object spec.** The supervisor runs
   provider-kubernetes with `--sanitize-secrets` on this plane, so the `data` of a Secret an
   Object manages (the `-env` Secret of a hermes or openclaw workload) is redacted from
-  `status.atProvider.manifest`. The flag does not cover the spec: provider-kubernetes writes the copied values, base64, into the
-  Object's `spec.forProvider.manifest.data` when it reconciles (seen on the harness), so reading
-  such an Object reveals the copied Secret. Treat it as that Secret. It is encrypted at rest in
-  etcd like every resource type, and reading it takes the right to read
+  `status.atProvider.manifest`. The flag does not cover the spec: provider-kubernetes writes the
+  copied values, base64, into the Object's `spec.forProvider.manifest.data` when it reconciles (seen
+  on the harness), so reading such an Object reveals the copied Secret. Treat it as that Secret. It
+  is encrypted at rest in etcd like every resource type, and reading it takes the right to read
   `objects.kubernetes.m.crossplane.io` in the namespace: the admin kubeconfig has it, the applier
   identity and the dashboard's read-only identity do not. Reading the source Secret itself still
   needs Secret read in the namespace.

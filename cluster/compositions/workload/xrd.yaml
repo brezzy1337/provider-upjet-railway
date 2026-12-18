@@ -95,17 +95,22 @@ spec:
         type: object
         # Crossplane copies root-level x-kubernetes-validations into the
         # generated CRD as well (internal/xcrd/crd.go, genCrdVersion), and a
-        # rule at the root is the only place that can read metadata.name. Both
-        # rules guard the default variable name of spec.publish, which the
+        # rule at the root is the only place that can read metadata.name. The
+        # first two guard the default variable name of spec.publish, which the
         # Composition derives from metadata.name (upper-cased, dashes to
         # underscores, plus _ENDPOINT): a name with a dot or a leading digit
         # would derive an invalid variable name, and a name starting with
-        # railway- a reserved one.
+        # railway- a reserved one. The third guards the identity of a context
+        # bundle: its ServiceAccount has the Workload's name, and every
+        # namespace already has one named default, which every pod that names
+        # no ServiceAccount uses.
         x-kubernetes-validations:
         - rule: "!has(self.spec) || !has(self.spec.publish) || has(self.spec.publish.railway.variableName) || self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')"
           message: "spec.publish without spec.publish.railway.variableName derives the variable name from metadata.name (<METADATA_NAME>_ENDPOINT), so metadata.name must start with a lower-case letter and contain only lower-case letters, digits and dashes (no dots); rename the Workload or set spec.publish.railway.variableName"
         - rule: "!has(self.spec) || !has(self.spec.publish) || has(self.spec.publish.railway.variableName) || !self.metadata.name.startsWith('railway-')"
           message: "spec.publish without spec.publish.railway.variableName derives the variable name from metadata.name (<METADATA_NAME>_ENDPOINT), and names starting with RAILWAY_ are reserved; rename the Workload or set spec.publish.railway.variableName"
+        - rule: "!has(self.spec) || !has(self.spec.hermes) || !has(self.spec.hermes.contextBundle) || self.metadata.name != 'default'"
+          message: "a Workload with spec.hermes.contextBundle must not be named default: the pod's identity is a ServiceAccount of the Workload's name, and default is the one every pod of the namespace gets; rename the Workload"
         properties:
           spec:
             type: object
@@ -146,6 +151,12 @@ spec:
             # endpoint that answers 403 to everything except /healthz.
             - rule: "!has(self.openclaw) || !has(self.openclaw.host) || has(self.openclaw.trustedProxies)"
               message: "spec.openclaw.host requires spec.openclaw.trustedProxies (the Gateway refuses requests through an ingress controller it does not trust); list the ingress controller's pod addresses or the cluster's pod range, or leave host unset"
+            # The namespace is half of the identity the bundle's server
+            # authorises, and kube- namespaces belong to the cluster. A name
+            # that starts with kube- and is used as the default target
+            # namespace is refused by the Composition's template.
+            - rule: "!has(self.hermes) || !has(self.hermes.contextBundle) || !has(self.targetNamespace) || !self.targetNamespace.startsWith('kube-')"
+              message: "with spec.hermes.contextBundle, spec.targetNamespace must not be a system namespace (it starts with kube-); choose another targetNamespace"
             properties:
               clusterRef:
                 type: object
@@ -237,40 +248,49 @@ spec:
                     type: object
                     description: >-
                       Optional: fetch the agent's identity files from a context bundle served
-                      over HTTPS. When set, an init container of the same image fetches SOUL.md,
-                      soul.md, system_prompt.md and doctrine.md from the bundle before the agent
-                      starts, and writes SOUL.md to /opt/data and the other three to
-                      /opt/data/context. No credential is configured: the init container sends,
-                      as a bearer token, a ServiceAccount token the target cluster signs for the
-                      pod, valid for 10 minutes. The bundle's server must trust the cluster's
-                      public keys, registered with it beforehand, and authorise the subject
-                      system:serviceaccount:<targetNamespace>:<metadata.name>. The files are
-                      fetched at pod start only, so a changed bundle arrives at the next pod
-                      start. When a fetch fails, the agent starts on the files an earlier fetch
-                      from the same url wrote; on a first boot there are none, and the pod waits,
-                      retrying, until a fetch succeeds.
+                      over HTTPS. When set, an init container fetches SOUL.md, soul.md,
+                      system_prompt.md and doctrine.md at pod start, before the agent starts. No
+                      credential is configured: the pod identifies itself with a short-lived
+                      token the target cluster signs. The bundle's server must trust the
+                      cluster's public keys, registered with it beforehand, and authorise exactly
+                      the subject system:serviceaccount:<targetNamespace>:<metadata.name>. The
+                      Workload must not be named default, and targetNamespace must not start with
+                      kube-. What the server must check, the limits and what happens when a fetch
+                      fails are in cluster/compositions/workload/README.md, "The hermes context
+                      bundle".
                     properties:
                       url:
                         type: string
                         description: >-
-                          Base URL of the bundle. The init container requests <url>/SOUL.md,
-                          <url>/soul.md, <url>/system_prompt.md and <url>/doctrine.md. https://
-                          only, then a host written as in spec.hermes.host (lower-case DNS
-                          labels; an IPv4 address fits the same shape), an optional port and an
-                          optional path. No user info, query string, fragment or whitespace (and
-                          so no @, ? or # anywhere); a trailing slash is allowed and ignored.
-                          The token's audience is the origin of this URL: scheme, host and the
-                          port if one is written, without path or trailing slash
-                          (https://a.example:8443/x/y gives https://a.example:8443).
-                          Not a secret, and it must not carry one: it is readable in the
-                          Workload and in the rendered Deployment, and a marker on the data
-                          volume, which the agent can read, records its SHA-256. A change
-                          restarts the pod (the value is in the pod template) and the init
-                          container fetches from the new url. If that first fetch fails,
-                          nothing is kept: the pod waits, with the agent down, until a fetch
-                          succeeds or url is set back to its previous value.
+                          Public base URL of the bundle; each file is requested as <url>/<file>.
+                          https:// only, a public DNS name in lower case (no IPv4 address, no
+                          name without a dot, no in-cluster name such as one ending in .svc or
+                          .cluster.local), an optional port and an optional path. No user info,
+                          query string, fragment or whitespace (and so no @, ? or # anywhere); a
+                          trailing slash is allowed and ignored. The token's audience is the
+                          origin of this URL: scheme, host and the port if one is written
+                          (https://a.example:8443/x/y gives https://a.example:8443), which the
+                          server compares as an exact string. Not a secret, and it must not carry
+                          one. A change restarts the pod, and the files of the previous url are
+                          not used if the new one cannot be fetched.
                         pattern: '^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[^\s?#@]*)?$'
                         maxLength: 2048
+                        # The origin becomes the token's audience. An audience
+                        # the target cluster's API server also accepts (by
+                        # default its issuer, such as
+                        # https://kubernetes.default.svc.cluster.local) would
+                        # make the token a credential for that API, held by the
+                        # bundle's server. So in-cluster names are refused: a
+                        # host without a dot, kubernetes.default, svc or
+                        # cluster.local as the last labels, and an IPv4 literal
+                        # (a last label of digits only). The match is anchored
+                        # at https:// and ends at the first : or / or the end,
+                        # so a port or a path cannot take part in it. The
+                        # pattern above admits no trailing dot. [.] is a
+                        # literal dot without a layer of escaping.
+                        x-kubernetes-validations:
+                        - rule: "!self.matches('^https://([^./:]+|kubernetes[.]default|([^/:]+[.])?(svc|cluster[.]local|[0-9]+))([:/]|$)')"
+                          message: "the host of spec.hermes.contextBundle.url must be a public DNS name (not an IPv4 address, not a name without a dot, not kubernetes.default, not a name ending in .svc or .cluster.local): it becomes the audience of the pod's token, which must never be one the cluster's own API accepts"
                     required:
                     - url
                   host:

@@ -28,7 +28,8 @@ import time
 
 # DER prefix of a SHA-256 DigestInfo (RFC 8017, section 9.2, note 1).
 SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
-# What hack/cluster-identity-keys.sh may print of a key.
+# The public members of a key. The source is hack/cluster-identity-keys.sh,
+# COMMON and the two lists of PUBLIC there: a member added there is added here.
 PUBLIC = {"kty", "kid", "use", "alg", "n", "e", "crv", "x", "y"}
 
 

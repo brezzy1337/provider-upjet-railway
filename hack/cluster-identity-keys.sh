@@ -75,9 +75,9 @@ command -v python3 >/dev/null 2>&1 || die "python3 is not installed; install it 
 read_raw() {
   "${KUBECTL}" --kubeconfig "${KUBECONFIG_FILE}" "--request-timeout=${TIMEOUT}" get --raw "$1"
 }
-hint="check that the cluster answers and that this identity may read it (ClusterRole system:service-account-issuer-discovery)"
-CONFIG="$(read_raw /.well-known/openid-configuration)" || die "could not read /.well-known/openid-configuration; ${hint}"
-JWKS="$(read_raw /openid/v1/jwks)" || die "could not read /openid/v1/jwks; ${hint}"
+HINT="check that the cluster answers and that this identity may read it (ClusterRole system:service-account-issuer-discovery)"
+CONFIG="$(read_raw /.well-known/openid-configuration)" || die "could not read /.well-known/openid-configuration; ${HINT}"
+JWKS="$(read_raw /openid/v1/jwks)" || die "could not read /openid/v1/jwks; ${HINT}"
 
 # The selection. Messages name members and positions, never a value, so a
 # private member does not reach the terminal either. The object is built whole
