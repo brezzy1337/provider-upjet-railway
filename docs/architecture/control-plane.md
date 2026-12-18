@@ -1291,11 +1291,11 @@ or `manifests`),
 `url` or `repository` plus `name` for a chart, and `version` on a chart; the ninth allows
 `publish` only with the `hermes` preset and its `host` and `tlsSecretName`; the tenth and the
 eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
-`openclaw.trustedProxies`; one more keeps the context bundle's Secret apart from the env Secret
-(below). Two sit on `spec.openclaw` and keep `host` and `trustedProxies` as
-they were at creation. Two sit at the schema root and one on
-`spec.publish.railway.variableName`; they belong to publishing, below. A new preset is a new
-branch and a new schema block, and the XR needs no selector.
+`openclaw.trustedProxies`. The rules of the context bundle are described with it, below. Two sit
+on `spec.openclaw` and keep `host` and `trustedProxies` as they were at creation. Two of the three
+at the schema root and the one on `spec.publish.railway.variableName` belong to publishing, below;
+the third at the root is the context bundle's. A new preset is a new branch and a new schema block,
+and the XR needs no selector.
 `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
 `metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
@@ -1330,8 +1330,9 @@ Secret on every reconcile and sets the manifest's `data` from it before it appli
 the target cluster. It writes the result into the Object itself: once reconciled, the Object on
 the plane holds the copied values, base64, in its own `spec.forProvider.manifest.data` (seen on
 the harness). An Object that copies a Secret is therefore handled as that Secret. This holds for
-the env Secret of the `hermes` and of the `openclaw` preset, since the `Workload` API first
-shipped, and for the token of the context bundle below. Three things bound who sees the copy:
+the env Secret of the `hermes` and of the `openclaw` preset, the only Secrets the Composition
+copies, since the `Workload` API first shipped. The context bundle below copies none. Three
+things bound who sees the copy:
 
 - **Its status does not repeat it.** provider-kubernetes runs with `--sanitize-secrets` here,
   which redacts a managed Secret's `data` from the Object's `status.atProvider.manifest`. The
@@ -1347,19 +1348,33 @@ The source Secret carries a finalizer while the Object exists
 the Composition README has the contract).
 
 **The hermes context bundle** (`spec.hermes.contextBundle`, optional; its status is on the
-[roadmap](../roadmap.md)). With the block set, the template renders one more Object,
-`<name>-context-secret`, which copies the Secret that `contextBundle.secretRef` names into the
-target namespace as `<name>-context`, by the mechanism above
-([How a Secret is copied, and where the copy rests](#the-workload-api)),
-and the Hermes Deployment gets one
-init container, `context-bundle`, which fetches the agent's identity files over HTTPS with a
-bearer token before the agent starts. A hermes `Workload` without the block renders as before.
-The token has a Secret of its own because the agent container takes the env Secret with
-`envFrom`, which hands it every key: a CEL rule, repeated by a `fail` in the template, refuses a
-bundle Secret that is the env Secret, and only the init container names the context Secret, by
-the one key. The fetch is an init container because the files have to be on the data volume
-before the agent starts and the token must not reach the agent; it runs the agent's image, so
-the preset has no second image pin.
+[roadmap](../roadmap.md)). With the block set, the Hermes Deployment gets one init container,
+`context-bundle`, which fetches the agent's identity files over HTTPS before the agent starts. It
+authenticates with the pod's own identity, so the plane holds no credential for the bundle. A
+hermes `Workload` without the block renders as before. The fetch is an init container because the
+files have to be on the data volume before the agent starts and the token must not reach the
+agent; it runs the agent's image, so the preset has no second image pin.
+
+The identity is a short-lived ServiceAccount token that the target cluster signs and the bundle's
+server verifies with that cluster's public keys; the contract, with the server's checklist, is in
+[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
+of the Composition README, the steps, the refusals at admission and the caveats under
+[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page. On the one
+DOKS cluster checked (2026-12-17) the endpoints that publish the keys answered 403 without a
+credential, so the keys are registered with the server beforehand. That cluster used the
+Kubernetes default issuer, `https://kubernetes.default.svc.cluster.local`, which every cluster
+that keeps the default shares, so a server tells clusters apart by the key that verified the
+token.
+
+**Why the pod's identity, and not something else** (decided by the owner on 2026-12-17, replacing
+the token Secret that PR #51 had shipped on 2026-12-16 and nobody had used yet):
+
+| Option | Why not |
+|--------|---------|
+| A long-lived token copied from a Secret (PR #51) | It rested in three places, the plane's Secret, the Object that copied it and the cluster's Secret, and worked for anyone who read one of them until it was replaced by hand. |
+| A one-time enrolment code | Whoever uses the code first gets in, the exchange leaves a permanent secret on the agent's disk, and the server has to track which codes were used. |
+| Tokens signed by the plane | One signing key whose leak exposes every agent on every cluster. |
+| SPIRE or Vault | A further service to run and secure, too much at this size. |
 
 The init container runs as root, the image's default user, with
 `allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile and `ALL` capabilities
@@ -1367,23 +1382,22 @@ dropped but two, both allowed by Pod Security `baseline`. `DAC_OVERRIDE`: the da
 directory is root-owned on a fresh volume and owned by `hermes` (uid 10000) after the first
 boot, so root needs it to write into a used volume. `CHOWN`: it gives the files to 10000:10000,
 which the image's entrypoint does not do for them. The Deployment Object gets a `dependsOn` on
-the `context-secret` Object, which orders deletion, not creation: the Secret Object is removed
-after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
+the `serviceaccount` Object, which orders deletion, not creation: the ServiceAccount's Object is
+removed after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
 never the URL itself, so a failed fetch keeps the files on the volume, and lets the agent start,
 only when they came from the same URL; after a change of `url` a failed first fetch keeps
 nothing and the pod waits. What that means for a running agent (the agent is down while the pod
 waits, how long a failing start takes, what reverting `url` does) is under
 [The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
 
-The fetch rules, the timeouts and the init container's rights in full are in
-[The hermes context bundle](../../cluster/compositions/workload/README.md#the-hermes-context-bundle)
-of the Composition README; the fields, an example and what a user sees are under
-[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page; the
-harness checks are under check 3, "With a context bundle", of
-[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md), and the runs in
-[Session 4 of the 2026-12-14 report](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)
-and, for the fix round, in the
-[2026-12-15 report](../reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51).
+The fetch rules, the timeouts and the init container's rights in full are in the same section of
+the Composition README. The harness checks are under check 3, "With a context bundle", of
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md). The live check of
+the identity and the change from the token Secret are in the
+[2026-12-17 report](../reports/2026-12-17.md); the earlier runs of the fetch script, with the
+token Secret, in the [2026-12-14](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)
+and [2026-12-15](../reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51)
+reports.
 
 **The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
 `6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on

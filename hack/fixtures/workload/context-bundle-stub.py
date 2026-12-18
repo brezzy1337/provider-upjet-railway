@@ -26,6 +26,14 @@ harness changes the mode between two runs without a restart:
                          Content-Length and a body of one byte every
                          DRIP_GAP seconds for DRIP_SECONDS, or until the
                          client is gone (the opt-in deadline run)
+    rotate LABEL         as serve, and a request for a bundle file with
+                         another token than the expected one first puts the
+                         expected one into STATE_DIR/identity (a new file
+                         renamed over it, as the kubelet replaces a token in
+                         one step) and is then answered 404. With that file
+                         as the script's identity file, the replacement falls
+                         between its first attempt and its second, whatever
+                         the timing
 
 A bundle file is BASE/<file>, <file> one of SOUL.md, soul.md,
 system_prompt.md, doctrine.md, and its body is the line "LABEL <file>".
@@ -91,6 +99,12 @@ def main():
         return 2
     mode_path = os.path.join(state, "mode")
     log_path = os.path.join(state, "requests.log")
+    identity_path = os.path.join(state, "identity")
+
+    def rotate():
+        with open(identity_path + ".new", "w", encoding="utf-8") as handle:
+            handle.write(token)
+        os.replace(identity_path + ".new", identity_path)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         # A client that connects and says nothing must not hold the stub.
@@ -119,8 +133,10 @@ def main():
             target = bundle_file(self.path, REDIRECT)
             if kind == "redirect" and target:
                 status, body = 200, (label + " " + target + "\n").encode("utf-8")
+            elif kind == "rotate" and auth == "bad" and name:
+                rotate()
             elif auth == "ok" and name:
-                if kind == "serve" or (kind == "missing" and mode[2:3] != [name]):
+                if kind in ("serve", "rotate") or (kind == "missing" and mode[2:3] != [name]):
                     status, body = 200, (label + " " + name + "\n").encode("utf-8")
                 elif kind == "redirect":
                     status = 302

@@ -1,6 +1,6 @@
 # Keys and credentials
 
-_Last updated 2026-12-14._
+_Last updated 2026-12-17._
 
 One page for every key, certificate and token the control plane touches: who creates it, where
 it lives, what protects it and how it is replaced. It starts with the lifecycle every credential
@@ -172,7 +172,8 @@ Railway, above), and the credentials the platform hands back for what the plane 
 | `DIGITALOCEAN_TOKEN` | The owner, in DigitalOcean, with custom scopes ([Authentication](../getting-started/authentication.md)) | Railway variable; Secret `digitalocean-creds` in etcd, encrypted | Used by the DigitalOcean provider for every API call. |
 | A cluster's kubeconfig | DigitalOcean, when the provider creates a DOKS cluster | A Secret in etcd, encrypted | The Kubernetes and Helm providers use it to reach the cluster. It carries its own expiry (`expires_at`, seven days out on the cluster of 2026-12-05); how it is renewed is not recorded in this repository yet. It goes when the `KubernetesCluster` is deleted. |
 | A workload's Secrets on the cluster | The Kubernetes provider, from a Secret the owner created on the plane | On the plane: the owner's Secret and the copy inside the Kubernetes provider's `Object`, both in etcd, encrypted. On the cluster: that cluster's own storage, under DigitalOcean's control. | The plane does not manage encryption inside a DOKS cluster. Replaced by changing the owner's Secret on the plane. How the copy is made and who can read the `Object` is under [How a Secret is copied, and where the copy rests](../architecture/control-plane.md#the-workload-api) in The Workload API. |
-| A context bundle's bearer token (`HERMES_CONTEXT_BUNDLE_TOKEN`) | The token comes from the bundle's server, outside the plane. The owner puts it in a Secret of its own on the plane, with the applier, and names it in `spec.hermes.contextBundle.secretRef` ([Workload](../platform/workload.md#the-context-bundle)). | The same three places as the row above: the owner's Secret and the copy inside the `Object` `<name>-context-secret`, both in etcd, encrypted; and the Secret `<name>-context` on the cluster. | Used only by the init container of the `hermes` pod, at pod start. Replaced by changing the owner's Secret; the new token is read at the next pod start ([The context bundle](../platform/workload.md#the-context-bundle) says when a change arrives). The copy is made by the same mechanism as the row above. |
+| A `hermes` pod's identity token, only with [`contextBundle`](../platform/workload.md#the-context-bundle) | The target cluster, which signs it with its own service-account key (not the plane's `sa.key`) when the pod's kubelet asks for it | Only in the pod, in a volume that the init container alone mounts. Never on the plane and in no Secret. | Lives 10 minutes; the kubelet replaces it, nobody rotates it by hand. It proves to the bundle's server which `Workload` is asking. Access is revoked at that server ([The context bundle](../platform/workload.md#the-context-bundle) says how, and what it does not stop). |
+| A cluster's public signing keys, registered with a bundle's server | The cluster has them; the owner prints and registers them ([steps](../platform/workload.md#the-context-bundle)) | At the bundle's server, outside the plane | Not a secret: they can check a token, not make one. Registering them grants trust to that cluster, though. They change when the cluster is recreated or its signing key is rotated, and are then registered again. |
 
 ### Railway as a target
 

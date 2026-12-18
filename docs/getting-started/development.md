@@ -65,6 +65,7 @@ additionally pin Kubernetes (`v1.35.8`), etcd (`v3.6.14`) and the Alpine base in
 | `examples-generated/`             | generated     | One example manifest per kind                      |
 | `hack/`                           | yes           | Dev scripts and the upstream patch                 |
 | `hack/admin-dashboard.sh`         | yes           | The [Admin dashboard](../platform/admin-dashboard.md) script |
+| `hack/cluster-identity-keys.sh`   | yes           | Prints a cluster's public signing keys, to register with the server of a [context bundle](../platform/workload.md#the-context-bundle) |
 | `cluster/images/`                 | yes           | Dockerfile for the provider image                  |
 | `docs/`                           | yes           | This documentation (GitBook-synced)                |
 
