@@ -296,8 +296,13 @@ HTTPS stub). The pod identity replaced the static token on 2026-12-17.
 - **On the harness, with the refusals below, which were added after that commit:** 458 PASS,
   0 FAIL, 6 SKIP on 2026-12-17, with the same option. The template's `kube-` refusal was tried by
   hand on that plane, outside `verify`.
-- **Not run:** the init container in a pod, on the harness or live, and so the whole path from
-  the kubelet's token to the files on the volume.
+- **Proven live on 2026-12-19, in a pod on a DOKS cluster, against a real bundle server:** the
+  init container fetched the four files with HTTP 200 on the first attempt and the Workload
+  became Ready. With the agent then refused by the server (404, later 403), a restarted pod
+  kept the files of the earlier fetch and started, and the Workload stayed Ready
+  ([2026-12-19 report](../../../docs/reports/2026-12-19.md)).
+- **Not run:** the init container in a pod on the harness; whether Hermes reads the files; a
+  change of `url` in a pod.
 
 **The URL.** `contextBundle.url` is the bundle's base URL, a plain field, checked at admission.
 It is not a secret and must not carry one: it is readable in the `Workload` and in the pod
@@ -470,7 +475,7 @@ rewrite the marker.
 **Where a start on kept files shows.** Only in the init container's log: `kubectl logs <pod> -c
 context-bundle` in the target cluster shows the "kept" line above. The init container exited 0,
 so the pod runs and the `Workload` still reports Ready; nothing on the plane says the fetch
-failed (expected Kubernetes behaviour, not run).
+failed (seen live on 2026-12-19, after a 404 and after a 403).
 
 **When a change arrives.** The files are fetched at pod start only: a changed bundle reaches the
 agent at the pod's next restart (`kubectl rollout restart` on the target cluster). A changed

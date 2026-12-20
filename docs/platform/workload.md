@@ -282,7 +282,8 @@ any other. No file is replaced and no file is deleted. What happens next depends
 files on the volume came from:
 
 - **They were written by an earlier fetch from the same URL:** they are kept and the agent
-  starts with them. The `Workload` still reports Ready. The only place that shows such a start
+  starts with them (seen live on 2026-12-19, after a 404 and after a 403). The `Workload`
+  still reports Ready. The only place that shows such a start
   is the init container's log, on the target cluster:
   `kubectl -n hermes-dev logs <pod> -c context-bundle`.
 - **Nothing to keep** (a first start, or the first fetch after `contextBundle.url` was changed):
@@ -333,8 +334,9 @@ token, the URL nor any file content.
 **To take access away**, remove the subject's authorisation or the cluster's keys at the
 bundle's server. It takes effect at the next fetch, which is the next pod start, and it does not
 stop an agent that already has its files: the fetch fails, the files are kept and the agent
-starts with them. To stop the agent, delete the `Workload`, which deletes its data volume too
-(see [Deleting](#deleting)).
+starts with them. This was seen live on 2026-12-19; not starting the agent after a deliberate
+refusal (HTTP 403) is on the [roadmap](../roadmap.md). To stop the agent, delete the `Workload`, which deletes its data
+volume too (see [Deleting](#deleting)).
 
 **Security notes for the context bundle.**
 
