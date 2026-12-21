@@ -279,8 +279,8 @@ Decided 2026-11-26. In order:
         - Backups of agent volumes to DigitalOcean Spaces, beside the off-volume copies of the
           plane's own state. Not designed.
      3. **A public address per agent, behind a sign-in. First in the order since 2026-12-20**
-        (the owner): the Webapp reached through the client's website, then the load balancer
-        and ingress, then the Cloudflare domain; items 1 and 2 follow. Background, findings and
+        (the owner): the Webapp reached through the client's website, the load balancer and
+        ingress beside it, the Cloudflare domain last; items 1 and 2 follow. Background, findings and
         sources are on [A public address for an agent](architecture/public-address.md).
         - Behind the address runs the Hermes Webapp, not the deprecated dashboard: on 2026-12-19
           Hermes v0.23.4 served it on `127.0.0.1:9120` as the unprivileged `hermes` user once

@@ -32,7 +32,8 @@ Read in DigitalOcean's documentation on 2026-12-20 (not run by us yet):
 - **The default changed.** From Kubernetes 1.33.1-do.0 a new `LoadBalancer` Service gets the
   network type unless the Service carries the annotation
   `service.beta.kubernetes.io/do-loadbalancer-type: "REGIONAL"`. Our test cluster runs
-  1.37.2-do.3. The roadmap's earlier figure of 12 USD assumed the HTTP type.
+  1.37.2-do.3. The figure of 12 USD in the [2026-12-18 report](../reports/2026-12-18.md) matches
+  the HTTP type.
 - **What the types differ in.** The network type passes connections through untouched and keeps
   the client's address. The HTTP type understands HTTP, has an idle timeout (60 seconds by
   default, set with `do-loadbalancer-http-idle-timeout-seconds`) and is the type the PROXY
@@ -84,7 +85,7 @@ Run on 2026-12-21 against the pinned Hermes v0.23.4, on a real cluster
 
 | Question | Result |
 |----------|--------|
-| Does v0.23.4 ship the OpenID Connect provider? | Yes, as the bundled plugin `self-hosted`. |
+| Does v0.23.4 ship the OpenID Connect provider? | Yes: the bundled plugin `self_hosted`, which registers the provider `self-hosted`. |
 | What happens with the Webapp bound to a public interface and no sign-in configured? | It stays off. The gateway logs that it refuses to bind and port 9120 stays closed. |
 | With an issuer and a client ID configured | The Webapp binds, `/api/status` reports `auth_required: true` and `auth_providers: ["self-hosted"]`, an unsigned request to `/` is redirected to the sign-in and an unsigned API request gets 401. |
 | What does the sign-in send to the provider? | An authorization-code request with PKCE (`S256`), the scopes `openid profile email` and the callback `<address>/auth/callback`. |
@@ -97,8 +98,9 @@ it names, the authorization-code flow with PKCE, and an ID token signed with RS2
 Hermes checks the token's issuer and audience. One client per agent, with the callback
 `https://<the agent's hostname>/auth/callback`.
 
-**Everyone the provider admits acts as the agent's owner.** Hermes has no roles inside the
-Webapp, and the Webapp includes a terminal in the agent's container. So the provider must admit
+**Everyone the provider admits acts as the agent's owner** (from Hermes's documentation, not
+run). Hermes has no roles inside the Webapp, and the Webapp includes a terminal in the agent's
+container. So the provider must admit
 only that agent's owner, and the conditions already on the roadmap stay: the agent without root,
 a network policy proven on a real cluster, and limits on disk and processes.
 
