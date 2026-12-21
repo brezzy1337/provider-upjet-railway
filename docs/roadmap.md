@@ -1,6 +1,6 @@
 # Roadmap and status
 
-_Last updated 2026-12-19._
+_Last updated 2026-12-21._
 
 ## End goal
 
@@ -278,14 +278,34 @@ Decided 2026-11-26. In order:
           Re-attaching a kept volume to a new agent is not designed.
         - Backups of agent volumes to DigitalOcean Spaces, beside the off-volume copies of the
           plane's own state. Not designed.
-     3. **A public address per agent, behind a gate.** An ingress controller and a load balancer
-        in each cluster (12 USD a month, read on DigitalOcean's pricing page on 2026-12-18), one
-        certificate per hostname by the HTTP challenge, and DNS kept by the client. A second
-        container in the agent's pod admits only requests that carry a short-lived token signed
-        by the client, and nothing else reaches the agent. Behind it runs the Hermes Webapp, not
-        the deprecated dashboard: on 2026-12-19 Hermes v0.23.4 served it on `127.0.0.1:9120` as
-        the unprivileged `hermes` user once `webapp.enabled` was set by hand. With it: a field that ends
-        open sessions, a NetworkPolicy proven on a real cluster, and disk and process limits.
+     3. **A public address per agent, behind a sign-in. First in the order since 2026-12-20**
+        (the owner): the Webapp reached through the client's website, the load balancer and
+        ingress beside it, the Cloudflare domain last; items 1 and 2 follow. Background, findings and
+        sources are on [A public address for an agent](architecture/public-address.md).
+        - Behind the address runs the Hermes Webapp, not the deprecated dashboard: on 2026-12-19
+          Hermes v0.23.4 served it on `127.0.0.1:9120` as the unprivileged `hermes` user once
+          `webapp.enabled` was set by hand.
+        - The sign-in. Probed on 2026-12-21 ([report](reports/2026-12-21.md)): Hermes v0.23.4
+          has its own sign-in for the Webapp with a generic OpenID Connect provider, and keeps
+          the Webapp off when it is bound to a public interface without one. If the client's
+          website can act as the provider, that replaces the design agreed on 2026-12-18, a
+          second container in the agent's pod that admits only requests carrying a short-lived
+          token signed by the client. Not decided; no complete sign-in was run.
+        - To build: Workload fields for the Webapp and its sign-in, port 9120 on the Service and
+          the route, and a live sign-in from the client's website.
+        - An ingress controller and a load balancer in each cluster. ingress-nginx, used in the
+          live proof of 2026-12-05, is retired upstream, so another controller has to be chosen.
+          The load balancer costs 12 USD a month for the HTTP type or 15 USD for the network
+          type, which is DigitalOcean's default on the cluster's Kubernetes version (read in
+          its documentation on 2026-12-20, not run).
+        - The address design proposed by the client on 2026-12-20 and agreed in outline:
+          hostnames one level deep with Cloudflare's proxy on, one origin certificate as the
+          cluster's default, and a load balancer closed to all but Cloudflare's ranges; a
+          customer's own domain and certificate stay possible per Workload. It replaces one
+          certificate per hostname by the HTTP challenge. DNS stays with the client.
+        - Before any customer: a field that ends open sessions, a NetworkPolicy proven on a real
+          cluster, the agent without root, and disk and process limits. Everyone who signs in
+          acts as the agent's owner, with a terminal in its container.
    - Optional later: a thin `HermesAgent` XRD that composes a `Workload` with `preset: hermes`, so
      both front doors exist on one implementation.
    The same model applies to `KubernetesCluster`: a namespaced composite resource, no claim.
