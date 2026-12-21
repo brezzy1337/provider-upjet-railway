@@ -41,12 +41,14 @@
 * [Railway-hosted control plane](architecture/control-plane.md)
 * [The control-plane image on Railway's builder](architecture/control-plane-image.md)
 * [Terraform concepts and how they map here](architecture/terraform-concepts.md)
+* [A public address for an agent: background and sources](architecture/public-address.md)
 
 ## Development reports
 
 * [Development reports](reports/README.md)
   * [Phase 2 review](reports/phase-2-review.md)
   * [Phase 1 review](reports/phase-1-review.md)
+  * [2026-12-21](reports/2026-12-21.md)
   * [2026-12-19](reports/2026-12-19.md)
   * [2026-12-18](reports/2026-12-18.md)
   * [2026-12-17](reports/2026-12-17.md)
