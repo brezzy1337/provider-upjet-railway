@@ -278,6 +278,9 @@ spec:
           {{- $ingressClass := dig "ingressClassName" "nginx" $hm }}
           {{- $res := dig "resources" (dict) $hm }}
           {{- $cpu := dig "cpu" "2" $res }}
+          {{- /* The CPU limit of the agent container: cpuLimit when it is set
+                 and not empty, else the request ($cpu). */}}
+          {{- $cpuLimit := dig "cpuLimit" "" $res | default $cpu }}
           {{- $memory := dig "memory" "4Gi" $res }}
           {{- $secretSource := $hm.secretRef.name }}
           {{- $envSecret := printf "%s-env" $name }}
@@ -541,6 +544,17 @@ spec:
                       # both of those cases the container exits 1, deleting
                       # nothing, and the kubelet restarts it.
                       #
+                      # One failure is not left to the marker: HTTP 403. The
+                      # bundle's server answers 403 when the agent has been
+                      # switched off, which is a refusal and not an outage, so
+                      # the container exits 1 even when the marker records the
+                      # digest of the current URL, and the agent does not
+                      # start. The files and the marker on the volume are
+                      # neither deleted nor changed, and a 403 is not tried
+                      # again within the run. Every other failure (404, 429,
+                      # 5xx, a timeout, a URL error, a body over 1 MiB) goes
+                      # by the marker as described above.
+                      #
                       # Time: every socket operation has a 10 s timeout
                       # (TIMEOUT in the script) and every attempt a 30 s
                       # deadline by the clock (DEADLINE). The deadline bounds
@@ -551,10 +565,11 @@ spec:
                       # they are bounded per socket operation by TIMEOUT. A
                       # failing start stops at the first file that fails, after
                       # its three attempts 2 s apart (at once when the identity
-                      # token cannot be read): with a slow body about a minute
-                      # and a half, two minutes at the outside (3 x 30 to 40 s
-                      # plus 4 s), before the container exits; the kubelet's
-                      # restart back-off comes on top of that.
+                      # token cannot be read or the answer is HTTP 403): with a
+                      # slow body about a minute and a half, two minutes at the
+                      # outside (3 x 30 to 40 s plus 4 s), before the container
+                      # exits; the kubelet's restart back-off comes on top of
+                      # that.
                       #
                       # The files are fetched at pod start only: a changed
                       # bundle arrives at the next restart of the pod. Stock
@@ -589,6 +604,12 @@ spec:
                           ATTEMPTS = 3
                           PAUSE = 2
                           OWNER = 10000
+                          REFUSED_OUTCOME = "HTTP 403"
+
+                          # Set by fetch() when the server answers HTTP 403 for a file.
+                          # A list, so that fetch() changes it without a global
+                          # statement; main() reads it before the marker decides.
+                          refused_by_server = []
 
 
                           def log(message):
@@ -675,6 +696,9 @@ spec:
                               # usable token nothing is sent and the file has failed; it
                               # is not tried again, since the kubelet replaces the token
                               # in one step and never leaves the file missing meanwhile.
+                              # HTTP 403 is not tried again either: it is the server's
+                              # refusal (the agent is switched off), not an outage, and
+                              # it is remembered for main().
                               outcome = "not tried"
                               for attempt in range(1, ATTEMPTS + 1):
                                   token = read_token(identity)
@@ -685,6 +709,10 @@ spec:
                                   if body is not None:
                                       log(name + ": " + outcome + ", " + str(len(body)) + " bytes (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ")")
                                       return body
+                                  if outcome == REFUSED_OUTCOME:
+                                      refused_by_server.append(name)
+                                      log(name + ": failed: " + outcome + " (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ", not tried again)")
+                                      return None
                                   if attempt < ATTEMPTS:
                                       time.sleep(PAUSE)
                               log(name + ": failed: " + outcome + " (" + str(ATTEMPTS) + " attempts)")
@@ -863,11 +891,18 @@ spec:
                               if done:
                                   log("fetched and wrote " + str(len(FILES)) + " files")
                                   return 0
-                              # The marker decides. Files are kept only when it records
-                              # the digest of the current URL: after a change of the URL
-                              # the files on the volume belong to another bundle, and
-                              # starting the agent on them would be silent. Nothing is
-                              # deleted either way.
+                              # A refusal comes before the marker: HTTP 403 says the
+                              # agent has been switched off, so it must not start on
+                              # the files of an earlier fetch, whatever the marker
+                              # records. Nothing on the volume is deleted or changed.
+                              if refused_by_server:
+                                  log("refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are")
+                                  return 1
+                              # For every other failure the marker decides. Files are kept
+                              # only when it records the digest of the current URL: after
+                              # a change of the URL the files on the volume belong to
+                              # another bundle, and starting the agent on them would be
+                              # silent. Nothing is deleted either way.
                               if not os.path.lexists(target(home, MARKER)):
                                   log("first fetch failed and there is nothing to keep")
                                   return 1
@@ -955,7 +990,7 @@ spec:
                             cpu: {{ $cpu | quote }}
                             memory: {{ $memory | quote }}
                           limits:
-                            cpu: {{ $cpu | quote }}
+                            cpu: {{ $cpuLimit | quote }}
                             memory: {{ $memory | quote }}
                         volumeMounts:
                         - name: data

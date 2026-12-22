@@ -149,7 +149,8 @@ the Composition has made the namespace.
 | `host` | string | no | unset | Ingress host. No Ingress is rendered when unset. A bare DNS name of at most 253 characters: no scheme, user info, port, path or query. |
 | `ingressClassName` | string | no | `nginx` | `ingressClassName` of the Ingress (only used when `host` is set). |
 | `tlsSecretName` | string | no | unset | Name of the TLS Secret in the target namespace. With `host`, the Ingress serves TLS for that host. Ignored without `host`. A DNS-1123 label. |
-| `resources.cpu` | string | no | `"2"` | CPU, as both request and limit. The default does not fit a small node; see the sizing note below. |
+| `resources.cpu` | string | no | `"2"` | CPU request of the agent container, and its CPU limit too unless `resources.cpuLimit` is set. The default does not fit a small node; see the sizing note below. |
+| `resources.cpuLimit` | string | no | unset | CPU limit of the agent container. Unset, the limit equals `resources.cpu`. The plane does not refuse a value below `resources.cpu`; the target cluster refuses the Deployment. Harness-proven on 2026-12-21, not run on a real cluster. |
 | `resources.memory` | string | no | `4Gi` | Memory, as both request and limit. Same note. |
 
 The agent's API authenticates with a bearer token (`API_SERVER_KEY`). With `host` and no
@@ -277,19 +278,31 @@ reads them, and whether Hermes reads the files was not exercised. A redirect is 
 the token goes to one host. The fetch rules in full (attempts, timeouts, the size cap) are in the
 Composition README, under the link above.
 
-**On a failed fetch.** A cluster key or a subject the server does not know is a failed fetch like
-any other. No file is replaced and no file is deleted. What happens next depends on where the
-files on the volume came from:
+**On a failed fetch.** A cluster key or a subject the server does not know is a failed fetch; which
+status the server answers for it is up to the server. No file is replaced and no file is deleted.
+What happens next depends on the server's answer and on where the files on the volume came from:
 
-- **They were written by an earlier fetch from the same URL:** they are kept and the agent
-  starts with them (seen live on 2026-12-19, after a 404 and after a 403). The `Workload`
-  still reports Ready. The only place that shows such a start
+- **The server answers HTTP 403:** this is a deliberate refusal, and the agent is not started,
+  even when files of an earlier fetch from the same URL are on the volume. The init container
+  stops at the first 403 without a further attempt, logs
+  `context-bundle: <file>: failed: HTTP 403 (attempt 1 of 3, not tried again)` and then
+  `context-bundle: refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are`,
+  and fails. The pod waits in `Init`: the kubelet restarts the init container, which asks again,
+  and the agent starts once the server no longer answers 403. Harness-proven on 2026-12-21, not
+  run on a real cluster. Before this change a 403 kept the files like any other failure: seen
+  live on 2026-12-19, when a restarted pod got a 403 and the agent started on the kept files.
+- **Any other failure** (a 404, a 429, a 5xx, a timeout) **with files written by an earlier fetch
+  from the same URL:** they are kept and the agent starts with them (seen live on 2026-12-19,
+  after a 404). The `Workload` still reports Ready. The only place that shows such a start
   is the init container's log, on the target cluster:
   `kubectl -n hermes-dev logs <pod> -c context-bundle`.
-- **Nothing to keep** (a first start, or the first fetch after `contextBundle.url` was changed):
-  the init container fails and the kubelet restarts it until a fetch succeeds. The pod waits and
-  the agent does not start meanwhile. After a change of `url`, the files of the earlier URL stay
-  on the volume, and the agent is not started with them.
+- **Any other failure with nothing to keep** (a first start, or the first fetch after
+  `contextBundle.url` was changed): the init container fails and the kubelet restarts it until a
+  fetch succeeds. The pod waits and the agent does not start meanwhile. After a change of `url`,
+  the files of the earlier URL stay on the volume, and the agent is not started with them.
+
+No condition on the `Workload` reports a failed fetch, whichever case it is; that is on the
+[roadmap](../roadmap.md).
 
 **If the pod stays in `Init:CrashLoopBackOff`** on a first boot, read the init container's log on
 the target cluster (`kubectl -n hermes-dev logs <pod> -c context-bundle`). The 404 and
@@ -299,6 +312,7 @@ pod state is expected Kubernetes behaviour, not run:
 | The log shows | Likely cause |
 |---------------|--------------|
 | `SOUL.md: failed: HTTP 401` or `HTTP 404` | The server does not know the cluster's key or the subject (which status it answers is up to the server), or it has no such bundle. Check steps 2 and 3 above. |
+| `refused by the server (HTTP 403)` | The server refused the request on purpose, for example because the agent was switched off there. The pod waits until the server stops answering 403. Harness-proven on 2026-12-21, not run on a real cluster. |
 | `the identity token could not be read` | The token file is missing or not usable. No request was sent. |
 
 Three consequences after a change of `url`, none of them run in a pod:
@@ -313,7 +327,8 @@ Three consequences after a change of `url`, none of them run in a pod:
   init container comes on top. The figures are in the Composition README linked above.
 - **Reverting `url` to its previous value restores the kept-files behaviour.** As long as no
   fetch from the new URL has succeeded, the files and the marker of the earlier URL are still
-  on the volume, so a failed fetch from that URL keeps them again and the agent starts.
+  on the volume, so a failed fetch from that URL, other than a 403, keeps them again and the
+  agent starts.
 
 The init container logs each file's outcome by HTTP status or error class. It logs neither the
 token, the URL nor any file content.
@@ -329,14 +344,25 @@ token, the URL nor any file content.
   it forward (`kubectl -n hermes-dev rollout restart deployment hermes-dev`).
 - **A recreated cluster, or a cluster whose signing key was rotated,** signs with keys the server
   does not know. Nothing alerts you: running agents go on, and new pod starts fail to fetch, with
-  the two outcomes above. Print the keys again with the script and register them.
+  the outcomes above. Print the keys again with the script and register them.
 
 **To take access away**, remove the subject's authorisation or the cluster's keys at the
-bundle's server. It takes effect at the next fetch, which is the next pod start, and it does not
-stop an agent that already has its files: the fetch fails, the files are kept and the agent
-starts with them. This was seen live on 2026-12-19; not starting the agent after a deliberate
-refusal (HTTP 403) is on the [roadmap](../roadmap.md). To stop the agent, delete the `Workload`, which deletes its data
-volume too (see [Deleting](#deleting)).
+bundle's server. It takes effect at the next fetch, which is the next pod start. What the pod
+does then depends on the status the server answers:
+
+- **With HTTP 403,** a restarted pod does not start the agent and waits in `Init` until the
+  server stops answering 403. The files on the volume are left as they are. Harness-proven on
+  2026-12-21, not run on a real cluster.
+- **With any other status,** an agent that already has its files is not stopped: the fetch fails,
+  the files are kept and the agent starts with them. This was seen live on 2026-12-19, after a
+  404 and, before the 403 rule existed, after a 403.
+
+Neither stops an agent that is already running: the fetch runs at pod start only, so a running
+pod goes on until it restarts. The `Workload` API has no restart and no stop control yet (both
+are on the [roadmap](../roadmap.md)); a restart needs the target cluster's kubeconfig
+(`kubectl -n hermes-dev rollout restart deployment hermes-dev`). Without that access, the only
+way to stop a running agent is to delete the `Workload`, which deletes its data volume too (see
+[Deleting](#deleting)).
 
 **Security notes for the context bundle.**
 

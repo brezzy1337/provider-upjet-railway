@@ -1301,7 +1301,8 @@ and the XR needs no selector.
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
 Deployment of `nousresearch/hermes-agent:v0.23.4` running `gateway run` with
 `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
-`HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi) and
+`HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi; the CPU limit
+alone can be raised with `resources.cpuLimit`) and
 readiness `DeriveFromCelQuery` on the Deployment's `Available` condition
 (`object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')`), a
 Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
@@ -1386,7 +1387,8 @@ the `serviceaccount` Object, which orders deletion, not creation: the ServiceAcc
 removed after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
 never the URL itself, so a failed fetch keeps the files on the volume, and lets the agent start,
 only when they came from the same URL; after a change of `url` a failed first fetch keeps
-nothing and the pod waits. What that means for a running agent (the agent is down while the pod
+nothing and the pod waits. An HTTP 403 is the exception: it is a refusal, and the agent does not
+start even on files from the same URL. What that means for a running agent (the agent is down while the pod
 waits, how long a failing start takes, what reverting `url` does) is under
 [The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
 

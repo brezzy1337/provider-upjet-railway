@@ -34,11 +34,14 @@ harness changes the mode between two runs without a restart:
                          as the script's identity file, the replacement falls
                          between its first attempt and its second, whatever
                          the timing
+    refuse LABEL         403 for the four bundle files, with an empty body:
+                         the answer of a bundle's server for an agent that
+                         has been switched off (LABEL is not used)
 
 A bundle file is BASE/<file>, <file> one of SOUL.md, soul.md,
 system_prompt.md, doctrine.md, and its body is the line "LABEL <file>".
 Without "Authorization: Bearer <token>" a bundle file answers 404, whatever
-the mode. Everything else answers 404, which is how the harness gets a bundle
+the mode (so the 403 of refuse is an answer to the right token only). Everything else answers 404, which is how the harness gets a bundle
 URL that fails: any other path, such as BASE with a suffix.
 
 Every request is one line of STATE_DIR/requests.log:
@@ -143,6 +146,8 @@ def main():
                     location = "https://127.0.0.1:" + str(port) + REDIRECT + "/" + name
                 elif kind == "drip":
                     status, drip = 200, True
+                elif kind == "refuse":
+                    status = 403
             with open(log_path, "a", encoding="utf-8") as handle:
                 handle.write("GET " + self.path + " auth=" + auth + " " + str(status) + "\n")
             self.send_response(status)

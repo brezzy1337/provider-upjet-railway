@@ -6,7 +6,12 @@
 # host is set, the Ingress. The plane has no nodes, so the Deployment never
 # gets an available replica: verify expects its Object to stay Ready=False
 # (Synced=True) and the Workload never to reach Ready here. The host is in the
-# reserved .invalid TLD, so nothing resolves it.
+# reserved .invalid TLD, so nothing resolves it. resources sets cpu and a
+# different cpuLimit: verify reads the hermes container's CPU request (cpu) and
+# limit (cpuLimit) off the Deployment and has both values written in its check
+# (section 3 of workload_probe), so change them there too. memory is left to
+# the XRD's default. probe-hermes-bundle sets no resources and is the case
+# without cpuLimit, where the limit equals cpu.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:
@@ -21,3 +26,6 @@ spec:
     secretRef:
       name: hermes-probe-env
     host: hermes.probe.invalid
+    resources:
+      cpu: 500m
+      cpuLimit: 1500m

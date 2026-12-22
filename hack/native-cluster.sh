@@ -166,9 +166,13 @@
 # Admission baseline, with no ServiceAccount token, no privilege escalation and
 # capabilities dropped to ALL plus the five the image's start-up needs,
 # publish its plain-HTTP endpoint (host set, no TLS Secret) and stay
-# Ready=False on the Deployment, since nothing schedules Pods here; what
+# Ready=False on the Deployment, since nothing schedules Pods here; its agent
+# container must request resources.cpu and be limited to resources.cpuLimit
+# when the Workload sets one, and to resources.cpu when it does not; what
 # spec.hermes.contextBundle must do is listed at workload_context_bundle_probe
-# (VERIFY_SLOW_CONTEXT_BUNDLE=1 adds its one slow run). The openclaw preset
+# (VERIFY_SLOW_CONTEXT_BUNDLE=1 adds its one slow run), the script's refusal
+# to start the agent on an HTTP 403 of the bundle's server among it. The
+# openclaw preset
 # must pass its admission cases, refuse a host or a trustedProxies list changed
 # after creation, and apply its seven objects with a host (section 3b of
 # workload_probe, whose comments own the list of cases); without a host it must
@@ -2715,8 +2719,8 @@ workload_context_identity_refused() {
 # workload_context_bundle_runs CTX PORT STUB [SLOW]: start the
 # HTTPS stub (STUB, hack/fixtures/workload/context-bundle-stub.py) on
 # 127.0.0.1:PORT and run the init container's script, CTX/context-bundle.py as
-# extracted from the rendered Deployment, sixteen times against it with the host's
-# python3 (seventeen when SLOW is 1). It asserts nothing about the runs: each
+# extracted from the rendered Deployment, eighteen times against it with the host's
+# python3 (nineteen when SLOW is 1). It asserts nothing about the runs: each
 # leaves CTX/<run>.out (stdout and stderr), CTX/<run>.rc (exit status) and
 # CTX/<run>.requests (what the stub saw during it) for the checks to read once
 # the stub is gone; CTX/url holds the bundle URL the runs used (not a secret)
@@ -2755,6 +2759,11 @@ workload_context_identity_refused() {
 #          right one in its place while it refuses the first request; empty
 #          home-p. The stub answers 200 to the right token in all of k to p, so
 #          only the script stands between a bad file and a request.
+#   run-q  the stub (mode refuse) answers 403 to the right token; home-q, a
+#          copy of home-a.after-a, so the marker records this very URL and
+#          any other failure would keep the files and exit 0
+#   run-r  the same 403; empty home-r. Neither run is tried again by the
+#          script, so both cost no pause.
 #   run-s  SLOW only: the stub sends the headers of SOUL.md and then one byte
 #          every 2 s for 45 s, past the script's 30 s deadline; empty home-s.
 #          Three attempts, so about 100 s.
@@ -2795,7 +2804,7 @@ workload_context_bundle_runs() (
 
   [ -n "${WORKLOAD_CONTEXT_PATH}" ] || fail "the bundle's path is not set (workload_context_bundle_probe derives it from the fixture's url)"
   mkdir "$ctx/stub" "$ctx/home-a" "$ctx/home-b" "$ctx/home-d" "$ctx/home-e" "$ctx/home-h" "$ctx/home-j" \
-    "$ctx/home-k" "$ctx/home-m" "$ctx/home-n" "$ctx/home-o" "$ctx/home-p" "$ctx/outside-i" "$ctx/outside-j" \
+    "$ctx/home-k" "$ctx/home-m" "$ctx/home-n" "$ctx/home-o" "$ctx/home-p" "$ctx/home-r" "$ctx/outside-i" "$ctx/outside-j" \
     || fail "could not make the stub's state directory and the script's home directories under ${ctx}"
   printf '%s' "$url" > "$ctx/url"
   # stub/identity is the file run-p reads and the stub replaces; large.token is
@@ -2884,6 +2893,13 @@ workload_context_bundle_runs() (
   # The token is replaced between two attempts, by the stub, so there is no
   # race to win: the new file is in place before the first answer is sent.
   run run-p "$ctx/home-p" "$url" "$ctx/stub/identity" "rotate bundle-two"
+  # The server's refusal: 403 to the right token, first on the files and the
+  # marker of run-a (the same URL, so only the 403 stands between this run and
+  # the kept-files exit of run-c), then on an empty home.
+  { cp -Rp "$ctx/home-a.after-a" "$ctx/home-q" && workload_context_tree "$ctx/home-q" > "$ctx/home-q.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-q (a copy of home-a after run-a): $(why)"
+  run run-q "$ctx/home-q" "$url" "$ctx/stub/token" "refuse bundle-two"
+  run run-r "$ctx/home-r" "$url" "$ctx/stub/token" "refuse bundle-two"
   if [ "$slow" = 1 ]; then
     mkdir "$ctx/home-s" || fail "could not make home-s under ${ctx}"
     run run-s "$ctx/home-s" "$url" "$ctx/stub/token" "drip bundle-one"
@@ -3165,6 +3181,37 @@ workload_context_reread() {
     "soul.md auth=ok 200" "system_prompt.md auth=ok 200" "doctrine.md auth=ok 200"
 }
 
+# workload_context_refusal CTX RUN: the server refused RUN: one request, for
+# the first file, with the right token, answered 403 and not tried again (the
+# stub would have answered 403 to every further one, and saw none: no second
+# attempt, no later file), the script's line for it, then the refusal line as
+# the last one and exit 1. The marker's two verdicts on a failed fetch are not
+# given: neither "kept" (which would be exit 0) nor "nothing to keep".
+workload_context_refusal() {
+  workload_context_exit "$1" "$2" 1 "refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are" || return 1
+  grep -qxF "context-bundle: SOUL.md: failed: HTTP 403 (attempt 1 of 3, not tried again)" "$1/$2.out" || return 1
+  ! grep -qF -e "the files already on the volume are kept" -e "first fetch failed and there is nothing to keep" "$1/$2.out" || return 1
+  workload_context_requests "$1" "$2" "SOUL.md auth=ok 403"
+}
+
+# run-q: that, on the files and the marker of a first boot from this very URL,
+# where any other failure keeps the files and exits 0 (run-c, run-l): the
+# refusal comes before the marker. Nothing on the volume changed: home-q is
+# entry for entry and hash for hash what it was (the four files and the
+# marker, modes included), still the "bundle-one" of run-a.
+workload_context_refused_kept() {
+  workload_context_refusal "$1" run-q || return 1
+  workload_context_tree_same "$1" home-q || return 1
+  workload_context_written "$1/home-q" bundle-one "$(cat "$1/url" 2>/dev/null)"
+}
+
+# run-r: the same refusal on an empty home: exit 1 with the refusal line, not
+# the first boot's "nothing to keep", and nothing written.
+workload_context_refused_first() {
+  workload_context_refusal "$1" run-r || return 1
+  workload_context_untouched "$1/home-r"
+}
+
 # run-s (VERIFY_SLOW_CONTEXT_BUNDLE=1 only): the stub answered 200 and then
 # dripped the body past the script's 30 s deadline, three times; the script
 # gave each attempt up by the clock, wrote nothing, exit 1.
@@ -3200,7 +3247,7 @@ workload_context_tokenless() {
 
 # workload_context_no_token CTX: that of every run; run-s when it was made.
 workload_context_no_token() {
-  local r runs="run-a run-b run-c run-d run-e run-f run-g run-h run-i run-j run-k run-l run-m run-n run-o run-p"
+  local r runs="run-a run-b run-c run-d run-e run-f run-g run-h run-i run-j run-k run-l run-m run-n run-o run-p run-q run-r"
   [ ! -e "$1/run-s.rc" ] || runs="$runs run-s"
   for r in $runs; do workload_context_tokenless "$1" "$r" || return 1; done
 }
@@ -3401,7 +3448,9 @@ workload_context_work_close() {
 # source, a token for the origin of the fixture's url; the init container
 # context-bundle as the Composition promises it, its environment three plain
 # values and no envFrom, and alone in mounting that volume; a hermes container
-# that knows nothing of the bundle; no Secret for a bundle token anywhere;
+# that knows nothing of the bundle and, the fixture setting no resources, has
+# its CPU limit equal to its request (no cpuLimit; section 3 of workload_probe
+# has the case with one); no Secret for a bundle token anywhere;
 # status.objects 6; and probe-hermes, which has no contextBundle, with none of
 # it. The env Secret is the one Secret left that is copied, so what protects a
 # copy is asserted on its Object: its values in that one Object's spec and in
@@ -3421,7 +3470,12 @@ workload_context_work_close() {
 # The script: taken out of the rendered Deployment (command[2], what the
 # kubelet would hand to python3 -c) and run by workload_context_bundle_runs
 # against a local stub on 127.0.0.1:VERIFY_CONTEXT_BUNDLE_PORT, then judged
-# from the files the runs left; the runs are listed there. One of them, a body
+# from the files the runs left; the runs are listed there. Two of them are the
+# server's refusal, HTTP 403 to the right token: the script must exit 1 with
+# its refusal line after one request, without a second attempt, on a volume
+# whose marker records this very URL (where a 404 keeps the files and exits 0,
+# as the wrong-token run shows) with nothing on it changed, and on an empty
+# home without the first boot's "nothing to keep" line. One of them, a body
 # that drips past the script's deadline, takes about 100 s and is made only
 # with VERIFY_SLOW_CONTEXT_BUNDLE=1 (one SKIP line otherwise). The host's
 # python3 stands in for the image's, as the current user and not as root in a
@@ -3437,7 +3491,7 @@ workload_context_bundle_probe() {
   local hb_env="${xr_hb}-env" port="${VERIFY_CONTEXT_BUNDLE_PORT}"
   local wl="$fx/workload-hermes-bundle.yaml" src="$fx/secret-hermes-env.yaml" stub="$fx/context-bundle-stub.py"
   local checker="$fx/context-identity-check.py" hb_origin
-  local ctx="" missing="" what hb_url slow="" n_runs=16
+  local ctx="" missing="" what hb_url slow="" n_runs=18
 
   # The fixture's url, the value the init container's environment is compared
   # with: a fake URL, not a secret, read here so it is written in the fixture
@@ -3589,6 +3643,12 @@ workload_context_bundle_probe() {
     wait_until 60 workload_context_deployment_is "$ns_hb" "$xr_hb" \
       '{.spec.template.spec.initContainers[0].resources.requests.cpu}|{.spec.template.spec.initContainers[0].resources.requests.memory}|{.spec.template.spec.initContainers[0].resources.limits.cpu}|{.spec.template.spec.initContainers[0].resources.limits.memory}' \
       "50m|64Mi|250m|128Mi"
+  # The other half of the cpuLimit check of section 3: this fixture sets no
+  # resources, so the limit must fall back to cpu, here the XRD's default.
+  check "the hermes container of ${xr_hb}, whose Workload sets no resources, requests 2 CPU and is limited to 2 (no resources.cpuLimit, so the limit equals resources.cpu, the XRD's default), with memory request and limit 4Gi" \
+    wait_until 60 workload_context_deployment_is "$ns_hb" "$xr_hb" \
+      '{.spec.template.spec.containers[0].resources.requests.cpu}|{.spec.template.spec.containers[0].resources.limits.cpu}|{.spec.template.spec.containers[0].resources.requests.memory}|{.spec.template.spec.containers[0].resources.limits.memory}' \
+      "2|2|4Gi|4Gi"
   check "the hermes container of ${xr_hb} takes its environment from Secret ${hb_env} alone (envFrom) and nothing in it mentions context-identity, /var/run/secrets or a HERMES_CONTEXT_BUNDLE variable (the token reaches the init container only)" \
     wait_until 60 workload_context_agent_clean "$ns_hb" "$xr_hb" "$hb_env"
   check "Workload ${xr_hb} status reports objects 6 (the five of the preset without a host, plus the ServiceAccount) and targetNamespace ${ns_hb}" \
@@ -3599,7 +3659,7 @@ workload_context_bundle_probe() {
     workload_context_absent "$ns" "$xr_h" "$ns_h"
 
   # The identity and the script itself.
-  what="a token minted on the plane for ServiceAccount ${xr_hb} checked against the plane's public keys (hack/cluster-identity-keys.sh), and the context-bundle init container's script run with the host's python3 against a local HTTPS stub on 127.0.0.1:${port}: its FILES list, a first fetch that writes the four files and the marker, a 404 on a first boot, a wrong token over kept files, a 302 that is not followed, an http:// URL refused before any request, a changed URL over files that are not kept, a second fetch that replaces the files, three symbolic links that take no write outside the home, five identity files it does not send, a token replaced between two attempts, and no token value in any output"
+  what="a token minted on the plane for ServiceAccount ${xr_hb} checked against the plane's public keys (hack/cluster-identity-keys.sh), and the context-bundle init container's script run with the host's python3 against a local HTTPS stub on 127.0.0.1:${port}: its FILES list, a first fetch that writes the four files and the marker, a 404 on a first boot, a wrong token over kept files, a 302 that is not followed, an http:// URL refused before any request, a changed URL over files that are not kept, a second fetch that replaces the files, three symbolic links that take no write outside the home, five identity files it does not send, a token replaced between two attempts, a 403 that stops the start over kept files and on a first boot, and no token value in any output"
   command -v python3 >/dev/null 2>&1 || missing="python3 is"
   if ! command -v openssl >/dev/null 2>&1; then
     if [ -n "$missing" ]; then missing="python3 and openssl are"; else missing="openssl is"; fi
@@ -3655,7 +3715,7 @@ workload_context_bundle_probe() {
   check "the context-bundle script's FILES tuple names exactly SOUL.md, soul.md, system_prompt.md and doctrine.md, in that order (the harness's own list of the four files, so the two cannot drift)" \
     workload_context_files_listed "$ctx/context-bundle.py"
   # The deadline run costs three attempts of 30 s, so it is opt-in.
-  if [ "${VERIFY_SLOW_CONTEXT_BUNDLE:-}" = "1" ]; then slow=1; n_runs=17; fi
+  if [ "${VERIFY_SLOW_CONTEXT_BUNDLE:-}" = "1" ]; then slow=1; n_runs=19; fi
   check "a local HTTPS stub of the bundle starts on 127.0.0.1:${port} (hack/fixtures/workload/context-bundle-stub.py, a self-signed certificate for IP 127.0.0.1 made with openssl), the extracted script is run against it ${n_runs} times with the host's python3, and the stub is alive until the last run" \
     workload_context_bundle_runs "$ctx" "$port" "$stub" "$slow"
   if [ "${_check_ok}" != 1 ]; then
@@ -3719,6 +3779,14 @@ workload_context_bundle_probe() {
   check "context-bundle script, the identity file replaced between two attempts (the stub refuses the first token and puts the right one in the file before it answers): the second attempt at SOUL.md carries the new token and succeeds, exit 0 and 'fetched and wrote 4 files'; the file is read again for every attempt" \
     workload_context_reread "$ctx"
   [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-p
+  # The off switch: 403 is the server's refusal, not an outage, so the marker
+  # that keeps the files after any other failure does not let the agent start.
+  check "context-bundle script, the server answers 403 (the stub's mode refuse, the right token) on the home of a first boot from the same URL: exit 1 and 'refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are', though the marker records this URL (a 404 there keeps the files and exits 0); SOUL.md, the three context files and the marker are unchanged, and the stub saw exactly one request, SOUL.md answered 403 (no second attempt, no later file)" \
+    workload_context_refused_kept "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-q
+  check "context-bundle script, the server answers 403 on an empty home: exit 1 and 'refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are', not 'first fetch failed and there is nothing to keep'; nothing written, one request for SOUL.md and no second attempt" \
+    workload_context_refused_first "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_context_show "$ctx" run-r
   if [ "$slow" = 1 ]; then
     check "context-bundle script, a body that drips past the 30 s deadline (the stub answers 200 and then sends one byte every 2 s) on an empty home: 'SOUL.md: failed: deadline (3 attempts)', exit 1 and 'first fetch failed and there is nothing to keep', nothing written, three requests for SOUL.md" \
       workload_context_deadline "$ctx"
@@ -3746,7 +3814,10 @@ workload_context_bundle_probe() {
 # pinned image, label its namespace for PSA baseline, run the Deployment
 # without a ServiceAccount token, with allowPrivilegeEscalation=false and with
 # capabilities drop ALL plus the five the image's start-up needs, copy
-# the env Secret (compared by keys), stay Ready=False on the Deployment (no
+# the env Secret (compared by keys), give the agent container the fixture's
+# resources.cpu as its CPU request and its resources.cpuLimit as its CPU limit
+# (section 3a has the Workload without one, where the limit equals cpu), stay
+# Ready=False on the Deployment (no
 # nodes) and publish the plain-HTTP endpoint (host set, no TLS Secret); what
 # spec.hermes.contextBundle must do (section 3a) is listed at
 # workload_context_bundle_probe; the openclaw preset (sections 3b and 3c) must
@@ -3962,6 +4033,14 @@ workload_probe() {
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
       -o jsonpath="{range .spec.template.spec.containers[?(@.name==\"hermes\")]}{.securityContext.capabilities.drop[*]}|{.securityContext.capabilities.add[*]}{end}" 2>/dev/null)" = "ALL|CHOWN SETUID SETGID DAC_OVERRIDE FOWNER" ]' \
     _ "$BIN/kubectl" "$KC" "$ns_h" "$xr_h"
+  # The fixture sets resources.cpu and a different resources.cpuLimit: the
+  # request must be the first and the limit the second (memory is the XRD's
+  # default, request and limit alike). Section 3a reads the same four fields
+  # of probe-hermes-bundle, which sets neither: there the limit equals cpu.
+  check "Hermes container of ${xr_h} requests 500m CPU (the fixture's resources.cpu) and is limited to 1500m (its resources.cpuLimit), with memory request and limit 4Gi (the default)" \
+    wait_until 60 workload_resource_jsonpath_is deployment "$ns_h" "$xr_h" \
+      '{.spec.template.spec.containers[0].resources.requests.cpu}|{.spec.template.spec.containers[0].resources.limits.cpu}|{.spec.template.spec.containers[0].resources.requests.memory}|{.spec.template.spec.containers[0].resources.limits.memory}' \
+      "500m|1500m|4Gi|4Gi"
   # Keys only: a go-template over .data prints the (sorted) key names of each
   # Secret and the two lists must be equal and non-empty. No value is read.
   check "Secret ${env_secret} was copied into ${ns_h} as ${xr_h}-env by provider-kubernetes references (keys match, values never printed)" \
