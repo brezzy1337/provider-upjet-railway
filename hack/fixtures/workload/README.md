@@ -457,7 +457,8 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    documented fake tokens and an unwrapped plane; those figures say nothing about the lines that
    changed. The two 403 lines (21 and 22) and the two lines on the `hermes` container's
    `resources` (one in step 3, one in the rendering above) were added on 2026-12-21 and are in
-   none of these runs; no `verify` with them is recorded here yet.
+   none of these runs; with them a `verify` passed on 2026-12-21 with 461 PASS, 0 FAIL, 7 SKIP
+   (the opt-in was not set), with the documented fake tokens.
 4. **openclaw preset.** 37 check lines (29 for `probe-openclaw`, 8 for `probe-openclaw-min`).
    Admission first, seven server-side dry runs of
    `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
