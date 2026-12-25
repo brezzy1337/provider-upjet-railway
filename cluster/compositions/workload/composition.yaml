@@ -278,6 +278,9 @@ spec:
           {{- $ingressClass := dig "ingressClassName" "nginx" $hm }}
           {{- $res := dig "resources" (dict) $hm }}
           {{- $cpu := dig "cpu" "2" $res }}
+          {{- /* The CPU limit of the agent container: cpuLimit when it is set
+                 and not empty, else the request ($cpu). */}}
+          {{- $cpuLimit := dig "cpuLimit" "" $res | default $cpu }}
           {{- $memory := dig "memory" "4Gi" $res }}
           {{- $secretSource := $hm.secretRef.name }}
           {{- $envSecret := printf "%s-env" $name }}
@@ -503,7 +506,11 @@ spec:
                       # The context bundle: before the agent starts, fetch its
                       # identity files over HTTPS and put them on the data
                       # volume. Same image as the agent (no second pin), with
-                      # python3 in place of the image's entrypoint.
+                      # python3 in place of the image's entrypoint. It is
+                      # started with -I (isolated mode): no PYTHON* variable
+                      # and no directory of the user or the working directory
+                      # can add code to it, and the script imports the
+                      # standard library only.
                       #
                       # It authenticates with the token of the volume
                       # context-identity (described there). Only this container
@@ -541,6 +548,30 @@ spec:
                       # both of those cases the container exits 1, deleting
                       # nothing, and the kubelet restarts it.
                       #
+                      # One failure is not left to the marker: HTTP 403. The
+                      # bundle's server answers 403 when the agent has been
+                      # switched off, which is a refusal and not an outage, so
+                      # the container exits 1 even when the marker records the
+                      # digest of the current URL, and the agent does not
+                      # start. The files and the marker on the volume are
+                      # neither deleted nor changed, and a 403 is not tried
+                      # again within the run. Every other failure (404, 429,
+                      # 5xx, a timeout, a URL error, a body over 1 MiB) goes
+                      # by the marker as described above.
+                      #
+                      # The refusal is remembered for the life of the pod: on a
+                      # 403 the script leaves an empty file in the volume
+                      # context-state (an emptyDir, described there; its path
+                      # is in HERMES_CONTEXT_BUNDLE_STATE_DIR). The kubelet
+                      # restarts the container in the same pod, and while that
+                      # file is there a try that fails for any other reason
+                      # exits 1 as well, without looking at the marker, so an
+                      # outage after a refusal does not start the agent on the
+                      # kept files. A fetch that answers 200 for all four
+                      # files removes the file; so does a new pod. If the file
+                      # cannot be written the container still exits 1, and
+                      # says that the refusal was not recorded.
+                      #
                       # Time: every socket operation has a 10 s timeout
                       # (TIMEOUT in the script) and every attempt a 30 s
                       # deadline by the clock (DEADLINE). The deadline bounds
@@ -551,10 +582,11 @@ spec:
                       # they are bounded per socket operation by TIMEOUT. A
                       # failing start stops at the first file that fails, after
                       # its three attempts 2 s apart (at once when the identity
-                      # token cannot be read): with a slow body about a minute
-                      # and a half, two minutes at the outside (3 x 30 to 40 s
-                      # plus 4 s), before the container exits; the kubelet's
-                      # restart back-off comes on top of that.
+                      # token cannot be read or the answer is HTTP 403): with a
+                      # slow body about a minute and a half, two minutes at the
+                      # outside (3 x 30 to 40 s plus 4 s), before the container
+                      # exits; the kubelet's restart back-off comes on top of
+                      # that.
                       #
                       # The files are fetched at pod start only: a changed
                       # bundle arrives at the next restart of the pod. Stock
@@ -564,7 +596,12 @@ spec:
                       - name: context-bundle
                         image: {{ $image | quote }}
                         command:
-                        - python3
+                        # By its full path, a directory of the image that
+                        # the agent cannot write: a bare name is looked up
+                        # on PATH, which in this image also lists a
+                        # directory of the agent's volume.
+                        - /usr/bin/python3
+                        - -I
                         - -c
                         - |
                           import datetime
@@ -589,6 +626,15 @@ spec:
                           ATTEMPTS = 3
                           PAUSE = 2
                           OWNER = 10000
+                          REFUSED_OUTCOME = "HTTP 403"
+                          REFUSED_FLAG = "refused-by-server"
+
+                          # Set by fetch() when the server answers HTTP 403 for a file.
+                          # A list, so that fetch() changes it without a global
+                          # statement; main() reads it before the marker decides.
+                          # It lives as long as this process; REFUSED_FLAG is the
+                          # file that carries the refusal to the next try in the pod.
+                          refused_by_server = []
 
 
                           def log(message):
@@ -675,6 +721,9 @@ spec:
                               # usable token nothing is sent and the file has failed; it
                               # is not tried again, since the kubelet replaces the token
                               # in one step and never leaves the file missing meanwhile.
+                              # HTTP 403 is not tried again either: it is the server's
+                              # refusal (the agent is switched off), not an outage, and
+                              # it is remembered for main().
                               outcome = "not tried"
                               for attempt in range(1, ATTEMPTS + 1):
                                   token = read_token(identity)
@@ -685,6 +734,10 @@ spec:
                                   if body is not None:
                                       log(name + ": " + outcome + ", " + str(len(body)) + " bytes (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ")")
                                       return body
+                                  if outcome == REFUSED_OUTCOME:
+                                      refused_by_server.append(name)
+                                      log(name + ": failed: " + outcome + " (attempt " + str(attempt) + " of " + str(ATTEMPTS) + ", not tried again)")
+                                      return None
                                   if attempt < ATTEMPTS:
                                       time.sleep(PAUSE)
                               log(name + ": failed: " + outcome + " (" + str(ATTEMPTS) + " attempts)")
@@ -841,6 +894,48 @@ spec:
                                   raise
 
 
+                          def refused_flag():
+                              # Path of the file that remembers an HTTP 403 for the life
+                              # of the pod, or "" when there is nowhere to keep it:
+                              # HERMES_CONTEXT_BUNDLE_STATE_DIR is unset or empty, or is
+                              # not a directory (a run outside a pod). The directory is
+                              # the pod's own, not the data volume: the kubelet keeps it
+                              # across restarts of this container and removes it with
+                              # the pod, and the agent container does not mount it.
+                              state = os.environ.get("HERMES_CONTEXT_BUNDLE_STATE_DIR", "").strip()
+                              if not state or not os.path.isdir(state):
+                                  return ""
+                              return os.path.join(state, REFUSED_FLAG)
+
+
+                          def remember_refusal():
+                              # False only when there is a state directory and the flag
+                              # could not be put there. The file is empty: it records
+                              # neither the URL nor the answer.
+                              path = refused_flag()
+                              if not path or os.path.lexists(path):
+                                  return True
+                              try:
+                                  os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+                              except OSError:
+                                  return False
+                              return True
+
+
+                          def forget_refusal():
+                              # After a fetch that answered 200 for every file. False
+                              # only when a flag is there and could not be removed; a
+                              # later failed try in this pod then still counts as refused.
+                              path = refused_flag()
+                              if not path or not os.path.lexists(path):
+                                  return True
+                              try:
+                                  os.unlink(path)
+                              except OSError:
+                                  return False
+                              return True
+
+
                           def main():
                               home = os.environ.get("HERMES_HOME", "").strip()
                               if not home:
@@ -852,6 +947,11 @@ spec:
                               try:
                                   bodies = download()
                                   if bodies is not None:
+                                      # The server answered 200 for all four files, so
+                                      # a refusal remembered from an earlier try in this
+                                      # pod is over, whatever becomes of the write.
+                                      if not forget_refusal():
+                                          log("the record of an earlier refusal could not be removed")
                                       reason = refusal(home)
                                       if reason:
                                           log("refused to write: " + reason)
@@ -863,11 +963,31 @@ spec:
                               if done:
                                   log("fetched and wrote " + str(len(FILES)) + " files")
                                   return 0
-                              # The marker decides. Files are kept only when it records
-                              # the digest of the current URL: after a change of the URL
-                              # the files on the volume belong to another bundle, and
-                              # starting the agent on them would be silent. Nothing is
-                              # deleted either way.
+                              # A refusal comes before the marker: HTTP 403 says the
+                              # agent has been switched off, so it must not start on
+                              # the files of an earlier fetch, whatever the marker
+                              # records. Nothing on the volume is deleted or changed.
+                              if refused_by_server:
+                                  recorded = remember_refusal()
+                                  log("refused by the server (HTTP 403); the agent is not started and the files on the volume are left as they are")
+                                  if not recorded:
+                                      log("the refusal could not be recorded for later tries in this pod")
+                                  return 1
+                              # A refusal outlives the process that met it: the kubelet
+                              # restarts this container in the same pod, and a later try
+                              # that fails for another reason (a 5xx, a timeout, a token
+                              # that cannot be read) must not start the agent on the
+                              # kept files. Only a fetch that succeeds, or a new pod,
+                              # ends it. This too comes before the marker.
+                              flag = refused_flag()
+                              if flag and os.path.lexists(flag):
+                                  log("refused earlier in this pod (HTTP 403) and this fetch failed; the agent is not started and the files on the volume are left as they are")
+                                  return 1
+                              # For every other failure the marker decides. Files are kept
+                              # only when it records the digest of the current URL: after
+                              # a change of the URL the files on the volume belong to
+                              # another bundle, and starting the agent on them would be
+                              # silent. Nothing is deleted either way.
                               if not os.path.lexists(target(home, MARKER)):
                                   log("first fetch failed and there is nothing to keep")
                                   return 1
@@ -886,6 +1006,8 @@ spec:
                           value: {{ $ctxURL | quote }}
                         - name: HERMES_CONTEXT_BUNDLE_IDENTITY_FILE
                           value: /var/run/secrets/context-bundle/token
+                        - name: HERMES_CONTEXT_BUNDLE_STATE_DIR
+                          value: /var/run/context-bundle-state
                         securityContext:
                           allowPrivilegeEscalation: false
                           capabilities:
@@ -909,6 +1031,8 @@ spec:
                         - name: context-identity
                           mountPath: /var/run/secrets/context-bundle
                           readOnly: true
+                        - name: context-state
+                          mountPath: /var/run/context-bundle-state
                       {{- end }}
                       containers:
                       - name: hermes
@@ -955,7 +1079,7 @@ spec:
                             cpu: {{ $cpu | quote }}
                             memory: {{ $memory | quote }}
                           limits:
-                            cpu: {{ $cpu | quote }}
+                            cpu: {{ $cpuLimit | quote }}
                             memory: {{ $memory | quote }}
                         volumeMounts:
                         - name: data
@@ -987,6 +1111,15 @@ spec:
                               path: token
                               audience: {{ $ctxAudience | quote }}
                               expirationSeconds: 600
+                      # Where the init container remembers an HTTP 403 (an empty
+                      # file, refused-by-server). An emptyDir belongs to the
+                      # pod: it outlives a restart of the init container and
+                      # goes with the pod, so a refusal holds until a fetch
+                      # succeeds or the pod is replaced. Only the init
+                      # container mounts it, so the agent cannot remove the
+                      # file, and nothing of it is on the data volume.
+                      - name: context-state
+                        emptyDir: {}
                       {{- end }}
             readiness:
               policy: DeriveFromCelQuery
@@ -1092,9 +1225,9 @@ spec:
           {{- $host := dig "host" "" $oc }}
           {{- $tls := dig "tlsSecretName" "" $oc }}
           {{- $ingressClass := dig "ingressClassName" "nginx" $oc }}
-          {{- /* A value set in spec.openclaw.resources is both request and limit,
-                 as in hermes; an unset one takes OpenClaw's own request and
-                 limit, which differ. */}}
+          {{- /* A value set in spec.openclaw.resources is both request and limit;
+                 an unset one takes OpenClaw's own request and limit, which
+                 differ. */}}
           {{- $res := dig "resources" (dict) $oc }}
           {{- $cpu := dig "cpu" "" $res }}
           {{- $memory := dig "memory" "" $res }}

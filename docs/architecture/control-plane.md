@@ -1301,8 +1301,9 @@ and the XR needs no selector.
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
 Deployment of `nousresearch/hermes-agent:v0.23.4` running `gateway run` with
 `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642` and
-`HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi) and
-readiness `DeriveFromCelQuery` on the Deployment's `Available` condition
+`HERMES_HOME=/opt/data`, a TCP readiness probe on 8642, requests equal to limits (2 CPU, 4Gi; the
+CPU limit alone can be raised with `resources.cpuLimit`) and readiness `DeriveFromCelQuery` on
+the Deployment's `Available` condition
 (`object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')`), a
 Service on 8642 and, when `host` is set, an Ingress, with `spec.tls` only when
 `spec.hermes.tlsSecretName` is set. `status.endpoint` is `https://<host>` with a TLS Secret,
@@ -1386,9 +1387,14 @@ the `serviceaccount` Object, which orders deletion, not creation: the ServiceAcc
 removed after the Deployment. A successful fetch records the SHA-256 of the bundle URL in its marker,
 never the URL itself, so a failed fetch keeps the files on the volume, and lets the agent start,
 only when they came from the same URL; after a change of `url` a failed first fetch keeps
-nothing and the pod waits. What that means for a running agent (the agent is down while the pod
-waits, how long a failing start takes, what reverting `url` does) is under
-[The context bundle](../platform/workload.md#the-context-bundle) on the Workload page.
+nothing and the pod waits. An HTTP 403 is the exception: it is a refusal, and the agent does not
+start even on files from the same URL. The refusal is remembered for the life of the pod, in an
+`emptyDir` that only the init container mounts, so a later failure of another kind in the same
+pod does not start the agent either; a new pod remembers nothing, and after a refusal an outage
+keeps the agent down until a fetch succeeds or the pod is replaced. What that means for a running
+agent (the agent is down while the pod waits, how long a failing start takes, what reverting
+`url` does) is under [The context bundle](../platform/workload.md#the-context-bundle) on the
+Workload page.
 
 The fetch rules, the timeouts and the init container's rights in full are in the same section of
 the Composition README. The harness checks are under check 3, "With a context bundle", of

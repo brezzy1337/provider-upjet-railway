@@ -320,13 +320,19 @@ spec:
                     maxLength: 63
                   resources:
                     type: object
-                    description: CPU and memory of the agent container, used as both requests and limits.
+                    description: >-
+                      CPU and memory of the agent container. memory is used as both request and
+                      limit. The CPU request is cpu; the CPU limit is cpuLimit when it is set,
+                      else cpu.
                     default: {}
                     properties:
                       cpu:
                         type: string
-                        description: CPU quantity.
+                        description: CPU quantity, the request of the agent container.
                         default: "2"
+                      cpuLimit:
+                        type: string
+                        description: CPU limit of the agent container. Unset (or empty), the limit equals cpu.
                       memory:
                         type: string
                         description: Memory quantity.
@@ -456,9 +462,9 @@ spec:
                     type: object
                     description: >-
                       CPU and memory of the gateway container. A value set here is used as both
-                      request and limit, as in the hermes preset. Neither field has a default in
-                      the schema: for an unset field the Composition takes OpenClaw's own values, a
-                      request of 250m CPU and 512Mi memory under a limit of 1 CPU and 2Gi memory.
+                      request and limit. Neither field has a default in the schema: for an unset
+                      field the Composition takes OpenClaw's own values, a request of 250m CPU and
+                      512Mi memory under a limit of 1 CPU and 2Gi memory.
                     properties:
                       cpu:
                         type: string

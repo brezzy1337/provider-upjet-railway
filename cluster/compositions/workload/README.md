@@ -48,7 +48,8 @@ verify` applies the same directory.
 | `host`                         | string  | no       | unset                                | Ingress host. No Ingress is rendered when unset. With `host` and no `tlsSecretName` the Ingress serves plain HTTP and the bearer token travels in clear. A DNS-1123 subdomain of at most 253 characters (a bare host name: no scheme, user info, port, path or query), because the endpoint URL is built from it. |
 | `ingressClassName`             | string  | no       | `nginx`                              | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                                         |
 | `tlsSecretName`                | string  | no       | unset                                | Name of a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand by the user or by cert-manager (the Composition never sees it). With `host`, the Ingress gets `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]` and `status.endpoint` is `https://<host>`. Ignored without `host`. DNS-1123 label. |
-| `resources.cpu`                | string  | no       | `"2"`                                | CPU, as both request and limit. The default does not schedule on one `s-1vcpu-2gb` node (see [What the live run showed](#what-the-live-run-showed)).                                                                       |
+| `resources.cpu`                | string  | no       | `"2"`                                | CPU request of the `hermes` container, and its CPU limit too unless `resources.cpuLimit` is set. The default does not schedule on one `s-1vcpu-2gb` node (see [What the live run showed](#what-the-live-run-showed)).     |
+| `resources.cpuLimit`           | string  | no       | unset                                | CPU limit of the `hermes` container. Unset or empty, the limit equals `resources.cpu`. The schema has no default for it. A value below `resources.cpu` is not refused by the plane; the target cluster is expected to refuse the Deployment then (not run). Harness-proven for the unset case and for a value above `resources.cpu` only. |
 | `resources.memory`             | string  | no       | `4Gi`                                | Memory, as both request and limit. Same remark.                                                                                                                                                                           |
 
 `spec.openclaw` (there is no `replicas` field: the Deployment always has one replica):
@@ -63,7 +64,7 @@ verify` applies the same directory.
 | `ingressClassName` | string | no       | `nginx`                                      | `ingressClassName` of the Ingress (only used when `host` is set).                                                                                                                                       |
 | `tlsSecretName`    | string | with `host` | unset                                     | As `hermes.tlsSecretName`: a `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand. Required when `host` is set (a CEL rule); the Ingress gets `spec.tls` and `status.endpoint` is `https://<host>`. Allowed and ignored without `host`. DNS-1123 label. |
 | `trustedProxies`   | array of strings | with `host` | unset                           | The address ranges that hold the ingress controller's pods, written to `gateway.trustedProxies` in `openclaw.json`. 1 to 8 entries of at most 49 characters, no duplicates. Each is shaped like an IPv4 or IPv6 address or CIDR range; the pattern is a shape check, not an address check. Catch-all ranges are refused (an IPv4 prefix shorter than /8, an IPv6 prefix shorter than /16, so `0.0.0.0/0` and `::/0`). List a range that stays valid when the ingress controller's pods are replaced, not a single pod address. Required when `host` is set (a CEL rule) and fixed at creation, like `host`: a stale list is repaired only by recreating the `Workload`, which deletes the volume claim. Allowed and ignored without `host`. The cluster's pod range works (on DigitalOcean, the cluster subnet) but trusts every pod in the cluster; a range that holds only the ingress controller is better where the cluster has one (see [The openclaw preset](#the-openclaw-preset)). |
-| `resources.cpu`    | string | no       | unset: request `250m`, limit `1`             | CPU of the `gateway` container. A value set here is both request and limit, as in `hermes`. Unset, the Composition takes OpenClaw's own request and limit. The schema has no default for it.              |
+| `resources.cpu`    | string | no       | unset: request `250m`, limit `1`             | CPU of the `gateway` container. A value set here is both request and limit (`hermes` differs: it has a separate `resources.cpuLimit`). Unset, the Composition takes OpenClaw's own request and limit. The schema has no default for it. |
 | `resources.memory` | string | no       | unset: request `512Mi`, limit `2Gi`          | Memory of the `gateway` container. Same rule. The node needs about 3 GiB allocatable (see "Sizing" in [The openclaw preset](#the-openclaw-preset)).                                                      |
 
 `spec.helm`:
@@ -300,9 +301,20 @@ HTTPS stub). The pod identity replaced the static token on 2026-12-17.
   init container fetched the four files with HTTP 200 on the first attempt and the Workload
   became Ready. With the agent then refused by the server (404, later 403), a restarted pod
   kept the files of the earlier fetch and started, and the Workload stayed Ready
-  ([2026-12-19 report](../../../docs/reports/2026-12-19.md)).
+  ([2026-12-19 report](../../../docs/reports/2026-12-19.md)). That was before the 403 rule below
+  existed: a 403 then kept the files like any other failure.
+- **On the harness on 2026-12-21, with the 403 rule and `resources.cpuLimit`:** 461 PASS, 0 FAIL,
+  7 SKIP. An HTTP 403 now stops the init container with exit 1 even when the marker matches (see
+  "The failure rule" below). Neither has been run on a real cluster.
+- **On the harness on 2026-12-23, with the remembered refusal** (the script on the host, with a
+  state directory set): a 403 creates the flag file and leaves the home directory unchanged; the
+  next run, answered 404, exits 1 with the "refused earlier" line and does not start on the kept
+  files; the run after that, answered 200, exits 0 and the flag is gone. A 403 on a later file
+  only (`system_prompt.md`) exits 1 with nothing written.
 - **Not run:** the init container in a pod on the harness; whether Hermes reads the files; a
-  change of `url` in a pod.
+  change of `url` in a pod; a 403 after a failed attempt at the same file; a state directory that
+  cannot be written; a remembered refusal followed by a 5xx, a timeout or an unreadable token;
+  what the kubelet does with the `emptyDir`; a `cpuLimit` below `cpu`; an empty `cpuLimit`.
 
 **The URL.** `contextBundle.url` is the bundle's base URL, a plain field, checked at admission.
 It is not a secret and must not carry one: it is readable in the `Workload` and in the pod
@@ -390,20 +402,39 @@ gone.
   10 minutes later. It is for the bundle's server only as far as servers check the audience: one
   that trusts the cluster's keys and skips that check accepts it too.
 - **A key rotation of the cluster** makes fetches fail until the server has the new key. Files
-  already fetched from the same `url` are kept meanwhile; a first boot waits.
+  already fetched from the same `url` are kept meanwhile, unless the server answers 403 for the
+  unknown key (which status it answers is up to the server); a first boot waits.
 - **Revocation is done at the server**, by no longer authorising the subject or by removing the
-  cluster's key. It takes effect at the next fetch, that is at the next pod start, and does not
-  stop an agent that already has files from the same URL: the fetch fails, the marker matches, and
-  the agent starts on the files kept.
+  cluster's key. It takes effect at the next fetch, that is at the next pod start, and what
+  follows depends on the status the server answers. With HTTP 403 the init container exits 1 and
+  the agent does not start, whatever the marker records (harness-proven on 2026-12-21, not run on
+  a real cluster), and the refusal is remembered for the life of the pod (see "The failure rule"
+  below). With any other status it does not stop an agent that already has files from the same
+  URL: the fetch fails, the marker matches, and the agent starts on the files kept. So revoking
+  access must answer 403: a 401, a 404 or a redirect keeps the files and starts the agent.
+  Neither stops a pod that is already running: the fetch runs at pod start only, and the
+  `Workload` API has no dedicated restart or stop control. A change to the pod template
+  (`resources`, `image`, `contextBundle.url`) replaces the pod, which runs the fetch again
+  (expected Deployment behaviour, not run).
+- **Any HTTP 403 on a bundle file counts as a refusal, whoever produced it.** The script cannot
+  tell the server's 403 from one that a proxy, a firewall rule or a storage backend in front of
+  it answers. The server and everything in front of it must answer 403 only for a deliberate
+  refusal.
 
-**The init container.** Same image as the agent, so there is no second pin; `command: [python3,
--c, <script>]` replaces the image's entrypoint, and the script uses the Python standard library
-only. Three environment variables and no `envFrom`: `HERMES_HOME=/opt/data`,
-`HERMES_CONTEXT_BUNDLE_URL` with the value of `contextBundle.url`, and
-`HERMES_CONTEXT_BUNDLE_IDENTITY_FILE=/var/run/secrets/context-bundle/token`, the token's path. The
-data volume is at `/opt/data` and `context-identity`, read-only, at
-`/var/run/secrets/context-bundle`; requests are 50m CPU and 64Mi memory under limits of 250m and
-128Mi. The token is read from the file: it is not in an environment variable, in the container's
+**The init container.** Same image as the agent, so there is no second pin; `command:
+[/usr/bin/python3, -I, -c, <script>]` replaces the image's entrypoint, and the script uses the
+Python standard library only. The interpreter is named by its full path because a bare name is
+looked up on `PATH`, which in this image also lists a directory of the agent's volume. `-I` is Python's isolated mode: no `PYTHON*` variable and no directory of the user
+or the working directory can add code to the script. Four environment variables and no `envFrom`:
+`HERMES_HOME=/opt/data`, `HERMES_CONTEXT_BUNDLE_URL` with the value of `contextBundle.url`,
+`HERMES_CONTEXT_BUNDLE_IDENTITY_FILE=/var/run/secrets/context-bundle/token`, the token's path,
+and `HERMES_CONTEXT_BUNDLE_STATE_DIR=/var/run/context-bundle-state`. The data volume is at
+`/opt/data`, `context-identity`, read-only, at `/var/run/secrets/context-bundle`, and
+`context-state` at `/var/run/context-bundle-state`. `context-state` is an `emptyDir` that only
+the init container mounts: it is where a refusal is remembered (see "The failure rule" below),
+it outlives a restart of the init container and goes with the pod, and nothing of it is on the
+data volume. Requests are 50m CPU and 64Mi memory under limits of 250m and 128Mi. The token is
+read from the file: it is not in an environment variable, in the container's
 arguments or in the rendered manifest, and the script logs neither the token, the URL nor any file
 content (errors are logged by class name or HTTP status only). A token that cannot be read, is
 empty, is over 16 KiB or holds a character outside `A-Za-z0-9._-` is not sent: the script prints
@@ -416,7 +447,7 @@ the `RuntimeDefault` seccomp profile and `ALL` capabilities dropped but two: `DA
 10000) after the first boot, so root needs `DAC_OVERRIDE` to write into a used one; `CHOWN` gives
 the files to 10000:10000, which the image's entrypoint does not do for `SOUL.md` or `context/`.
 Both are allowed by Pod Security `baseline`. An image set through `spec.hermes.image` must have
-`python3` and start as root for this to work.
+`/usr/bin/python3` and start as root for this to work.
 
 **What it fetches.** `GET <url>/<file>` with `Authorization: Bearer <token>` for `SOUL.md`,
 `soul.md`, `system_prompt.md` and `doctrine.md`. Per file: up to 3 attempts 2 seconds apart; a
@@ -428,10 +459,12 @@ past about 40 seconds; an attempt past the deadline fails with the reason `deadl
 failure line (`<file>: failed: deadline (3 attempts)`) and counts as one of the three. The deadline
 bounds the body only: connecting, TLS and the response headers are bounded by the 10 second
 socket timeout on each operation, not by the deadline, which is first noticed at the first read
-of the body. Once a file has failed, the remaining ones are not requested, so a failing start
-costs one file's three attempts: with a slow body about a minute and a half, two minutes at the
-outside (3 times 30 to 40 seconds, plus 2 pauses of 2 seconds), before the container exits. The
-kubelet's restart back-off comes on top of that. `SOUL.md` goes to
+of the body. An HTTP 403 is the one status that is not tried again: the file fails at that
+attempt (see "The failure rule" below). Once a file has failed, the remaining ones are not
+requested, so a failing start costs at most one file's three attempts: with a slow body about a
+minute and a half, two minutes at the outside (3 times 30 to 40 seconds, plus 2 pauses of
+2 seconds), before the container exits. The kubelet's restart back-off comes on top of that.
+`SOUL.md` goes to
 `/opt/data/SOUL.md`, the other three to `/opt/data/context/`. `SOUL.md` and `soul.md` are two
 different files of the bundle by design: both names are served by the bundle, and they are
 written to different directories (`/opt/data/SOUL.md` and `/opt/data/context/soul.md`). Stock
@@ -452,7 +485,43 @@ value first. A failed write can leave a mixed set: the four renames and the mark
 separate steps, so a write that fails midway (a full volume) leaves the files renamed so far beside
 the older ones; the marker is renamed last, so it still describes the earlier fetch.
 
-Then the marker decides, and nothing is deleted in any case:
+One failure is decided before the marker: **HTTP 403**. The bundle's server answers 403 when it
+refuses the agent on purpose (the agent was switched off there), which is a refusal and not an
+outage. The script stops at the first 403 without a further attempt, prints `context-bundle:
+<file>: failed: HTTP 403 (attempt <n> of 3, not tried again)` (`<n>` is normally 1) and then
+`context-bundle: refused by the server (HTTP 403); the agent is not started and the files on the
+volume are left as they are`, and exits 1, even when the marker records the digest of the current
+URL. The files and the marker are neither deleted nor changed. The kubelet restarts the init
+container, which asks again, so the pod waits in `Init` and the agent starts once a fetch
+succeeds. A pod that is already running is not affected until it restarts. Harness-proven on
+2026-12-21, not run on a real cluster; on 2026-12-19, before this rule, a 403 seen live kept the
+files and the agent started.
+
+**The refusal is remembered for the life of the pod.** On a 403 the script also leaves an empty
+file, `refused-by-server`, in the directory `HERMES_CONTEXT_BUNDLE_STATE_DIR` names, the volume
+`context-state`. The file records neither the URL nor the answer. The kubelet restarts the init
+container in the same pod, and while the file is there a try that fails for any other reason
+exits 1 as well, before the marker is looked at. It prints `context-bundle: refused earlier in
+this pod (HTTP 403) and this fetch failed; the agent is not started and the files on the volume
+are left as they are`. So a non-403 failure in the same pod does not start the agent on the kept
+files. A fetch that answers 200 for all four files removes the file, whatever becomes of the
+write. If the file cannot be written, the script still exits 1 for that run and prints
+`context-bundle: the refusal could not be recorded for later tries in this pod`; a later failure
+then goes by the marker (not run). It has two limits:
+
+- **It lasts only as long as the pod.** A new pod has an empty `context-state`. After a rollout,
+  an eviction or a change of the pod template, a failure other than a 403 on the first try
+  starts the agent on the kept files of the same URL again.
+- **After a refusal, an outage keeps the agent down.** Once a 403 is remembered, a server that
+  cannot be reached no longer lets the agent start on the kept files. The pod waits until a
+  fetch succeeds or the pod is replaced.
+
+Harness-proven on 2026-12-23 with the script on the host, for a 404 after the 403 and a
+successful fetch after that; not run in a pod, and not with a 5xx, a timeout or an unreadable
+token after the 403.
+
+For every other failure (a 404, a 429, a 5xx, a timeout, a URL error, a body over 1 MiB), with
+no refusal remembered in the pod, the marker decides, and nothing is deleted in any case:
 
 - **A marker that records the digest of the current URL.** The script prints `context-bundle:
   fetch failed; the files already on the volume are kept` and exits 0, so the agent starts with
@@ -475,7 +544,11 @@ rewrite the marker.
 **Where a start on kept files shows.** Only in the init container's log: `kubectl logs <pod> -c
 context-bundle` in the target cluster shows the "kept" line above. The init container exited 0,
 so the pod runs and the `Workload` still reports Ready; nothing on the plane says the fetch
-failed (seen live on 2026-12-19, after a 404 and after a 403).
+failed (seen live on 2026-12-19, after a 404 and, before the 403 rule existed, after a 403).
+A refusal with HTTP 403 shows differently: the init container exits 1, so the pod stays in `Init`
+and its log shows the "refused by the server" line, or the "refused earlier in this pod" line
+when a later try in the same pod failed for another reason. No condition on the `Workload`
+reports any of these cases.
 
 **When a change arrives.** The files are fetched at pod start only: a changed bundle reaches the
 agent at the pod's next restart (`kubectl rollout restart` on the target cluster). A changed
@@ -486,8 +559,8 @@ the old URL's digest, so nothing is kept and the pod waits in `Init`.
 The Deployment's strategy is `Recreate`, so the old pod is already gone and the agent is down
 for as long as the pod waits. To recover from a `url` that cannot be fetched, set `url` back to
 its previous value: the pod is replaced once more, the marker matches again, and the agent
-starts on a fresh fetch or, if that fails too, on the files kept (what the marker rule and a
-Deployment are expected to do; this recovery was not run as a whole).
+starts on a fresh fetch or, if that fails too with anything but a 403, on the files kept (what
+the marker rule and a Deployment are expected to do; this recovery was not run as a whole).
 
 ### What the live run showed
 
@@ -653,7 +726,8 @@ ingress controller of another class ignores both annotations.
 
 **Resources.** Unset, the `gateway` container requests 250m CPU and 512Mi memory under a limit of
 1 CPU and 2Gi memory, OpenClaw's values. The init container keeps OpenClaw's 50m and 32Mi under
-100m and 64Mi. A value set in `resources` is both request and limit, as in `hermes`.
+100m and 64Mi. A value set in `resources` is both request and limit. `hermes` does the same for
+memory only: its CPU limit can be set apart from the request, with `resources.cpuLimit`.
 
 **Sizing.** The pod needs a node with at least about 3 GiB of memory allocatable. The 2 GB
 DigitalOcean size is too small. Seen on the live run:

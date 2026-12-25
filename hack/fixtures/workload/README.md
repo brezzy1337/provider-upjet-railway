@@ -15,8 +15,8 @@ belongs on a plane that users apply Workloads to (see the `local` ProviderConfig
 | `workload-manifests-denied.yaml`   | Negative: `manifests.items` with a `v1 Namespace` and no `allowClusterScoped: true`. Dry-run only; the XRD's CEL rule must refuse it. |
 | `probe-dashboard-pod.yaml`         | One bare `v1 Pod` `probe-dashboard-pod` (image `registry.invalid/none:0`, a security context that passes Pod Security `restricted`), applied into `workload-target` right before the admin dashboard runs (step 8). Nothing runs it: the plane has no scheduler, so it stays `Pending`. |
 | `workload-manifests-hostpath.yaml` | Negative: `Workload` `probe-hostpath` with a `v1 Pod` mounting a `hostPath` volume. Applied for real; the template must `fail` and apply nothing. |
-| `workload-hermes.yaml`             | `Workload` `probe-hermes`, `preset: hermes`, `targetNamespace: workload-hermes`, `secretRef hermes-probe-env`, `host hermes.probe.invalid`. |
-| `workload-hermes-bundle.yaml`      | `Workload` `probe-hermes-bundle`, `preset: hermes`, `targetNamespace: workload-hermes-bundle`, `secretRef hermes-probe-env`, `contextBundle.url https://bundle.probe.invalid/api/deploy/hermes-context-bundle` (a **fake** URL; the block's one field), no `host`. |
+| `workload-hermes.yaml`             | `Workload` `probe-hermes`, `preset: hermes`, `targetNamespace: workload-hermes`, `secretRef hermes-probe-env`, `host hermes.probe.invalid`, `resources.cpu 500m` and `resources.cpuLimit 1500m` (no `memory`, so the XRD's default). |
+| `workload-hermes-bundle.yaml`      | `Workload` `probe-hermes-bundle`, `preset: hermes`, `targetNamespace: workload-hermes-bundle`, `secretRef hermes-probe-env`, `contextBundle.url https://bundle.probe.invalid/api/deploy/hermes-context-bundle` (a **fake** URL; the block's one field), no `host`, no `resources` (so the case without `cpuLimit`). |
 | `context-bundle-stub.py`           | Not a manifest: the local HTTPS stub of a context bundle that `verify` starts with `python3` on `127.0.0.1:18099` to run the `context-bundle` init container's script against (Python 3 standard library; its header says how it answers and what it logs). |
 | `context-identity-check.py`        | Not a manifest: checks a ServiceAccount token as a bundle's server would (signature, issuer, audience, subject, lifetime) against what `hack/cluster-identity-keys.sh` printed, and prints a verdict, never the token. `verify` runs it with `python3` on tokens it mints on the plane (Python 3 standard library). |
 | `secret-openclaw-env.yaml`         | Secret `openclaw-probe-env` in `workload-probe` with two **fake** keys (`OPENCLAW_GATEWAY_TOKEN`, `ANTHROPIC_API_KEY`); the openclaw preset copies it. |
@@ -186,7 +186,10 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    container `securityContext.allowPrivilegeEscalation: false`; for that container's
    `securityContext.capabilities` to be `drop: [ALL]` and `add: [CHOWN, SETUID, SETGID,
    DAC_OVERRIDE, FOWNER]`, in that order (the image starts as root and drops to uid 10000; with
-   `drop: [ALL]` alone it crash-looped on the live cluster of 2026-12-05); for the key list of
+   `drop: [ALL]` alone it crash-looped on the live cluster of 2026-12-05); for that container's
+   `resources` to be requests `500m`/`4Gi` and limits `1500m`/`4Gi` (the fixture's `resources.cpu`
+   as the CPU request and its `resources.cpuLimit` as the CPU limit, beside the default memory;
+   `probe-hermes-bundle` below is the Workload without a `cpuLimit`); for the key list of
    `workload-hermes/probe-hermes-env` to equal that of `workload-probe/hermes-probe-env`; for the
    `deployment` Object to be `Synced=True` and `Ready=False` (its readiness follows the
    Deployment's `Available` condition, which cannot be `True` without nodes); and for
@@ -198,9 +201,9 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `url`). The init container that fetches the bundle authenticates with the pod's own identity, a
    projected ServiceAccount token. The part prints:
 
-   - 56 check lines and one SKIP line (the opt-in deadline run) by default;
-   - 57 check lines and no SKIP line with `VERIFY_SLOW_CONTEXT_BUNDLE=1`;
-   - 31 check lines and one SKIP line when `python3` or `openssl` is not installed on the host,
+   - 63 check lines and one SKIP line (the opt-in deadline run) by default;
+   - 64 check lines and no SKIP line with `VERIFY_SLOW_CONTEXT_BUNDLE=1`;
+   - 32 check lines and one SKIP line when `python3` or `openssl` is not installed on the host,
      with or without the opt-in (no token is checked and the script is not run at all then);
    - in each case one check line fewer and one SKIP line more when the supervisor starts no
      dashboard.
@@ -231,7 +234,7 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
      condition or an event within 120 s and compose no `serviceaccount` Object, and is then deleted
      and must be gone.
 
-   Rendering, 22 lines. The fixture applies; its Objects must be exactly `namespace`, `secret`,
+   Rendering, 23 lines. The fixture applies; its Objects must be exactly `namespace`, `secret`,
    `serviceaccount`, `pvc`, `deployment`, `service` (no `host`, so no `ingress`). The Object
    `probe-hermes-bundle-serviceaccount` must carry a `v1 ServiceAccount` `probe-hermes-bundle` for
    `workload-hermes-bundle` with `automountServiceAccountToken: false`, no `patchesFrom` and one
@@ -241,17 +244,20 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    `HERMES_CONTEXT_BUNDLE` key. The Deployment's Object must list
    `probe-hermes-bundle-serviceaccount` among its `dependsOn` references. The Deployment must have
    exactly one init container, `context-bundle`, at `nousresearch/hermes-agent:v0.23.4` like its
-   only container `hermes`, with command `python3 -c <script>`. Its `env` must be exactly, in this
-   order and all plain values, `HERMES_HOME=/opt/data`, `HERMES_CONTEXT_BUNDLE_URL` with the
-   fixture's `url`, and
-   `HERMES_CONTEXT_BUNDLE_IDENTITY_FILE=/var/run/secrets/context-bundle/token`; and it must have no
+   only container `hermes`, with command `/usr/bin/python3 -I -c <script>` (the first three
+   elements are compared; the script is `command[3]`). Its `env` must be exactly, in this order and all plain
+   values, `HERMES_HOME=/opt/data`, `HERMES_CONTEXT_BUNDLE_URL` with the fixture's `url`,
+   `HERMES_CONTEXT_BUNDLE_IDENTITY_FILE=/var/run/secrets/context-bundle/token` and
+   `HERMES_CONTEXT_BUNDLE_STATE_DIR=/var/run/context-bundle-state`; and it must have no
    `envFrom`. The pod must have `serviceAccountName: probe-hermes-bundle` and
    `automountServiceAccountToken: false`. The `sources` of its volume `context-identity` must be
    exactly one `serviceAccountToken` with `path: token`, `audience: https://bundle.probe.invalid`
-   (the origin `verify` derives from the fixture's `url`) and `expirationSeconds: 600`. The init
-   container must mount exactly `data` at `/opt/data` and `context-identity` at
-   `/var/run/secrets/context-bundle`, the latter `readOnly: true`, and the `hermes` container
-   `data` alone.
+   (the origin `verify` derives from the fixture's `url`) and `expirationSeconds: 600`. The pod's
+   volumes must be exactly `data`, `context-identity` and `context-state`, the last an
+   `emptyDir: {}`. The init container must mount exactly `data` at `/opt/data`,
+   `context-identity` at `/var/run/secrets/context-bundle`, `readOnly: true`, and `context-state`
+   at `/var/run/context-bundle-state` (not read-only), and the `hermes` container `data` alone,
+   so neither of the other two.
 
    No Secret may hold a bundle token: the one Object of `probe-hermes-bundle` that carries a
    Secret is `probe-hermes-bundle-secret`, the XR composed no Secret in `workload-probe`,
@@ -277,13 +283,16 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
 
    On the init container, `allowPrivilegeEscalation: false`,
    `capabilities.drop: [ALL]`, `capabilities.add: [CHOWN, DAC_OVERRIDE]` and seccomp
-   `RuntimeDefault`; requests `50m`/`64Mi`, limits `250m`/`128Mi`. The `hermes` container's
+   `RuntimeDefault`; requests `50m`/`64Mi`, limits `250m`/`128Mi`. The `hermes` container must
+   have requests `2`/`4Gi` and limits `2`/`4Gi`: the fixture sets no `resources`, so there is no
+   `cpuLimit` and the CPU limit equals `cpu`, the XRD's default. The `hermes` container's
    `envFrom` must name `probe-hermes-bundle-env` alone, and nothing in that container, read whole,
-   may mention `context-identity`, `/var/run/secrets` or `HERMES_CONTEXT_BUNDLE`. `status.objects`
+   may mention `context-identity`, `/var/run/secrets`, `context-state`,
+   `/var/run/context-bundle-state` or `HERMES_CONTEXT_BUNDLE`. `status.objects`
    must be `6` and `status.targetNamespace` `workload-hermes-bundle`. Last, `probe-hermes` (no
    `contextBundle`) must have none of it: no `initContainers`, no `serviceAccountName` and no
-   volume but `data` in its Deployment, no Object `probe-hermes-serviceaccount`, no ServiceAccount
-   `probe-hermes`, and its six Objects as before.
+   volume but `data` in its Deployment (so no `context-state` either), no Object
+   `probe-hermes-serviceaccount`, no ServiceAccount `probe-hermes`, and its six Objects as before.
 
    The identity, 4 lines. The plane is the target cluster of `ProviderConfig` `local`, so its own
    API server can sign a token for the composed ServiceAccount, and `verify` checks it the way a
@@ -305,18 +314,21 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       `https://other.probe.invalid`, for its audience (so after its signature passed), and the
       token of line 3 carrying the other one's signature, for its signature.
 
-   The script, 21 lines and one SKIP line (22 lines with `VERIFY_SLOW_CONTEXT_BUNDLE=1`).
-   `verify` writes `command[2]` of the init container, as the API server
+   The script, 27 lines and one SKIP line (28 lines with `VERIFY_SLOW_CONTEXT_BUNDLE=1`).
+   `verify` writes `command[3]` of the init container, as the API server
    stored it, to `context-bundle.py` in a scratch directory `.work/native/context-bundle.XXXXXX`
    (the file must end in `sys.exit(main())`), makes a self-signed certificate there with `openssl
    req -x509 ... -addext subjectAltName=IP:127.0.0.1` (two days, RSA 2048), starts
    `context-bundle-stub.py` on `127.0.0.1:18099` (`VERIFY_CONTEXT_BUNDLE_PORT` moves it) and runs
-   the script sixteen times (seventeen with the opt-in) with the host's `python3`,
+   the script twenty-two times (twenty-three with the opt-in) with the host's `python3`, started
+   as the init container starts it, `python3 -I -c` with the script as the argument, with
    `HERMES_CONTEXT_BUNDLE_IDENTITY_FILE` at a token file (below, "wrong token" and the like are
    what that file holds), `SSL_CERT_FILE`
    pointing at that certificate (TLS verification stays on), `HERMES_HOME` at a directory of the
    scratch area and the URL `https://127.0.0.1:18099/api/deploy/hermes-context-bundle`: the
-   fixture's path on the stub's address. All of that happens in one subshell
+   fixture's path on the stub's address. `HERMES_CONTEXT_BUNDLE_STATE_DIR` is set in three runs
+   only (lines 24 to 26), to one directory of the scratch area, and is unset in all the others,
+   so in those the script has nowhere to remember a refusal. All of that happens in one subshell
    whose exit trap stops the stub by the pid it was started with, on every way out; the stub also
    ends by itself when that shell is gone, and after ten minutes at the latest. The subshell takes
    `RAILWAY_TOKEN`, `DIGITALOCEAN_TOKEN`, `CONTROL_PLANE_ENCRYPTION_KEY`,
@@ -334,11 +346,21 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    else (another digest, no such line, a marker or a `context` that is a symbolic link) is
    `fetch failed and the files on the volume are from another bundle URL; nothing is kept`
    (exit 1). Nothing is deleted in any case. `verify` computes the digest itself
-   (`printf '%s' <url> | sha256sum`) wherever it asserts a marker.
+   (`printf '%s' <url> | sha256sum`) wherever it asserts a marker. One failure is not the
+   marker's to decide: an HTTP 403 for a file is the server's refusal (the agent is switched
+   off). The script does not try that file again, asks for no later one, and exits 1 with
+   `refused by the server (HTTP 403); the agent is not started and the files on the volume are
+   left as they are`, whatever the marker records and without changing anything on the volume.
+   With a directory in `HERMES_CONTEXT_BUNDLE_STATE_DIR` (in the pod the `emptyDir`
+   `context-state`, which outlives a restart of the init container) it also leaves an empty file
+   `refused-by-server` there. While that file exists, a run that fails for any other reason
+   exits 1 with `refused earlier in this pod (HTTP 403) and this fetch failed; the agent is not
+   started and the files on the volume are left as they are`, before the marker is looked at; a
+   run in which all four files answer 200 removes the file.
 
    The lines:
    1. The script is read out of the Deployment (the init container is `context-bundle`, its
-      command starts `python3 -c`). A failure ends the step.
+      command starts `/usr/bin/python3 -I -c`). A failure ends the step.
    2. The script's `FILES` tuple names exactly `SOUL.md`, `soul.md`, `system_prompt.md` and
       `doctrine.md`, in that order: the harness's own list, which the lines below are written
       against, so the two cannot drift.
@@ -415,17 +437,61 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
       and the other three files once each, `auth=ok 200`; the script prints `SOUL.md: HTTP 200, <n>
       bytes (attempt 2 of 3)` and ends as after any fetch, exit 0. So it reads the file again for
       each attempt.
-   21. **The deadline**, only with `VERIFY_SLOW_CONTEXT_BUNDLE=1` (one SKIP line that names the
+   21. **A 403 on the home of line 5** (a copy of it; the same URL, the right token, the stub's
+      mode `refuse`): exit 1, last line `context-bundle: refused by the server (HTTP 403); the
+      agent is not started and the files on the volume are left as they are`, the line `SOUL.md:
+      failed: HTTP 403 (attempt 1 of 3, not tried again)`, and neither `the files already on the
+      volume are kept` nor `nothing to keep`, though the marker records this URL (line 7 is the
+      404 that keeps the files and exits 0 on such a home). The home's listing and hashes are
+      unchanged, the four files still hold `bundle-one <file>` beside the marker, and the request
+      log is exactly one line, `SOUL.md auth=ok 403`: no second attempt and no later file.
+   22. **A 403 on an empty home**: exit 1 with the same last line and the same `SOUL.md` line,
+      not `first fetch failed and there is nothing to keep`; nothing written, and the same
+      one-line request log.
+   23. **The deadline**, only with `VERIFY_SLOW_CONTEXT_BUNDLE=1` (one SKIP line that names the
       variable otherwise): the stub answers 200 for `SOUL.md` with no `Content-Length` and then
       sends one byte every 2 s for 45 s. The script gives an attempt up 30 s after it began, so:
       `SOUL.md: failed: deadline (3 attempts)`, exit 1, `first fetch failed and there is nothing
       to keep`, an empty home and three `SOUL.md auth=ok 200` requests. About 100 s.
-   22. No output of any run holds a piece of one of the four token values (`grep -F -f` with a
+   24. **A 403 with a state directory** (run `run-t`; a copy of the home of line 5, the stub's
+      mode `refuse`, `HERMES_CONTEXT_BUNDLE_STATE_DIR` at an empty directory `state-t` of the
+      scratch area): exit 1 with the last line and the `SOUL.md` line of line 21 and the same
+      one-line request log; the home's listing and hashes, taken right after the run, are what
+      they were before it; and the listing of the state directory is exactly one entry, the
+      regular file `refused-by-server`, mode 600 and empty (its sha256 is that of no bytes).
+   25. **A failure that is not a 403, after that one** (run `run-u`; the same home and the same
+      state directory, the right token, the stub's mode `missing` for `SOUL.md`, so 404): exit 1,
+      last line `context-bundle: refused earlier in this pod (HTTP 403) and this fetch failed;
+      the agent is not started and the files on the volume are left as they are`, the line
+      `SOUL.md: failed: HTTP 404 (3 attempts)`, and neither `the files already on the volume are
+      kept` nor `nothing to keep`: without the earlier refusal this failure on this home is the
+      kept-files exit 0 (line 7). The home's listing is still the one from before line 24, the
+      file `refused-by-server` is still there, and the request log is three `SOUL.md auth=ok 404`.
+   26. **A fetch that succeeds, after that one** (run `run-v`; the same two directories, the
+      label `bundle-two`): exit 0, `fetched and wrote 4 files`, the four files hold `bundle-two
+      <file>` beside a marker, the stub saw the four paths once each, and the state directory's
+      listing is empty: the file is gone.
+   27. **A 403 for a later file** (run `run-w`; a copy of the home of line 5, no state
+      directory, the stub's mode `refuse` with the file name `system_prompt.md`, so `SOUL.md` and
+      `soul.md` answer 200): exit 1 with the last line of line 21, the line `system_prompt.md:
+      failed: HTTP 403 (attempt 1 of 3, not tried again)`, neither marker verdict, a request log
+      of exactly `SOUL.md auth=ok 200`, `soul.md auth=ok 200` and `system_prompt.md auth=ok 403`
+      (no second attempt, no request for `doctrine.md`), and the home's listing and hashes
+      unchanged, its four files still `bundle-one <file>`: the two downloaded files were not
+      written.
+   28. No output of any run holds a piece of one of the four token values (`grep -F -f` with a
       pattern file, never an argument).
 
-   After a FAIL of lines 5 to 21 the run's exit status, output and request log go to stderr on
-   one line; the output is withheld if it holds a piece of a token value. The four runs that fail
-   on a 404 or a 302 take about 4 s each (three attempts, 2 s apart).
+   The runs are named `run-a` to `run-w` in the scratch directory, in the order they are made;
+   `run-s` is the opt-in deadline run. Lines 5 to 22 are the verdicts on `run-a` to `run-r`
+   (line 5 `run-a`, 6 `run-b`, 7 `run-c`, 8 `run-d`, 9 `run-e`, 10 `run-f`, 11 `run-g`, 12 to 14
+   `run-h` to `run-j`, 15 to 20 `run-k` to `run-p`, 21 `run-q`, 22 `run-r`), line 23 on `run-s`
+   and lines 24 to 27 on `run-t` to `run-w`.
+
+   After a FAIL of lines 5 to 27 the run's exit status, output and request log go to stderr on
+   one line; the output is withheld if it holds a piece of a token value. The five runs that fail
+   on a 404 or a 302 take about 4 s each (three attempts, 2 s apart); the four runs that end on a
+   403 make one attempt at the refused file and take no pause.
 
    What was run: on 2026-12-17, `verify` of commit `04ad60a` with the opt-in, 454 PASS, 0 FAIL, 6
    SKIP, on an unwrapped plane; that commit had none of the four lines on the token's audience,
@@ -434,7 +500,15 @@ from the function's `gotemplating.fn.crossplane.io/composition-resource-name`):
    token from a Secret of its own), the part had 39 lines, 40 with the opt-in, and passed on
    2026-12-15 in a `verify` of 440 PASS, 0 FAIL, 7 SKIP (441 / 0 / 6 with the opt-in), with the
    documented fake tokens and an unwrapped plane; those figures say nothing about the lines that
-   changed.
+   changed. The two 403 lines (21 and 22) and the two lines on the `hermes` container's
+   `resources` (one in step 3, one in the rendering above) were added on 2026-12-21 and are in
+   none of these runs; with them a `verify` passed on 2026-12-21 with 461 PASS, 0 FAIL, 7 SKIP
+   (the opt-in was not set), with the documented fake tokens. That run was of the previous set
+   of checks: the four lines 24 to 27 were added after it, with changes to lines that existed
+   (the init container's command `/usr/bin/python3 -I -c` with the script as `command[3]`, its
+   fourth variable, the volume `context-state` and its mount, and the runs made as `python3 -I -c`).
+   With all of these a `verify` passed on 2026-12-23 with 465 PASS, 0 FAIL, 7 SKIP (the opt-in
+   was not set), with the documented fake tokens.
 4. **openclaw preset.** 37 check lines (29 for `probe-openclaw`, 8 for `probe-openclaw-min`).
    Admission first, seven server-side dry runs of
    `workload-openclaw.yaml` with one thing wrong, made while no `probe-openclaw` exists (so each is
@@ -963,7 +1037,9 @@ Security Admission `baseline` and gives the Hermes Pod template no ServiceAccoun
 container that cannot escalate privileges and holds only the five capabilities listed in step 3;
 provider-kubernetes applies them (and copies the Secret
 through `references.patchesFrom`) through a namespaced `ProviderConfig`; provider-helm receives a
-well-formed Release; status fields are published (`status.endpoint` as `http://<host>` when `host`
+well-formed Release; the Hermes container requests `resources.cpu` and is limited to
+`resources.cpuLimit` when the Workload sets one, and to `resources.cpu` when it does not; status
+fields are published (`status.endpoint` as `http://<host>` when `host`
 is set without `tlsSecretName`, hermes only); deletion cascades.
 
 For the hermes context bundle (by the runs named in step 3): the API server refuses a
@@ -988,7 +1064,11 @@ file, again for every attempt; sends no request when that file is missing, empty
 holds a line break; writes the files with the marker (a timestamp and the sha256 of the URL);
 writes nothing when a file fails on a first boot; keeps the earlier files when a later fetch from
 the same URL fails; does not keep them, and deletes nothing, when the failing fetch is from another
-URL; does not follow a redirect; refuses an `http://` URL without a request; and never prints the
+URL; on an HTTP 403 makes no second attempt, exits 1 with its refusal line and changes nothing on
+the volume, over earlier files of the same URL as on a first boot, and for the third file as for
+the first; given a state directory, records that refusal in an empty file there, then exits 1
+on a 404 over files it would otherwise keep, and removes the file after a fetch that succeeds;
+does not follow a redirect; refuses an `http://` URL without a request; and never prints the
 token. With a symbolic link planted as `context`, as `SOUL.md` or as the temporary name of
 `SOUL.md`, it changes nothing outside the home: it refuses to write in the first two cases and
 replaces the planted name in the third. In the `SOUL.md` case the script exits 0 on the kept files,
@@ -1012,8 +1092,22 @@ body over 1 MiB, the socket timeout as distinct from the 30 s deadline (which ru
 an identity token with a bad character other than a line break, the script's own refusal of a URL
 with a query string or a fragment (admission refuses the query string; the script is not handed
 one), a rejected URL over an existing marker, a marker that is itself a symbolic link or has no
-`url-sha256:` line, a link planted as one of the three `context/` files or as the marker, any run
-in a pod, and whether Hermes reads the files.
+`url-sha256:` line, a link planted as one of the three `context/` files or as the marker, a 403
+after a failed attempt at the same file, a 403 over a marker of another URL, the remembered
+refusal over any later failure but a 404 (a 5xx, a timeout, an identity file that cannot be
+read) or on an empty home, a state directory that cannot be written (the line `the refusal could
+not be recorded for later tries in this pod`) or a record that cannot be removed, a
+`HERMES_CONTEXT_BUNDLE_STATE_DIR` that is set and is not a directory, a link planted as
+`refused-by-server`, the `emptyDir` itself (that the kubelet keeps it across a restart of the
+init container and removes it with the pod: the runs use an ordinary directory), what the
+kubelet does with the init container's exit 1 (the restart back-off, the agent container not
+starting), any run in a pod, and whether Hermes reads the files.
+
+For the hermes container's CPU: one Workload with `resources.cpu` and a larger
+`resources.cpuLimit`, and one with neither, as rendered Deployments. Not exercised: a `cpuLimit`
+beside the default `cpu`, an empty `cpuLimit`, one below `cpu` (the target cluster's API is expected
+to refuse a limit under the request, not run; nothing on the plane's side is shown to), and what a node does with
+the limit, since no Pod runs.
 
 For the openclaw preset: the API server refuses the seven malformed creates of step 4 (among them a
 `host` without `trustedProxies` and an empty `image`), the three updates that change, remove or add
