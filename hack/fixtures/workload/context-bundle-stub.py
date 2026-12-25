@@ -37,12 +37,17 @@ harness changes the mode between two runs without a restart:
     refuse LABEL         403 for the four bundle files, with an empty body:
                          the answer of a bundle's server for an agent that
                          has been switched off (LABEL is not used)
+    refuse LABEL NAME    as serve, but 403, with an empty body, for the
+                         file NAME (the NAME of missing, with the other
+                         status): a refusal that comes after files that
+                         were answered
 
 A bundle file is BASE/<file>, <file> one of SOUL.md, soul.md,
 system_prompt.md, doctrine.md, and its body is the line "LABEL <file>".
 Without "Authorization: Bearer <token>" a bundle file answers 404, whatever
-the mode (so the 403 of refuse is an answer to the right token only). Everything else answers 404, which is how the harness gets a bundle
-URL that fails: any other path, such as BASE with a suffix.
+the mode (so the 403 of refuse is an answer to the right token only).
+Everything else answers 404, which is how the harness gets a bundle URL that
+fails: any other path, such as BASE with a suffix.
 
 Every request is one line of STATE_DIR/requests.log:
 
@@ -139,7 +144,11 @@ def main():
             elif kind == "rotate" and auth == "bad" and name:
                 rotate()
             elif auth == "ok" and name:
-                if kind in ("serve", "rotate") or (kind == "missing" and mode[2:3] != [name]):
+                # missing and refuse name one file as their third word, and
+                # every other file is served; refuse without one is for all.
+                only = mode[2:3]
+                if (kind in ("serve", "rotate") or (kind == "missing" and only != [name])
+                        or (kind == "refuse" and only and only != [name])):
                     status, body = 200, (label + " " + name + "\n").encode("utf-8")
                 elif kind == "redirect":
                     status = 302
