@@ -440,6 +440,9 @@ Before you apply it, register a client with the issuer:
   supported yet.
 - **The redirect address `https://<access.host>/oauth2/callback`**, written exactly so.
 
+The block must say who is let in. Either `oidc.requiredClaims` holds one claim, or
+`oidc.allowAnyAccount` is `true`. A block with neither is refused, and so is a block with both.
+
 ```yaml
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
@@ -462,39 +465,46 @@ spec:
       scopes: [openid, offline_access]
       requiredClaims:
         agent: agent-dev
-    publicPaths:
-    - /api/health
+      # or, in place of requiredClaims: allowAnyAccount: true
 ```
 
 The hosts, the client and the claim are examples. Which scope yields a refresh token depends on
-the issuer.
+the issuer. The fields left out take their defaults: port 9120, the pinned proxy image, the
+`nginx` class, a refresh every 2 minutes, a session of at most 12 hours and no public path.
 
 | Field | Type | Required | Default | Meaning |
 |-------|------|----------|---------|---------|
 | `host` | string | yes | | Host of the address. The address is always `https://<host>`. It must differ from `spec.hermes.host`. A bare DNS name of at most 253 characters. |
 | `tlsSecretName` | string | no | unset | Name of the TLS Secret in the target namespace. Unset, the ingress controller's default certificate serves the host. A DNS-1123 label. |
 | `ingressClassName` | string | no | `nginx` | `ingressClassName` of the Ingress for this address. |
-| `port` | integer | no | `9120` | The port the proxy protects inside the pod. With `hermes` it must be 9120, where the Webapp listens. |
-| `proxyImage` | string | no | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` | Image of the proxy, pinned to an exact tag. See the note on the pin below before changing it. |
+| `port` | integer | no | `9120` (in the Composition) | The port the proxy protects inside the pod. With `hermes` it must be 9120, where the Webapp listens. |
+| `proxyImage` | string | no | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` (in the Composition) | Image of the proxy, an exact tag or digest. The field has no stored default: the Composition supplies the pinned image, so a bump of the pin reaches every `Workload` that does not set the field. See the note on the pin below before changing it. |
 | `oidc.issuer` | string | yes | | The issuer's URL, exactly as the issuer writes it. `https://` only. Not a secret. |
 | `oidc.clientId` | string | yes | | The client registered with the issuer. |
 | `oidc.scopes` | array of strings | no | `[openid]` | Scopes asked of the issuer. 1 to 10 entries; `openid` must be among them. |
-| `oidc.requiredClaims` | map of strings | no | unset | At most one entry: a claim name and the string value it must have. Unset, everyone the issuer admits for this client is let in. |
-| `session.refreshInterval` | string | no | `2m` | How old a session may get before the proxy asks the issuer to refresh it. Must be shorter than `maxLifetime`. |
-| `session.maxLifetime` | string | no | `12h` | The longest life of a session. |
-| `publicPaths` | array of strings | no | `[]` | Paths served without a sign-in. At most 16. An entry that ends with `/` is a prefix, any other one exact path. `/` alone and paths under `/oauth2/` are refused. |
+| `oidc.requiredClaims` | map of strings | unless `oidc.allowAnyAccount` | unset | One entry: a claim name and the string value it must have. Only an account whose ID token carries that claim is let in. An empty map counts as unset. |
+| `oidc.allowAnyAccount` | boolean | no | unset | `true` lets in every account the issuer admits for this client, with no required claim. Refused together with `requiredClaims`. |
+| `session.refreshInterval` | string | no | `2m` | How old a session may get before the proxy asks the issuer to refresh it. A duration such as `2m`, `12h` or `1h30m`. Must be above zero and shorter than `maxLifetime`; anything else is refused at admission. It is not how soon a withdrawn right ends (see the limits below). |
+| `session.maxLifetime` | string | no | `12h` | The longest life of a session. Same form. |
+| `publicPaths` | array of strings | no | `[]` | Paths served without a sign-in. At most 16, each one exact path. Refused: an entry ending in `/`, `/api` and anything under `/api/`, an entry with `..` or `//`, and anything under `/oauth2/`. A request to a public path reaches Hermes with the deployment's token. |
 
-The patterns and limits of each field are in the Composition README, under
-[API contract](../../cluster/compositions/workload/README.md#api-contract).
+The patterns and limits of each field, and the literal validation rules, are in
+[`xrd.yaml`](../../cluster/compositions/workload/xrd.yaml).
 
-**What gets created.** With the block, the Composition adds:
+**What gets created.** With the block, the Composition adds two objects on the plane and changes
+the agent's Deployment and Service:
 
-- **A ConfigMap** with the proxy's configuration. It holds no secret.
+- **The Object `<name>-accessconfig`**, a ConfigMap with the proxy's configuration. It holds no
+  secret.
+- **The Object `<name>-accessingress`**, a second Ingress, for `access.host`. It sends everything
+  to port 4180.
 - **The container `access-proxy`** in the agent's pod, listening on port 4180.
-- **The init container `access-setup`**, which runs before the agent. It switches the Webapp on
-  and generates the two secrets described below.
+- **The init container `access-setup`**, which runs before the agent. It writes the Webapp's
+  settings to the data volume with Hermes's own command. It has the data volume and nothing else.
+- **The init container `access-secrets`**, which runs after `access-setup`. It writes the token
+  that Hermes accepts and the proxy's cookie secret. It has the two secret volumes and nothing
+  else.
 - **A second Service port**, 4180. Port 9120 is not exposed.
-- **A second Ingress**, for `access.host`, which sends everything to port 4180.
 
 `status.objects` counts two more: the ConfigMap and the Ingress. `status.access.url` is
 `https://<access.host>`, and the condition `AccessConfigured` is `True` with reason `Rendered`.
@@ -507,13 +517,20 @@ sign-in works. `kubectl get workloads -o wide` shows the address in the `ACCESS`
   are generated inside the pod at every start. They are in no `Workload`, no Secret and no status
   field.
 - **A restart of the pod signs everyone out.** A new pod has a new cookie secret and a new token.
-- **Only the proxy's port is reachable.** Hermes serves the Webapp on loopback inside the pod, so
-  nothing else in the cluster reaches it. The agent's API on port 8642 is unchanged, with its own
-  bearer key.
+- **The container that runs Hermes's own command never has the secrets mounted.** That command
+  may load code from the data volume, which the agent can write. So the set-up is split in two:
+  `access-setup` runs the command and has only the data volume, and `access-secrets` writes the
+  secrets afterwards and has only the two secret volumes.
+- **For the Webapp, only the proxy's port is reachable.** Hermes serves the Webapp on loopback
+  inside the pod, so nothing else in the cluster reaches it. The agent's API on port 8642 is
+  reachable too, unchanged, with its own bearer key.
 - **A public client with PKCE and no client secret**, so no secret of the issuer is in the
   cluster.
-- **One required claim, with a string value.** Without `requiredClaims`, every account the issuer
-  admits for the client reaches the agent, and everyone who signs in acts as the agent's owner.
+- **Who is let in is written out.** With `requiredClaims`, only an account with that claim is
+  admitted. With `allowAnyAccount: true`, every account the issuer admits for the client reaches
+  the agent, and everyone who signs in acts as the agent's owner. A block that says neither is
+  refused, so an agent is never open to every account by omission.
+- **The proxy's cookie** has a `__Host-` name and is set with `Secure` and `SameSite=Lax`.
 
 **Limits and risks.**
 
@@ -521,43 +538,73 @@ sign-in works. `kubectl get workloads -o wide` shows the address in the `ACCESS`
 - **The issuer must answer when the pod starts.** The pod is Ready only when the proxy is. An
   issuer that cannot be reached at start keeps the whole `Workload` from becoming Ready, the
   agent's API included.
-- **A public path is open to everyone, and Hermes treats it as signed in.** Requests to a path in
-  `publicPaths` still reach Hermes with its token. List only paths that are meant to be open.
-- **The first start is slow.** The init container writes three settings with Hermes's own
-  command, and each call took about a minute on the test pod.
+- **The rollback is to remove `spec.access`.** When the proxy keeps the pod from becoming Ready,
+  removing the block renders the pod without the proxy and the two init containers, and the
+  agent's API comes back at the next start (expected Deployment behaviour, not run). The Webapp
+  settings stay on the volume; without the token Hermes is expected to keep the Webapp off (not
+  run).
+- **A public path is open to everyone, and Hermes treats it as signed in.** A request to a path
+  in `publicPaths` reaches Hermes with the deployment's token. List only paths that are safe to
+  expose to anyone. Nothing under `/api/` can be made public.
+- **A withdrawn right may outlast `refreshInterval`.** That a refresh the issuer refuses ends the
+  session is not proven. Until a probe shows it, a withdrawn right may last as long as the ID
+  token is valid, bounded by `maxLifetime`.
+- **The first start is slow, and so is the start after an image change.** `access-setup` writes
+  three settings with Hermes's own command, and each call took about a minute when it was tried
+  by hand. A change of `spec.hermes.image` or of `access.host` makes it write them again.
 - **The proxy version must not change without a test.** Running without a client secret is a
-  workaround that the proxy's maintainers do not support. The image is pinned to an exact tag,
-  and the sign-in probe of 2026-12-29 must be run again before the tag changes.
+  workaround that the proxy's maintainers do not support. The image is pinned to an exact tag in
+  the Composition, and the sign-in probe of 2026-12-29 must be run again before the tag changes.
+  A bump of the pin replaces the pod of every `Workload` that does not set `proxyImage`.
 
 #### What is proven for the sign-in proxy
 
-**Proven on the native harness, on the branch** (2026-12-29, `hack/native-cluster.sh verify`:
-531 PASS, 0 FAIL, 7 SKIP, with the documented fake tokens given to the run; the sign-in proxy part has 66 check lines). The harness has no kubelet, so no pod
-runs there. It shows:
+**Proven on the native harness, on the branch** (2026-12-29, `hack/native-cluster.sh verify`).
+The run before the PR's review round gave 531 PASS, 0 FAIL, 7 SKIP, with the documented fake
+tokens given to the run; the sign-in proxy part had 66 check lines in that run. The run after the
+review round is in
+[Session 2 of the 2026-12-29 report](../reports/2026-12-29.md#session-2-2026-12-29-specaccess-the-sign-in-proxy-in-the-agents-pod).
+The harness has no kubelet, so no pod runs there. It shows:
 
 - **Admission.** The validation rules refuse what they should.
 - **The rendered objects**, for one full block and one minimal block, and that a `Workload`
   without the block gets none of them.
 - **The status**, the `AccessConfigured` condition and the `ACCESS` column.
-- **The init container's script**, run on the harness host with a stand-in for Hermes's own
-  command.
+- **The `access-setup` script**, run on the harness host, not as root, with a stand-in for
+  Hermes's own command.
 
 **Proven on a real cluster on 2026-12-29, in a probe before the block was built**
 ([2026-12-29 report](../reports/2026-12-29.md)): the same proxy version, run as a pod of its own in
 front of a test agent, completed a sign-in with PKCE and no client secret against a throwaway
 issuer, and refused a user without the required claim. That was not this rendering.
 
-**Not proven:**
+**Not proven.** This is the one full list; the other pages link here.
 
-- **Any run on a real cluster:** the proxy starting in the agent's pod, a sign-in, the init
-  container under a kubelet, and Hermes's own command writing the three Webapp settings in that
-  container.
-- **Identifying the user by the `sub` claim alone**, without an email claim.
-- **A refresh, and a refused refresh.**
+- **Any run on a real cluster:** the containers in one pod, a sign-in, the two init containers
+  under a kubelet and their order, Hermes's own command writing the three Webapp settings in
+  `access-setup`, the proxy with a read-only root filesystem, and the two Ingresses side by side.
+- **The `access-secrets` container** as root with no capability on a read-only root filesystem.
+  It has not run in a pod.
+- **The Webapp starting with only the deployment token.** The probe's agent also had Hermes's
+  password sign-in configured. That the Webapp starts with the token alone is read in the pinned
+  Hermes v0.23.4 source, not run.
+- **The `file:` form of the token variable**, which hands Hermes a path and not the token. Read
+  in the same source, not run.
+- **`emailClaim: sub`: identifying the user by the `sub` claim alone**, without an email claim.
+  The probe asked the issuer for an email.
+- **The two cookie settings**, `SameSite=Lax` and the `__Host-` name. Neither was part of the
+  probe.
+- **A refresh, and a refused refresh.** The probe's issuer stopped answering at every refresh
+  request. See "A withdrawn right" under the limits above.
 - **Whether a refused refresh closes an open WebSocket.**
-- **A real browser.**
-- **A request with `..` in its path against a prefix entry of `publicPaths`.** Until that is
-  checked, prefer exact entries.
+- **A real browser**, cookies over HTTPS, and anything through a CDN.
+- **The ingress controller.** No annotation is set on the Ingress. What an ingress controller
+  needs for long WebSocket connections or for the proxy's large cookies was not tried.
+- **A request whose path is not in its plain form against `publicPaths`** (`..`, a doubled `/`,
+  percent-encoding). Whether the proxy matches the path before or after it is normalised was not
+  checked. Entries that hold `..` or `//` are refused for that reason.
+- **The two duration rules for every admitted value.** They rest on the rule language reading
+  every duration the fields' pattern admits; the harness shows it for the values it tries.
 
 The contract, with the path of a request, the proxy's settings and the trust boundaries, is in
 [Access through a sign-in proxy](../../cluster/compositions/workload/README.md#access-through-a-sign-in-proxy)

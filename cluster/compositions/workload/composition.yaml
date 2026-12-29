@@ -65,7 +65,7 @@
 # spec.access adds no secret to the plane either: the sign-in proxy's client is
 # a public one (an empty key of a ConfigMap stands for the client secret), and
 # the token the proxy presents to the service and its cookie secret are
-# generated inside the pod by the init container access-setup at every start,
+# generated inside the pod by the init container access-secrets at every start,
 # into two memory-backed emptyDir volumes. No Object, Secret or status field on
 # the plane ever holds them. The block is rendered in the hermes branch only;
 # each of its parts sits under "if $access", so a Workload without the block
@@ -336,14 +336,14 @@ spec:
           {{- end }}
           {{- /* The optional sign-in proxy (spec.access). With the block, a
                  browser reaches the Hermes Webapp at https://<access.host>:
-                 Ingress access-ingress -> Service port access (4180) ->
+                 Ingress accessingress -> Service port access (4180) ->
                  container access-proxy (oauth2-proxy) -> 127.0.0.1:9120, the
                  Webapp, which listens on loopback only. The proxy does the
                  OpenID Connect sign-in against access.oidc.issuer and adds
                  "Authorization: Bearer <token>" to every request it passes on;
                  Hermes admits that token as its deployment session token. The
                  token and the proxy's cookie secret are made in the pod by the
-                 init container access-setup (see there), never on the plane.
+                 init container access-secrets (see there), never on the plane.
 
                  Which rule keeps a value of the spec from adding a flag, a YAML
                  key or a regex of its own:
@@ -357,13 +357,17 @@ spec:
                    they are never pasted into text. The proxy's configuration
                    is built as a dict and written with toYaml, which quotes and
                    escapes whatever needs it, so none of them can add a key;
-                   the XRD's patterns narrow them further, and the name of the
-                   required claim is checked by a fail below (admission cannot
-                   check a map's keys at a bounded cost).
+                   the XRD's patterns narrow them further (the claim's value
+                   has no $ either, which the proxy may read as a reference to
+                   its environment), and the name of the required claim is
+                   checked by a fail below (admission cannot check a map's
+                   keys at a bounded cost).
                  - session.refreshInterval, session.maxLifetime: the XRD's
                    duration pattern; each is the tail of one quoted argument,
                    and one argument is one argv entry, so it cannot start a
-                   second flag.
+                   second flag. That the first is above zero and below the
+                   second is checked by the XRD's CEL rules only: this
+                   template does not parse durations.
                  - publicPaths: the XRD's pattern admits letters, digits and
                    / _ . - only, repeated by a fail below. The dot is the one
                    regex metacharacter among them and is escaped here; the
@@ -374,13 +378,19 @@ spec:
           {{- $acTLS := dig "tlsSecretName" "" $access }}
           {{- $acClass := dig "ingressClassName" "nginx" $access }}
           {{- $acPort := dig "port" 9120 $access | int }}
-          {{- /* The image is the field itself, as for openclaw: the XRD's
-                 default always fills it, so the pinned tag is written once, in
-                 xrd.yaml. */}}
-          {{- $acImage := dig "proxyImage" "" $access }}
+          {{- /* The proxy's image: the field when it is set, else the pinned
+                 release the sign-in was probed with. The pin is written here
+                 and nowhere else (the XRD has no default for the field), so a
+                 bump of this line reaches every Workload that does not set
+                 proxyImage, at its next reconcile, and replaces its pod.
+                 Re-run the sign-in probe before changing the tag. */}}
+          {{- $acImage := dig "proxyImage" "" $access | default "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6" }}
           {{- $acOIDC := dig "oidc" (dict) $access }}
           {{- $acScopes := dig "scopes" (list) $acOIDC | default (list "openid") }}
           {{- $acClaims := dig "requiredClaims" (dict) $acOIDC }}
+          {{- /* true only for the boolean true (or the text "true"): any other
+                 value of allowAnyAccount counts as not set. */}}
+          {{- $acAnyAccount := eq (dig "allowAnyAccount" false $acOIDC | toString) "true" }}
           {{- $acRefresh := dig "session" "refreshInterval" "2m" $access }}
           {{- $acLifetime := dig "session" "maxLifetime" "12h" $access }}
           {{- $acConfigMap := printf "%s-access-proxy" $name }}
@@ -398,9 +408,6 @@ spec:
           {{- if ne $acPort 9120 }}
           {{- fail (printf "spec.access.port is %d; with the hermes preset it must be 9120, the port the Hermes Webapp listens on, which is not configurable here, so leave spec.access.port unset" $acPort) }}
           {{- end }}
-          {{- if not $acImage }}
-          {{- fail "spec.access.proxyImage is empty; the XRD defaults it to the pinned sign-in proxy release, so set spec.access.proxyImage or restore the default in xrd.yaml" }}
-          {{- end }}
           {{- if not (and (dig "issuer" "" $acOIDC) (dig "clientId" "" $acOIDC)) }}
           {{- fail "spec.access.oidc.issuer or spec.access.oidc.clientId is missing; the sign-in proxy cannot start without both, so set them" }}
           {{- end }}
@@ -409,6 +416,16 @@ spec:
                  require. */}}
           {{- if gt (len $acClaims) 1 }}
           {{- fail "spec.access.oidc.requiredClaims has more than one entry; the sign-in proxy can require one claim only, so keep one" }}
+          {{- end }}
+          {{- /* Who is let in has to be said. Without a claim the proxy admits
+                 every account the issuer admits for the client, and that is
+                 rendered only when allowAnyAccount says so, never by
+                 omission; the two together contradict each other. */}}
+          {{- if and (not $acClaims) (not $acAnyAccount) }}
+          {{- fail "spec.access.oidc has neither requiredClaims nor allowAnyAccount: true; without a claim every account the issuer admits for this client would reach the agent, so set requiredClaims, or allowAnyAccount: true to admit them all" }}
+          {{- end }}
+          {{- if and $acClaims $acAnyAccount }}
+          {{- fail "spec.access.oidc has both requiredClaims and allowAnyAccount: true; one admits only accounts with the claim and the other every account, so remove one" }}
           {{- end }}
           {{- $acOIDCConfig := dict "issuerURL" $acOIDC.issuer "userIDClaim" "sub" "emailClaim" "sub" "insecureAllowUnverifiedEmail" true "audienceClaims" (list "aud") }}
           {{- $acProvider := dict "id" "oidc" "provider" "oidc" "clientID" $acOIDC.clientId "clientSecretFile" "/etc/access-proxy/client-secret" "code_challenge_method" "S256" "scope" (join " " $acScopes) "oidcConfig" $acOIDCConfig }}
@@ -421,18 +438,17 @@ spec:
           {{- $_ := set $acOIDCConfig "groupsClaim" $claim }}
           {{- $_ := set $acProvider "allowedGroups" (list $value) }}
           {{- end }}
-          {{- /* An exact path becomes ^<path>$, an entry ending with / the
-                 prefix ^<entry>, each with its dots escaped. / alone would be
-                 the prefix of everything, and /oauth2/ is the proxy's own. */}}
+          {{- /* Every entry is one exact path and becomes ^<entry>$ with its
+                 dots escaped; there is no prefix form. An entry ending with /
+                 (and so / alone) is refused, /oauth2/ is the proxy's own, and
+                 /api is the Webapp's API: the proxy adds the deployment's
+                 token on a public path too, so a public /api path would be
+                 the API without a sign-in. */}}
           {{- range $path := dig "publicPaths" (list) $access }}
-          {{- if or (not (regexMatch `^/[A-Za-z0-9/_.-]*$` $path)) (eq $path "/") (hasPrefix "/oauth2/" $path) }}
-          {{- fail (printf "the entry %q in spec.access.publicPaths is not allowed; an entry starts with / and holds letters, digits and / _ . - only, and neither / alone nor a path under /oauth2/ can be public" $path) }}
+          {{- if or (not (regexMatch `^/[A-Za-z0-9/_.-]*$` $path)) (hasSuffix "/" $path) (eq $path "/api") (hasPrefix "/api/" $path) (hasPrefix "/oauth2/" $path) (contains ".." $path) (contains "//" $path) }}
+          {{- fail (printf "the entry %q in spec.access.publicPaths is not allowed; an entry is one exact path that starts with /, holds letters, digits and / _ . - only and does not end with / and holds neither .. nor //, and neither /api, a path under /api/ nor a path under /oauth2/ can be public" $path) }}
           {{- end }}
-          {{- $route := printf "^%s" ($path | replace "." `\.`) }}
-          {{- if not (hasSuffix "/" $path) }}
-          {{- $route = printf "%s$" $route }}
-          {{- end }}
-          {{- $acRoutes = append $acRoutes $route }}
+          {{- $acRoutes = append $acRoutes (printf "^%s$" ($path | replace "." `\.`)) }}
           {{- end }}
           {{- /* The proxy's configuration (its "alpha" format), the one the
                  sign-in was probed with on 2026-12-29: a public client with
@@ -577,12 +593,16 @@ spec:
           # the issuer, the client id and the claim are readable in the
           # Workload as well. The proxy reads the file at start only, so the
           # Deployment's pod template carries a checksum of it (see there).
+          # The resource name has no dash (accessconfig, not access-config),
+          # so that <name>-accessconfig cannot be the name another Workload
+          # of this namespace gives one of its Objects: a Workload named
+          # <name>-access composes <name>-access-ingress and the like.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
-            name: {{ $name }}-access-config
+            name: {{ $name }}-accessconfig
             annotations:
-              {{ setResourceNameAnnotation "access-config" }}
+              {{ setResourceNameAnnotation "accessconfig" }}
           spec:
             providerConfigRef:
               kind: ProviderConfig
@@ -637,7 +657,7 @@ spec:
                 name: {{ $name }}-serviceaccount
                 namespace: {{ $xrns | quote }}
             {{- end }}
-            {{- /* No dependsOn on the access-config Object: provider-kubernetes
+            {{- /* No dependsOn on the accessconfig Object: provider-kubernetes
                    keeps its referred-by finalizer on a referenced Object after
                    the reference is dropped, so removing spec.access from a live
                    Workload left that Object in deletion (seen on the harness,
@@ -670,9 +690,11 @@ spec:
                       # start, and a changed ConfigMap alone replaces no pod.
                       # The SHA-256 of the configuration text makes a change
                       # of it a change of the pod template, so the Deployment
-                      # replaces the pod. Nothing else in this file needed
-                      # the pattern before; it holds no secret (the text is
-                      # the ConfigMap's).
+                      # replaces the pod. This is the one checksum annotation
+                      # in this file: the other ConfigMap, openclaw's, is
+                      # copied to the volume at first boot only, so a change
+                      # of it has no pod to replace. It holds no secret (the
+                      # text is the ConfigMap's).
                       annotations:
                         checksum/access-config: {{ sha256sum $acConfigYAML | quote }}
                       {{- end }}
@@ -1229,14 +1251,27 @@ spec:
                       {{- if not $ctxURL }}
                       initContainers:
                       {{- end }}
-                      # The sign-in proxy's set-up (spec.access), after
-                      # context-bundle when both exist: an agent the bundle's
-                      # server refused gets no token either. Same image as the
-                      # agent and python3 by its full path with -I, for the
-                      # reasons given at context-bundle; standard library only.
-                      # It does three things before the agent starts, and a
-                      # failure of any of them exits 1 with one line of reason,
-                      # so the agent does not start half set up.
+                      # The sign-in proxy's set-up (spec.access), in two init
+                      # containers, after context-bundle when both exist: an
+                      # agent the bundle's server refused gets no token either.
+                      # access-setup, here, prepares the data volume and runs
+                      # Hermes's own command; access-secrets, after it, makes
+                      # the two secrets. They are two containers because of
+                      # what the first one runs: hermes may load code from the
+                      # data volume, which the agent can write and which is
+                      # therefore treated as hostile. So this container mounts
+                      # the data volume and nothing else: neither secret volume
+                      # is in its mount list, and the secrets do not exist yet
+                      # while it runs. A process that hermes leaves behind ends
+                      # with this container, before the kubelet starts the
+                      # next one.
+                      #
+                      # Same image as the agent and python3 by its full path
+                      # with -I, for the reasons given at context-bundle;
+                      # standard library only. It does two things before the
+                      # agent starts, and a failure of either exits 1 with one
+                      # line of reason, so that access-secrets does not run and
+                      # the agent does not start half set up.
                       #
                       # The script takes the paths of the two files of the image
                       # it uses from two variables, HERMES_ACCESS_HERMES_BIN
@@ -1265,39 +1300,24 @@ spec:
                       # only a container of this pod reaches port 9120) and
                       # webapp.public_url https://<access.host>. Each call took
                       # about a minute at 250m CPU when it was tried, so the
-                      # script records the SHA-256 of the three wanted values
-                      # in /opt/data/.access-config and skips the calls when
-                      # that marker matches and config.yaml was already there.
+                      # script records a SHA-256 in /opt/data/.access-config
+                      # and skips the calls when that marker matches and
+                      # config.yaml was already there. The digest is of the
+                      # agent's image (HERMES_ACCESS_IMAGE, rendered from the
+                      # same variable as this container's image) and the three
+                      # wanted values, so a change of the image sets them
+                      # again, as a change of access.host does.
                       # The marker is removed before the calls and written
                       # after the third, so calls that stop midway run again.
                       # It spares time and guards nothing: the agent owns the
-                      # volume and can rewrite both the marker and config.yaml.
+                      # volume and can rewrite both the marker and config.yaml,
+                      # and a setting the agent changes later is not set again
+                      # while the marker matches.
                       # Each call is cut off after 300 s (TIMEOUT), so a start
                       # that has to set everything ends within 15 minutes.
                       # That is also why this container gets the agent's own
                       # CPU and memory limits and not the small ones of
                       # context-bundle: the calls load the whole agent.
-                      #
-                      # 3. The two secrets, new at every start of the pod: a
-                      # session token (secrets.token_urlsafe, 48 random bytes)
-                      # written twice into the volume access-token, as
-                      # session-token for Hermes and as bearer ("Bearer " and
-                      # the token, no newline) for the proxy to send, and a
-                      # cookie secret of exactly 32 characters into the volume
-                      # access-cookie. They are written last, so a failed
-                      # set-up leaves none. The script puts neither in argv,
-                      # in the environment or in a log line.
-                      #
-                      # File modes: 0444, in two volumes that only the intended
-                      # containers mount. The readers are two different users
-                      # (hermes, uid 10000, and the proxy image's own non-root
-                      # user, whose id this template does not know), so an
-                      # owner-only mode would need that id or an fsGroup, which
-                      # the agent's image does not start under. What bounds the
-                      # readers is the mount: access-token is mounted, read
-                      # only, in hermes and access-proxy, access-cookie in
-                      # access-proxy alone, and only this container can write
-                      # either.
                       #
                       # It runs as root, the image's default user, with four
                       # capabilities added back, all allowed by Pod Security
@@ -1325,7 +1345,6 @@ spec:
                           import hashlib
                           import os
                           import re
-                          import secrets
                           import stat
                           import subprocess
                           import sys
@@ -1427,9 +1446,12 @@ spec:
                               return True
 
 
-                          def settings_digest(wanted):
-                              text = "".join(key + "=" + value + "\n" for key, value in wanted)
-                              return hashlib.sha256(text.encode("utf-8")).hexdigest()
+                          def settings_digest(image, wanted):
+                              # What the marker stands for: the agent's image, then the
+                              # wanted settings, one "name=value" line each. The image
+                              # is part of it so that a new image sets them again.
+                              text = "image=" + image + "\n" + "".join(key + "=" + value + "\n" for key, value in wanted)
+                              return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
                           def marker_digest(home):
@@ -1468,7 +1490,8 @@ spec:
                               # environment of four variables: nothing of this container's
                               # own environment is passed on, and PATH lists directories
                               # of the image only. The command's output goes to this
-                              # container's log; no secret exists yet when it runs.
+                              # container's log. This container mounts neither secret
+                              # volume, and no secret exists yet when the command runs.
                               options = dict(
                                   env=dict(HERMES_HOME=home, HOME=home, PATH=SEARCH_PATH, LANG="C.UTF-8"),
                                   cwd="/",
@@ -1487,33 +1510,20 @@ spec:
                                   raise Failure("setting " + key + " failed with exit code " + str(done.returncode))
 
 
-                          def write_secrets(token_dir, cookie_dir):
-                              # New at every start. token_urlsafe(24) is 24 random bytes
-                              # written as exactly 32 characters, the length the proxy
-                              # takes for a cookie secret. No trailing newline anywhere:
-                              # the bearer file is sent as a header value as it is.
-                              token = secrets.token_urlsafe(48)
-                              cookie = secrets.token_urlsafe(24)
-                              if len(cookie) != 32 or len(token) < 32:
-                                  raise Failure("the random generator returned a value of the wrong length")
-                              for directory in (token_dir, cookie_dir):
-                                  if os.path.islink(directory) or not os.path.isdir(directory):
-                                      raise Failure("a directory for the secrets is missing")
-                              put(os.path.join(token_dir, "session-token"), token.encode("ascii"), 0o444, None)
-                              put(os.path.join(token_dir, "bearer"), ("Bearer " + token).encode("ascii"), 0o444, None)
-                              put(os.path.join(cookie_dir, "cookie-secret"), cookie.encode("ascii"), 0o444, None)
-
-
                           def main():
                               home = os.environ.get("HERMES_HOME", "").strip()
                               url = os.environ.get("HERMES_ACCESS_PUBLIC_URL", "").strip()
-                              token_dir = os.environ.get("HERMES_ACCESS_TOKEN_DIR", "").strip()
-                              cookie_dir = os.environ.get("HERMES_ACCESS_COOKIE_DIR", "").strip()
+                              image = os.environ.get("HERMES_ACCESS_IMAGE", "").strip()
                               try:
-                                  if not home or not token_dir or not cookie_dir:
-                                      raise Failure("HERMES_HOME, HERMES_ACCESS_TOKEN_DIR or HERMES_ACCESS_COOKIE_DIR is missing or empty")
+                                  if not home:
+                                      raise Failure("HERMES_HOME is missing or empty")
                                   if not re.fullmatch(URL, url):
                                       raise Failure("HERMES_ACCESS_PUBLIC_URL is not https:// and a DNS name")
+                                  # The agent's image, as the Composition renders it on
+                                  # this container. Only hashed into the marker, never
+                                  # run or opened.
+                                  if not image:
+                                      raise Failure("HERMES_ACCESS_IMAGE is missing or empty")
                                   # The hermes program and the example of config.yaml,
                                   # by paths the Composition writes as fixed text (no
                                   # value of the Workload reaches them). They are
@@ -1534,7 +1544,7 @@ spec:
                                       ("webapp.host", "127.0.0.1"),
                                       ("webapp.public_url", url),
                                   )
-                                  digest = settings_digest(wanted)
+                                  digest = settings_digest(image, wanted)
                                   if not seeded and marker_digest(home) == digest:
                                       log("the Webapp settings are recorded as set; hermes config set is skipped")
                                   else:
@@ -1544,8 +1554,6 @@ spec:
                                           config_set(home, root, hermes, key, value)
                                       put(os.path.join(home, MARKER), (MARKER_PREFIX + digest + "\n").encode("ascii"), 0o644, owner)
                                       log("the Webapp settings are set and recorded")
-                                  write_secrets(token_dir, cookie_dir)
-                                  log("wrote a new session token and a new cookie secret for this start of the pod")
                               except Failure as failure:
                                   log("failed: " + str(failure))
                                   return 1
@@ -1563,10 +1571,8 @@ spec:
                           value: /opt/data
                         - name: HERMES_ACCESS_PUBLIC_URL
                           value: {{ $accessURL | quote }}
-                        - name: HERMES_ACCESS_TOKEN_DIR
-                          value: /var/lib/access/token
-                        - name: HERMES_ACCESS_COOKIE_DIR
-                          value: /var/lib/access/cookie
+                        - name: HERMES_ACCESS_IMAGE
+                          value: {{ $image | quote }}
                         - name: HERMES_ACCESS_HERMES_BIN
                           value: /opt/hermes/bin/hermes
                         - name: HERMES_ACCESS_CONFIG_EXAMPLE
@@ -1593,9 +1599,166 @@ spec:
                           limits:
                             cpu: {{ $cpuLimit | quote }}
                             memory: {{ $memory | quote }}
+                        # The data volume and nothing else: see the comment
+                        # above for why neither secret volume is mounted here.
                         volumeMounts:
                         - name: data
                           mountPath: /opt/data
+                      # The two secrets of the sign-in proxy (spec.access), new
+                      # at every start of the pod: a session token
+                      # (secrets.token_urlsafe, 48 random bytes) written twice
+                      # into the volume access-token, as session-token for
+                      # Hermes and as bearer ("Bearer " and the token, no
+                      # newline) for the proxy to send, and a cookie secret of
+                      # exactly 32 characters into the volume access-cookie.
+                      # The script puts neither in argv, in the environment or
+                      # in a log line.
+                      #
+                      # It is the last init container, after access-setup, and
+                      # the kubelet starts it only when access-setup has exited
+                      # 0, so a failed set-up leaves no secret, and every
+                      # process of access-setup (hermes and anything it left
+                      # behind) has ended before the first secret is written.
+                      # This container mounts the two secret volumes and
+                      # nothing else: not the data volume, which the agent can
+                      # write. Its script starts no other program and opens no
+                      # file but the three it writes. Its environment is the
+                      # two directory variables below, no envFrom. The image
+                      # is still the agent's (python3 by its full path with -I,
+                      # standard library only), so whoever chooses
+                      # spec.hermes.image chooses what runs here, as for every
+                      # container of this pod but the proxy.
+                      #
+                      # File modes: 0444, in two volumes that only the intended
+                      # containers mount. The readers are two different users
+                      # (hermes, uid 10000, and the proxy image's own non-root
+                      # user, whose id this template does not know), so an
+                      # owner-only mode would need that id or an fsGroup, which
+                      # the agent's image does not start under. What bounds the
+                      # readers is the mount: access-token is mounted, read
+                      # only, in hermes and access-proxy, access-cookie in
+                      # access-proxy alone, and only this container can write
+                      # either.
+                      #
+                      # It runs as root (runAsUser 0, said here so that it does
+                      # not depend on the image's default user) with every
+                      # capability dropped and none added: the top directory of
+                      # an emptyDir belongs to root, and its owner needs no
+                      # capability to write into it. The pod has no fsGroup,
+                      # and setting one would change the hermes container, so a
+                      # non-root user is not used here. The root filesystem is
+                      # read-only: the script writes into the two volumes only.
+                      # Requests and limits are fixed and small; they do not
+                      # follow spec.hermes.resources.
+                      #
+                      # Unproven: this container has not been run in a pod
+                      # (root without capabilities writing the two emptyDirs,
+                      # python3 on a read-only root filesystem).
+                      - name: access-secrets
+                        image: {{ $image | quote }}
+                        command:
+                        - /usr/bin/python3
+                        - -I
+                        - -c
+                        - |
+                          import os
+                          import secrets
+                          import sys
+
+
+                          def log(message):
+                              print("access-secrets: " + message, flush=True)
+
+
+                          class Failure(Exception):
+                              # A failure whose text is safe to log: written here, never
+                              # taken from an exception of the system or from a file.
+                              pass
+
+
+                          def put(path, data, mode):
+                              # A temporary file beside the destination, then a rename,
+                              # so a reader never sees half a file and nothing is written
+                              # through a symlink. The file stays this process's own.
+                              tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".access-tmp")
+                              if os.path.lexists(tmp):
+                                  os.unlink(tmp)
+                              fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                              try:
+                                  with os.fdopen(fd, "wb") as handle:
+                                      os.fchmod(handle.fileno(), mode)
+                                      handle.write(data)
+                                      handle.flush()
+                                      os.fsync(handle.fileno())
+                                  os.replace(tmp, path)
+                              except BaseException:
+                                  try:
+                                      os.unlink(tmp)
+                                  except OSError:
+                                      pass
+                                  raise
+
+
+                          def write_secrets(token_dir, cookie_dir):
+                              # New at every start. token_urlsafe(24) is 24 random bytes
+                              # written as exactly 32 characters, the length the proxy
+                              # takes for a cookie secret. No trailing newline anywhere:
+                              # the bearer file is sent as a header value as it is.
+                              token = secrets.token_urlsafe(48)
+                              cookie = secrets.token_urlsafe(24)
+                              if len(cookie) != 32 or len(token) < 32:
+                                  raise Failure("the random generator returned a value of the wrong length")
+                              for directory in (token_dir, cookie_dir):
+                                  if os.path.islink(directory) or not os.path.isdir(directory):
+                                      raise Failure("a directory for the secrets is missing")
+                              put(os.path.join(token_dir, "session-token"), token.encode("ascii"), 0o444)
+                              put(os.path.join(token_dir, "bearer"), ("Bearer " + token).encode("ascii"), 0o444)
+                              put(os.path.join(cookie_dir, "cookie-secret"), cookie.encode("ascii"), 0o444)
+
+
+                          def main():
+                              token_dir = os.environ.get("HERMES_ACCESS_TOKEN_DIR", "").strip()
+                              cookie_dir = os.environ.get("HERMES_ACCESS_COOKIE_DIR", "").strip()
+                              try:
+                                  if not token_dir or not cookie_dir:
+                                      raise Failure("HERMES_ACCESS_TOKEN_DIR or HERMES_ACCESS_COOKIE_DIR is missing or empty")
+                                  write_secrets(token_dir, cookie_dir)
+                                  log("wrote a new session token and a new cookie secret for this start of the pod")
+                              except Failure as failure:
+                                  log("failed: " + str(failure))
+                                  return 1
+                              except Exception as error:
+                                  # By class name only: an exception's text can carry
+                                  # a path or a value.
+                                  log("failed: " + type(error).__name__)
+                                  return 1
+                              return 0
+
+
+                          sys.exit(main())
+                        env:
+                        - name: HERMES_ACCESS_TOKEN_DIR
+                          value: /var/lib/access/token
+                        - name: HERMES_ACCESS_COOKIE_DIR
+                          value: /var/lib/access/cookie
+                        securityContext:
+                          runAsUser: 0
+                          runAsGroup: 0
+                          allowPrivilegeEscalation: false
+                          readOnlyRootFilesystem: true
+                          capabilities:
+                            drop:
+                            - ALL
+                          seccompProfile:
+                            type: RuntimeDefault
+                        resources:
+                          requests:
+                            cpu: 20m
+                            memory: 32Mi
+                          limits:
+                            cpu: 250m
+                            memory: 64Mi
+                        volumeMounts:
                         - name: access-token
                           mountPath: /var/lib/access/token
                         - name: access-cookie
@@ -1683,12 +1846,21 @@ spec:
                       # --email-domain=*: the proxy wants an email rule; who
                       # may sign in is the issuer's decision and the required
                       # claim's, not an address's. --cookie-secure=true: the
-                      # address is always https. --cookie-refresh: how old a
+                      # address is always https. --cookie-samesite=lax: the
+                      # browser sends the session cookie on a navigation to
+                      # the address, which the return from the issuer is, and
+                      # not on requests another site makes in the background.
+                      # --cookie-name=__Host-oauth2_proxy: a browser accepts a
+                      # __Host- cookie only when it is Secure, has path / and
+                      # names no domain, so a sibling host cannot set one for
+                      # this host. Neither flag was part of the sign-in probe.
+                      # --cookie-refresh: how old a
                       # session may get before the proxy asks the issuer to
                       # refresh it; --cookie-expire: the session's longest
                       # life. The proxy refuses to start when the first is not
-                      # shorter than the second. --skip-auth-route: one per
-                      # entry of publicPaths, as an anchored regex; the proxy
+                      # shorter than the second, which the XRD's CEL rules on
+                      # session refuse first. --skip-auth-route: one per
+                      # entry of publicPaths, as the regex ^<entry>$; the proxy
                       # still adds the bearer token on those paths.
                       #
                       # It needs nothing of the pod: a read-only root
@@ -1715,6 +1887,8 @@ spec:
                         - {{ printf "--redirect-url=%s/oauth2/callback" $accessURL | quote }}
                         - "--skip-provider-button=true"
                         - "--cookie-secure=true"
+                        - "--cookie-samesite=lax"
+                        - "--cookie-name=__Host-oauth2_proxy"
                         - {{ printf "--cookie-refresh=%s" $acRefresh | quote }}
                         - {{ printf "--cookie-expire=%s" $acLifetime | quote }}
                         - "--cookie-secret-file=/var/lib/access/cookie/cookie-secret"
@@ -1807,9 +1981,10 @@ spec:
                           name: {{ $acConfigMap | quote }}
                       # The session token, as Hermes reads it and as the proxy
                       # sends it. In memory (it is never on a disk of the node)
-                      # and the pod's own: written by access-setup at every
+                      # and the pod's own: written by access-secrets at every
                       # start of the pod, gone with the pod, so a new pod has a
-                      # new token. Mounted read-only in hermes and access-proxy.
+                      # new token. Mounted read-only in hermes and access-proxy,
+                      # and not at all in access-setup.
                       - name: access-token
                         emptyDir:
                           medium: Memory
@@ -1817,7 +1992,9 @@ spec:
                       # The proxy's cookie secret, apart from the token so that
                       # the agent's container never mounts it: with it a
                       # session cookie could be forged. Same kind of volume,
-                      # mounted read-only in access-proxy only. A new pod has a
+                      # written by access-secrets and mounted read-only in
+                      # access-proxy only; no container that runs the agent's
+                      # code or Hermes's command mounts it. A new pod has a
                       # new secret, so every browser signs in again.
                       - name: access-cookie
                         emptyDir:
@@ -1932,13 +2109,14 @@ spec:
           # sees it); without, the entry has no secretName and the ingress
           # controller's default certificate does. No annotation is set: what
           # an ingress controller needs for long WebSocket connections or for
-          # the proxy's large cookies was not tried.
+          # the proxy's large cookies was not tried. The resource name has no
+          # dash, for the reason given at accessconfig.
           apiVersion: kubernetes.m.crossplane.io/v1alpha1
           kind: Object
           metadata:
-            name: {{ $name }}-access-ingress
+            name: {{ $name }}-accessingress
             annotations:
-              {{ setResourceNameAnnotation "access-ingress" }}
+              {{ setResourceNameAnnotation "accessingress" }}
           spec:
             providerConfigRef:
               kind: ProviderConfig

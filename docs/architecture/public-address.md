@@ -80,39 +80,40 @@ before a customer uses it.
 > **Changed on 2026-12-29.** The owner decided that sign-in carries over from the client's
 > website, which becomes a standard OpenID Connect provider, with no authentication code in the
 > plane. A sign-in proxy in front of the agent was probed that day and then built on a branch as
-> the block `spec.access` of a Workload (below). Two
-> earlier designs are withdrawn: the gate container of 2026-12-18, and Hermes's own OpenID
-> Connect sign-in as the door, described further below. That text stays as the record of what
-> Hermes does, with one addition: eight API paths answer without sign-in. They, the probe and
-> the build are in the [2026-12-29 report](../reports/2026-12-29.md).
+> the block `spec.access` of a Workload (below). Two earlier designs are withdrawn: the gate
+> container of 2026-12-18, and Hermes's own OpenID Connect sign-in as the door, described further
+> below. That text stays as the record of what Hermes does, with one addition: eight API paths
+> answer without sign-in. They, the probe and the build are in the
+> [2026-12-29 report](../reports/2026-12-29.md).
 
 **The sign-in proxy, `spec.access`.** Built on a branch on 2026-12-29. It is not merged, not
 deployed and has never run on a real cluster. It is proven on the native harness only, which has
-no kubelet, so no pod runs there: the harness shows the validation rules, the rendered objects,
-the status and the init container's script run on the harness host.
+no kubelet, so no pod runs there.
 
 - **What it is.** An off-the-shelf proxy, oauth2-proxy v7.15.6, runs as a second container in the
   agent's pod and does the OpenID Connect sign-in. Hermes serves the Webapp on loopback inside
-  the pod, so only the proxy's port is reachable.
-- **What the plane stores.** No secret. The token that Hermes accepts and the proxy's cookie
-  secret are generated inside the pod at every start, so a restart of the pod signs everyone out.
+  the pod, so for the Webapp, only the proxy's port is reachable. The plane stores no secret for
+  it.
 - **What is registered with the issuer.** One registration per agent, of the kind OpenID Connect
   calls a public client: PKCE (S256), no secret, and the redirect address
-  `https://<access.host>/oauth2/callback`, registered for exact match. The client, whose website
-  is to be the issuer, agreed to this on 2026-12-29, with one sign-in for the user. Its provider
-  is not built: nothing is built or tested against its issuer until it sends the address.
-- **Who is let in.** One required claim with a string value.
-- **Not proven.** A run on a real cluster, a refresh and a refused refresh, whether a refused
-  refresh closes an open WebSocket, and a real browser.
+  `https://<access.host>/oauth2/callback`, registered for exact match.
+- **What the client agreed.** The client, whose website is to be the issuer, agreed to that
+  registration on 2026-12-29, with one sign-in for the user. Its provider is not built: nothing
+  is built or tested against its issuer until it sends the address.
+- **Who is let in.** The block has to say it: one required claim with a string value, or every
+  account the issuer admits, written out as `allowAnyAccount: true`.
+- **How soon a withdrawn right ends** is not proven. Until a probe shows that a refused refresh
+  ends the session, count on the session's longest life (`session.maxLifetime`, 12 hours by
+  default).
 
-How to use the block, its limits and the full not-proven list are under
+What is rendered, how to use the block, its limits and the list of what is not proven are under
 [The sign-in proxy](../platform/workload.md#the-sign-in-proxy) on the Workload page.
 
 **Hermes's own sign-in (withdrawn as the door).** The Hermes Webapp is the browser interface of an
-agent, served by the agent's own gateway on port
-9120. Hermes's documentation describes a sign-in that the Webapp enforces itself, with a generic
-OpenID Connect provider among its choices. If the client's website can act as that provider, no
-separate gate needs to be built in front of the agent.
+agent, served by the agent's own gateway on port 9120. Hermes's documentation describes a sign-in
+that the Webapp enforces itself, with a generic OpenID Connect provider among its choices. If the
+client's website can act as that provider, no separate gate needs to be built in front of the
+agent.
 
 Run on 2026-12-21 against the pinned Hermes v0.23.4, on a real cluster
 ([report](../reports/2026-12-21.md)):

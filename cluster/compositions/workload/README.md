@@ -16,7 +16,7 @@ verify` applies the same directory.
 
 | File               | What it is                                                                                                                                                                   |
 |--------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, CEL rules on `spec`, at the schema root, on `spec.hermes.contextBundle.url`, on `spec.openclaw`, on `spec.access.oidc.scopes`, on the items of `spec.access.publicPaths` and on `spec.publish.railway.variableName` (the file holds the literal rules). |
+| `xrd.yaml`         | Namespaced v2 XRD `workloads.platform.railway.crossplane.io`, kind `Workload`, version `v1alpha1`, `defaultCompositionRef: workload-presets`, CEL rules on `spec`, at the schema root, on `spec.hermes.contextBundle.url`, on `spec.openclaw`, on `spec.access.oidc`, on `spec.access.oidc.scopes`, on `spec.access.session`, on the items of `spec.access.publicPaths` and on `spec.publish.railway.variableName` (the file holds the literal rules). |
 | `composition.yaml` | Composition `workload-presets` (label `platform.railway.crossplane.io/preset: all`): `render` (function-go-templating, one inline template with a branch per preset, the publish block and the XR status), `ready` (function-auto-ready). |
 | `README.md`        | This file.                                                                                                                                                                   |
 
@@ -95,15 +95,16 @@ verify` applies the same directory.
 | `host`                    | string           | yes      |                                              | Host of the Ingress in front of the sign-in proxy. The address is always `https://<host>`, and the redirect address to register with the issuer is `https://<host>/oauth2/callback`. Must differ from `hermes.host`. A DNS-1123 subdomain of at most 253 characters. |
 | `tlsSecretName`           | string           | no       | unset                                        | A `kubernetes.io/tls` Secret in `targetNamespace` inside the target cluster, created beforehand. Unset, the Ingress lists the host under `spec.tls` without a `secretName`, so the ingress controller's default certificate serves it. DNS-1123 label. |
 | `ingressClassName`        | string           | no       | `nginx`                                      | `ingressClassName` of that Ingress.                                                                                                                                                                                       |
-| `port`                    | integer          | no       | `9120`                                       | Port of the service inside the pod that the proxy protects, reached on `127.0.0.1`. 1 to 65535 in the schema; with `hermes` it must be 9120, where the Hermes Webapp listens (this API has no field to move it).          |
-| `proxyImage`              | string           | no       | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6`  | Image of the sign-in proxy. The default is the pinned release the sign-in was probed with; bumping it is a deliberate change here, to an exact tag, and needs the sign-in probe run again (see "Known limits"). Cannot be empty. |
+| `port`                    | integer          | no       | `9120` (in the Composition)                  | Port of the service inside the pod that the proxy protects, reached on `127.0.0.1`. 1 to 65535 in the schema, which has no default for it; with `hermes` it must be 9120, where the Hermes Webapp listens (this API has no field to move it). |
+| `proxyImage`              | string           | no       | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` (in the Composition) | Image of the sign-in proxy, an exact tag or digest. The default lives in the Composition, so a bump reaches every Workload that does not set the field; the sign-in probe must be re-run before the tag changes (see [Known limits](#known-limits)). Cannot be empty. |
 | `oidc.issuer`             | string           | yes      |                                              | The issuer's URL, exactly as its discovery document writes it (a trailing slash counts). `https://`, a lower-case DNS name, an optional port and a path of letters, digits and `._~%-/`; no query string or fragment. At most 2048 characters. Not a secret. |
 | `oidc.clientId`           | string           | yes      |                                              | The client id registered with the issuer: a public client with PKCE (S256). Letters, digits and `._-:`, at most 255 characters.                                                                                           |
 | `oidc.scopes`             | array of strings | no       | `[openid]`                                   | Scopes asked of the issuer, sent joined by spaces. 1 to 10 entries matching `^[A-Za-z0-9._:/-]+$`, no duplicates; `openid` must be among them.                                                                            |
-| `oidc.requiredClaims`     | map of strings   | no       | unset                                        | At most one entry, claim name to required value. Empty or unset, every sign-in the issuer admits is let in. With an entry, the proxy admits a visitor only when that claim of the ID token is a string equal to the value or an array of strings containing it. The plane does not interpret the claim. The name is 1 to 64 letters, digits, `_` or `-` (no dot or slash; checked by the Composition, not at admission); the value is 1 to 256 characters without quotes, backslashes, commas or control characters. |
-| `session.refreshInterval` | string           | no       | `2m`                                         | How old a session may get before the proxy asks the issuer to refresh it. A duration of hours, minutes and seconds (`^([0-9]+(s\|m\|h))+$`). Must be shorter than `session.maxLifetime`: nothing compares the two, and the proxy refuses to start otherwise. |
+| `oidc.requiredClaims`     | map of strings   | unless `oidc.allowAnyAccount` | unset                   | One entry, claim name to required value. Required unless `oidc.allowAnyAccount` is true (a CEL rule on `oidc`); an empty map counts as unset. The proxy admits a visitor only when that claim of the ID token is a string equal to the value or an array of strings containing it. The plane does not interpret the claim. The name is 1 to 64 letters, digits, `_` or `-` (no dot or slash; checked by the Composition, not at admission); the value is 1 to 256 characters without quotes, backslashes, commas, dollar signs or control characters. |
+| `oidc.allowAnyAccount`    | boolean          | no       | unset                                        | `true` admits every account the issuer admits for this client, without a required claim. It has no default: a block with neither this nor `requiredClaims` is refused, and so is one with both.                             |
+| `session.refreshInterval` | string           | no       | `2m`                                         | How old a session may get before the proxy asks the issuer to refresh it. A duration of hours, minutes and seconds, each unit at most once and in that order, up to five digits each (`^([0-9]{1,5}h)?([0-9]{1,5}m)?([0-9]{1,5}s)?$`, 2 to 18 characters: `2m`, `90s`, `1h30m`). Must be above zero and shorter than `session.maxLifetime` (two CEL rules on `session`). It is not a bound on how long a withdrawn right lasts (see [Known limits](#known-limits)). |
 | `session.maxLifetime`     | string           | no       | `12h`                                        | The longest life of the proxy's session cookie. Same form.                                                                                                                                                                |
-| `publicPaths`             | array of strings | no       | `[]`                                         | Paths served without a sign-in. At most 16 entries matching `^/[A-Za-z0-9/_.-]*$`, no duplicates. An entry ending with `/` is a prefix, any other one exact path. `/` alone and paths under `/oauth2/` are refused.          |
+| `publicPaths`             | array of strings | no       | `[]`                                         | Paths served without a sign-in, each one exact path. At most 16 entries matching `^/[A-Za-z0-9/_.-]*$`, no duplicates. Refused: an entry ending with `/` (and so `/` alone), `/api` and every path under `/api/`, an entry containing `..` or `//`, and paths under `/oauth2/`. A request to a public path reaches Hermes with the deployment's token, so list only paths that are safe to expose to anyone. |
 
 `spec.publish.railway` (optional; only with `preset: hermes` and its `host` and `tlsSecretName`):
 
@@ -160,9 +161,20 @@ port the Hermes Webapp listens on, and it is not configurable here; leave spec.a
 unset`); and `access.host` differs from `hermes.host` when both are set (message
 `spec.access.host must differ from spec.hermes.host: one host is the agent's API and the other the
 sign-in proxy, each with its own Ingress; use two host names`). One rule on
-`spec.access.oidc.scopes` requires `openid` in the list, and two on each item of
-`spec.access.publicPaths` refuse `/` and anything under `/oauth2/`. The literal rules, and so
-their number, are in `xrd.yaml`.
+`spec.access.oidc.scopes` requires `openid` in the list. Two rules on `spec.access.oidc` say who
+is let in: `requiredClaims` has one entry or `allowAnyAccount` is true (message `spec.access.oidc
+requires requiredClaims, or allowAnyAccount: true to admit every account the issuer admits for
+this client`), and not both (message `spec.access.oidc.requiredClaims and
+spec.access.oidc.allowAnyAccount: true cannot be set together: one admits only accounts with the
+claim and the other every account; remove one`). Two rules on `spec.access.session` compare the
+durations with CEL's `duration()`, after the defaults `2m` and `12h` have been filled in:
+`refreshInterval` is above zero (message `spec.access.session.refreshInterval must be longer than
+zero: with a zero interval the sign-in proxy never asks the issuer again; set a duration such as
+2m`) and below `maxLifetime` (message `spec.access.session.refreshInterval must be shorter than
+spec.access.session.maxLifetime (defaults 2m and 12h): the sign-in proxy refuses to start
+otherwise; shorten refreshInterval or lengthen maxLifetime`). Four rules on each item of
+`spec.access.publicPaths` refuse an entry that ends with `/`, `/api` and anything under `/api/`,
+an entry containing `..` or `//`, and anything under `/oauth2/`. The literal rules, and so their number, are in `xrd.yaml`.
 
 `status`:
 
@@ -226,8 +238,8 @@ does not order). The Release's `metadata.name` is `spec.helm.releaseName` or the
 | `hermes`    | `deployment`              | `Object`  | `apps/v1 Deployment <name>`: 1 replica, strategy `Recreate`, labels `app.kubernetes.io/name: hermes-agent`, `app.kubernetes.io/instance: <name>`; pod spec with `automountServiceAccountToken: false` and `securityContext.seccompProfile.type: RuntimeDefault`; container `hermes` from `image` with `securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL], add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]}, seccompProfile: {type: RuntimeDefault}}` (the image starts as root and drops to uid 10000 through s6-overlay, so `runAsNonRoot` cannot be set; `readOnlyRootFilesystem` is untested and not set; see [The hermes container's capabilities](#the-hermes-containers-capabilities)), `args: [gateway, run]`, env `API_SERVER_ENABLED=true`, `API_SERVER_HOST=0.0.0.0`, `API_SERVER_PORT=8642`, `HERMES_HOME=/opt/data`, `envFrom` the Secret, port `api` 8642, `/opt/data` from the PVC, TCP readiness probe on 8642 (20 s initial delay, every 10 s), requests = limits from `resources`. `dependsOn` the Namespace, Secret and PVC Objects. | `DeriveFromCelQuery`: `object.?status.?conditions.orValue([]).exists(c, c.type == 'Available' && c.status == 'True')` |
 | `hermes`    | `service`                 | `Object`  | `v1 Service <name>`, ClusterIP, port 8642 to 8642, selecting the labels.                                                                                                                                                              | default (`SuccessfulCreate`)                                    |
 | `hermes`    | `ingress`                 | `Object`  | Only when `host` is set: `networking.k8s.io/v1 Ingress <name>`, `ingressClassName`, one rule `host` -> service `<name>:8642`, path `/` Prefix; with `tlsSecretName`, `spec.tls: [{hosts: [<host>], secretName: <tlsSecretName>}]`.      | default (`SuccessfulCreate`)                                    |
-| `hermes`    | `access-config`           | `Object`  | Only when `spec.access` is set: `v1 ConfigMap <name>-access-proxy` with two keys, `oauth2-proxy.yaml` (the sign-in proxy's configuration) and `client-secret` (empty: the client is a public one). No secret in it. `dependsOn` the Namespace Object. With it the Deployment gets the pod-template annotation `checksum/access-config`, the init container `access-setup`, the container `access-proxy` and three volumes, and the Service a second port, `access` 4180 (see [Access through a sign-in proxy](#access-through-a-sign-in-proxy)). | default (`SuccessfulCreate`)                                    |
-| `hermes`    | `access-ingress`          | `Object`  | Only when `spec.access` is set: `networking.k8s.io/v1 Ingress <name>-access`, `access.ingressClassName`, one rule `access.host` -> service `<name>:4180`, path `/` Prefix; always `spec.tls: [{hosts: [<access.host>]}]`, with `secretName: <access.tlsSecretName>` when that is set. `dependsOn` the Namespace Object. | default (`SuccessfulCreate`)                                    |
+| `hermes`    | `accessconfig`            | `Object`  | Only when `spec.access` is set: `v1 ConfigMap <name>-access-proxy` with two keys, `oauth2-proxy.yaml` (the sign-in proxy's configuration) and `client-secret` (empty: the client is a public one). No secret in it. `dependsOn` the Namespace Object. With it the Deployment gets the pod-template annotation `checksum/access-config`, the init containers `access-setup` and `access-secrets`, the container `access-proxy` and three volumes, and the Service a second port, `access` 4180 (see [Access through a sign-in proxy](#access-through-a-sign-in-proxy)). | default (`SuccessfulCreate`)                                    |
+| `hermes`    | `accessingress`           | `Object`  | Only when `spec.access` is set: `networking.k8s.io/v1 Ingress <name>-access`, `access.ingressClassName`, one rule `access.host` -> service `<name>:4180`, path `/` Prefix; always `spec.tls: [{hosts: [<access.host>]}]`, with `secretName: <access.tlsSecretName>` when that is set. `dependsOn` the Namespace Object. | default (`SuccessfulCreate`)                                    |
 | `openclaw`  | `secret`                  | `Object`  | `v1 Secret <name>-env` (`type: Opaque`); its `data` is copied by provider-kubernetes from `spec.openclaw.secretRef`, by the same mechanism as the hermes Secret (below). `dependsOn` the Namespace Object.                               | default (`SuccessfulCreate`)                                    |
 | `openclaw`  | `config`                  | `Object`  | `v1 ConfigMap <name>-config` with two keys: `openclaw.json` (OpenClaw's own Kubernetes config with `gateway.bind: "lan"` and, when `host` is set, `gateway.controlUi.allowedOrigins: ["https://<host>"]`, which is `status.endpoint`, and `gateway.trustedProxies` from `spec.openclaw.trustedProxies`) and `AGENTS.md` (OpenClaw's own text). The init container copies each to the state volume only when it is missing there. | default (`SuccessfulCreate`)                                    |
 | `openclaw`  | `pvc`                     | `Object`  | `PersistentVolumeClaim <name>-data`, ReadWriteOnce, `volumeSize`, `storageClassName` when set.                                                                                                                                         | default (`SuccessfulCreate`)                                    |
@@ -621,14 +633,22 @@ additions to the Deployment and the Service:
 
 | Where                         | What                                                                                                                                                                                                                 |
 |-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Object` `<xr name>-access-config`  | `v1 ConfigMap <name>-access-proxy`: `oauth2-proxy.yaml`, the proxy's configuration, and `client-secret`, an empty key mounted as the client secret file of a public client. No secret.                          |
-| `Object` `<xr name>-access-ingress` | `networking.k8s.io/v1 Ingress <name>-access`: `access.host`, path `/`, to the Service port `access`. Always with `spec.tls` for the host; `secretName` only with `access.tlsSecretName`.                        |
+| `Object` `<xr name>-accessconfig`   | `v1 ConfigMap <name>-access-proxy`: `oauth2-proxy.yaml`, the proxy's configuration, and `client-secret`, an empty key mounted as the client secret file of a public client. No secret.                          |
+| `Object` `<xr name>-accessingress`  | `networking.k8s.io/v1 Ingress <name>-access`: `access.host`, path `/`, to the Service port `access`. Always with `spec.tls` for the host; `secretName` only with `access.tlsSecretName`.                        |
 | Service `<name>`              | A second port, `access` 4180. Port `api` 8642 is unchanged. Port 9120 is not exposed.                                                                                                                                 |
 | Deployment, pod template      | The annotation `checksum/access-config`, the SHA-256 of the proxy's configuration: the proxy reads it at start only, so a change has to replace the pod. No `dependsOn` on the ConfigMap Object: provider-kubernetes keeps its finalizer on a referenced Object after the reference is dropped, so removing `spec.access` from a live Workload left that Object in deletion (seen on the harness, 2026-12-29). |
-| Deployment, init container `access-setup` | The agent's image with `/usr/bin/python3 -I -c <script>`, after `context-bundle` when both exist. Seeds `config.yaml`, sets the Webapp's three settings, generates the two secrets (below).              |
+| Deployment, init container `access-setup` | The agent's image with `/usr/bin/python3 -I -c <script>`, after `context-bundle` when both exist. Mounts the data volume only. Seeds `config.yaml` and sets the Webapp's three settings (below).          |
+| Deployment, init container `access-secrets` | The agent's image with `/usr/bin/python3 -I -c <script>`, after `access-setup`. Mounts `access-token` and `access-cookie` only. Generates the two secrets (below).                                      |
 | Deployment, container `hermes` | One more variable, `HERMES_DASHBOARD_SESSION_TOKEN=file:/var/lib/access/token/session-token` (a path, not the token), and the volume `access-token`, read-only, at `/var/lib/access/token`. Nothing else changes; port 9120 is not listed. |
 | Deployment, container `access-proxy` | `access.proxyImage`, port `access` 4180, readiness and liveness probes on `/ping`, requests of 20m CPU and 64Mi memory under a 128Mi memory limit, `securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}`. Mounts, all read-only: `access-config` at `/etc/access-proxy`, `access-token` at `/var/lib/access/token`, `access-cookie` at `/var/lib/access/cookie`. |
 | Deployment, volumes           | `access-config` (the ConfigMap), `access-token` and `access-cookie` (each an `emptyDir` with `medium: Memory` and `sizeLimit: 1Mi`).                                                                                  |
+
+The two `Object`s are named without a dash in the resource name (`accessconfig`,
+`accessingress`), so they cannot collide on the plane with an `Object` of another `Workload` in
+the same namespace. Inside the target cluster one overlap remains: a `Workload` named
+`<name>-access` with the same target namespace renders its own Ingress `<name>-access` (and one
+named `<name>-access-proxy` could bring a ConfigMap of that name), which is one more reason for
+one `Workload` per `targetNamespace` (see [Tenancy and ordering](#tenancy-and-ordering)).
 
 `status.access.url` is `https://<access.host>` and the `AccessConfigured` condition is `True`
 with reason `Rendered`. Both say what was rendered. The plane cannot see whether the issuer
@@ -638,7 +658,8 @@ publishes the agent's API endpoint only (`https://<hermes.host>`), never this ad
 **The path of a request.** Ingress `<name>-access` -> Service port 4180 -> `access-proxy` ->
 `127.0.0.1:9120`, the Webapp. A visitor without a session is sent to the issuer
 (`--skip-provider-button`), comes back to `https://<host>/oauth2/callback`, and gets the proxy's
-session cookie (`Secure`, at most `session.maxLifetime` old). The proxy adds `Authorization:
+session cookie (named `__Host-oauth2_proxy`, `Secure`, `SameSite=Lax`, at most
+`session.maxLifetime` old). The proxy adds `Authorization:
 Bearer <token>` to every request it passes on, and Hermes admits that token as its "deployment
 session token". Hermes never sees the visitor's identity: for Hermes every admitted request is
 the same deployment.
@@ -647,46 +668,67 @@ the same deployment.
 
 - Arguments: `--alpha-config=/etc/access-proxy/oauth2-proxy.yaml`, `--email-domain=*`,
   `--redirect-url=https://<host>/oauth2/callback`, `--skip-provider-button=true`,
-  `--cookie-secure=true`, `--cookie-refresh=<session.refreshInterval>`,
-  `--cookie-expire=<session.maxLifetime>`,
+  `--cookie-secure=true`, `--cookie-samesite=lax`, `--cookie-name=__Host-oauth2_proxy`,
+  `--cookie-refresh=<session.refreshInterval>`, `--cookie-expire=<session.maxLifetime>`,
   `--cookie-secret-file=/var/lib/access/cookie/cookie-secret`, and one `--skip-auth-route=<regex>`
-  per entry of `publicPaths`.
+  per entry of `publicPaths`, in that order.
 - `oauth2-proxy.yaml`: the server on `0.0.0.0:4180`; one upstream, `/` to
   `http://127.0.0.1:9120`; `injectRequestHeaders` with `Authorization` read from the file
   `/var/lib/access/token/bearer`; one provider of type `oidc` with `clientID`, `clientSecretFile`
   (the empty file), `code_challenge_method: S256`, `scope` (the scopes joined by spaces) and
   `oidcConfig` with `issuerURL`, `userIDClaim: sub`, `emailClaim: sub`,
   `insecureAllowUnverifiedEmail: true` and `audienceClaims: [aud]`. With a required claim, its
-  name is `oidcConfig.groupsClaim` and its value the one entry of `allowedGroups`.
+  name is `oidcConfig.groupsClaim` and its value the one entry of `allowedGroups`; with
+  `allowAnyAccount: true` neither key is written.
 - **Different from the probe, and not proven:** `emailClaim: sub` with
   `insecureAllowUnverifiedEmail: true`. The probe asked the issuer for the email scope. Here the
-  subject stands in for the address, so that an issuer needs no email claim at all.
+  subject stands in for the address, so that an issuer needs no email claim at all. The two
+  cookie flags `--cookie-samesite=lax` and `--cookie-name=__Host-oauth2_proxy` were not part of
+  the probe either.
 
-**Public paths.** An entry of `publicPaths` that ends with `/` becomes the prefix regex
-`^<entry>`, any other entry the exact regex `^<entry>$`, each with its dots escaped (`/healthz`
-gives `^/healthz$`, `/hooks/` gives `^/hooks/`, `/v1.0/ping` gives `^/v1\.0/ping$`). Anyone on the
-internet reaches these paths, and the proxy still adds the bearer token on them, so Hermes treats
-such a request as signed in. List only paths that are meant to be open. For reference, the paths
-Hermes itself serves without a sign-in (`/api/health`, `/api/status` and others, read in the image
-on 2026-12-29) are behind the proxy's sign-in too unless they are listed here.
+**Who is let in.** It has to be said in the block. Either `oidc.requiredClaims` holds one entry,
+and only an account whose ID token carries that claim is admitted, or `oidc.allowAnyAccount` is
+`true`, and every account the issuer admits for this client reaches the agent. A block with
+neither is refused, and so is one with both (two CEL rules on `oidc`; the template repeats both
+with a `fail`), so an agent is never open to every account of the issuer by omission.
 
-**The init container `access-setup`.** It runs before the agent, as root with `ALL` capabilities
+**Public paths.** Every entry of `publicPaths` is one exact path and becomes the regex
+`^<entry>$` with its dots escaped (`/healthz` gives `^/healthz$`, `/v1.0/ping` gives
+`^/v1\.0/ping$`). There is no prefix form: an entry that ends with `/` is refused, and so are
+`/api`, every path under `/api/` and every path under `/oauth2/` (CEL rules, repeated by the
+template). Anyone on the internet reaches a public path, and a request to one reaches Hermes with
+the deployment's token, as if it were signed in. So list only paths that are safe to expose to
+anyone. The paths Hermes itself serves without a sign-in (`/api/health`, `/api/status` and
+others, read in the image on 2026-12-29) are under `/api/`, so they cannot be made public here
+and stay behind the proxy's sign-in.
+
+**The two init containers.** The set-up runs before the agent in two init containers, after
+`context-bundle` when that exists: `access-setup`, then `access-secrets`. They are two because of
+what the first one runs. Hermes's own command may load code from the data volume, which the agent
+can write, so that volume is treated as hostile. The container that runs Hermes's command never
+has the secrets mounted: `access-setup` mounts the data volume and nothing else. The secrets are
+written by a later container, `access-secrets`, which the kubelet starts only after
+`access-setup` has exited 0, that is after every process of the first has ended; it mounts the
+two secret volumes and nothing else, runs no other program and reads nothing from the data
+volume. The second half of this, the order and the end of the first container's processes, is
+how init containers work and has not been run for this pod.
+
+**The init container `access-setup`.** It runs as root with `ALL` capabilities
 dropped but four (`CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID`, all allowed by Pod Security
 `baseline`), `allowPrivilegeEscalation: false` and the `RuntimeDefault` seccomp profile. Its
 variables are `HERMES_HOME=/opt/data`, `HERMES_ACCESS_PUBLIC_URL=https://<access.host>`,
-`HERMES_ACCESS_TOKEN_DIR=/var/lib/access/token`,
-`HERMES_ACCESS_COOKIE_DIR=/var/lib/access/cookie`,
-`HERMES_ACCESS_HERMES_BIN=/opt/hermes/bin/hermes` and
+`HERMES_ACCESS_IMAGE=<the agent's image>`, `HERMES_ACCESS_HERMES_BIN=/opt/hermes/bin/hermes` and
 `HERMES_ACCESS_CONFIG_EXAMPLE=/opt/hermes/cli-config.yaml.example`; it has no `envFrom`, so these
-six are its whole environment and nothing of the tenant's Secret reaches it. The last two name
+five are its whole environment and nothing of the tenant's Secret reaches it. The last two name
 the two files of the image the script uses. They are fixed text in the Composition (no field of
 the `Workload` reaches them), and the script has no default for them: it fails when one is unset
 (`<variable> is missing or empty`) or does not start with `/` (`<variable> is not an absolute
 path`), as the `context-bundle` script does for its own variables. They are variables only so
-that the harness, which has no kubelet, can run the script on a host with stand-ins. Its limits are the
-agent's (`resources.cpuLimit` or `resources.cpu`, and `resources.memory`), because the calls
-below load the whole agent; its requests are 50m CPU and 64Mi memory, so `resources.cpu` or a
-`cpuLimit` below 50m, or a `memory` below 64Mi, makes the pod invalid. In order:
+that the harness, which has no kubelet, can run the script on a host with stand-ins. Its one
+mount is the data volume at `/opt/data`. Its limits are the agent's (`resources.cpuLimit` or
+`resources.cpu`, and `resources.memory`), because the calls below load the whole agent; its
+requests are 50m CPU and 64Mi memory, so a CPU limit (`cpuLimit`, or `cpu` when unset) below 50m,
+or a `memory` below 64Mi, makes the pod invalid. In order:
 
 1. **The volume's top directory.** On a fresh volume it is root-owned, and Hermes, as uid 10000,
    could not write its configuration into it. The script gives that one directory, not its
@@ -700,22 +742,39 @@ below load the whole agent; its requests are 50m CPU and 64Mi memory, so `resour
    times as uid and gid 10000, with `HERMES_HOME`
    and `HOME` on the volume: `webapp.enabled true`, `webapp.host 127.0.0.1` and
    `webapp.public_url https://<access.host>`. A call took about a minute at 250m CPU when it was
-   tried by hand. So the script records the SHA-256 of the three wanted values in
-   `/opt/data/.access-config` (one line, `settings-sha256: <hex>`) and skips the calls when the
-   marker matches and `config.yaml` was already there. The marker is removed before the calls and
-   written after the third. Each call is cut off after 300 seconds, so a start that sets
-   everything ends within 15 minutes. The marker spares time and guards nothing: the agent owns
-   the volume and can rewrite the marker and `config.yaml`.
-4. **The two secrets.** A session token (`secrets.token_urlsafe`, 48 random bytes) is written as
-   `/var/lib/access/token/session-token` and, with `Bearer ` before it and no newline, as
-   `/var/lib/access/token/bearer`; a cookie secret of exactly 32 characters as
-   `/var/lib/access/cookie/cookie-secret`. All three have mode 0444. They are written last, so a
-   failed set-up leaves none.
+   tried by hand. So the script records a SHA-256 in `/opt/data/.access-config` (one line,
+   `settings-sha256: <hex>`) and skips the calls when the marker matches and `config.yaml` was
+   already there. The digest is of the agent's image and the three wanted values, as the text
+   `image=<image>`, `webapp.enabled=true`, `webapp.host=127.0.0.1` and
+   `webapp.public_url=https://<access.host>`, each line ended by a newline. So a change of
+   `spec.hermes.image` or of `access.host` sets the three again. The marker is removed before the
+   calls and written after the third. Each call is cut off after 300 seconds, so a start that
+   sets everything ends within 15 minutes. The marker spares time and guards nothing: the agent
+   owns the volume and can rewrite the marker and `config.yaml` (see
+   [Known limits](#known-limits)).
 
-Any failure prints one line, `access-setup: failed: <reason>`, and exits 1, so the agent does not
-start; the kubelet restarts the init container. The script logs neither secret. An image set
+Any failure prints one line, `access-setup: failed: <reason>`, and exits 1, so `access-secrets`
+does not run and the agent does not start; the kubelet restarts the init container. An image set
 through `spec.hermes.image` must have `/usr/bin/python3` (3.9 or later), `/opt/hermes/bin/hermes`
 and the example file, and start as root.
+
+**The init container `access-secrets`.** The agent's image again, with
+`/usr/bin/python3 -I -c <script>` and the standard library only. Its variables are
+`HERMES_ACCESS_TOKEN_DIR=/var/lib/access/token` and
+`HERMES_ACCESS_COOKIE_DIR=/var/lib/access/cookie`, with no `envFrom`; its mounts are
+`access-token` and `access-cookie` at those two paths, and nothing else. It writes a session
+token (`secrets.token_urlsafe`, 48 random bytes) as `/var/lib/access/token/session-token` and,
+with `Bearer ` before it and no newline, as `/var/lib/access/token/bearer`, and a cookie secret
+of exactly 32 characters as `/var/lib/access/cookie/cookie-secret`. All three have mode 0444. It
+runs as root (`runAsUser: 0`, `runAsGroup: 0`) with `ALL` capabilities dropped and none added,
+`allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` and the `RuntimeDefault`
+seccomp profile. Root, because the top directory of an `emptyDir` is root's and the pod has no
+`fsGroup` (setting one would change the `hermes` container); no capability, because the owner of
+a directory needs none to write into it. Requests are 20m CPU and 32Mi memory under limits of
+250m and 64Mi, fixed. On success it prints `access-secrets: wrote a new session token and a new
+cookie secret for this start of the pod`; any failure prints one line, `access-secrets: failed:
+<reason>`, and exits 1, so the agent does not start. The script logs neither secret. This
+container has not been run in a pod.
 
 **The trust boundaries.**
 
@@ -728,8 +787,15 @@ and the example file, and start as root.
 - **The agent can read its own token.** The `hermes` container mounts `access-token`, because
   Hermes has to read the token; so does any code the agent runs. With it, a caller inside the pod
   is admitted by the Webapp, which the agent could reach without it too. The agent cannot read the
-  cookie secret: `access-cookie` is mounted in `access-proxy` only, so it cannot forge a session
-  cookie for the proxy.
+  cookie secret: `access-cookie` is mounted in `access-secrets`, which writes it, and in
+  `access-proxy`, and nowhere else, so the agent cannot forge a session cookie for the proxy.
+- **The container that runs Hermes's command never has the secrets mounted.** `access-setup`
+  runs `hermes config set`, a program that may load code from the data volume, and the agent can
+  write that volume. It mounts the data volume only. The secrets are written by a later
+  container, `access-secrets`, after every process of the first has ended, and that container
+  neither mounts the data volume nor starts another program. What remains is the image:
+  `access-secrets` runs `spec.hermes.image`, so whoever chooses the image chooses what runs
+  there.
 - **Nothing else in the cluster reaches the Webapp.** Hermes listens on `127.0.0.1:9120`, so a pod
   that reaches the agent's pod IP on 9120 gets no answer. What the cluster can reach is the proxy
   on 4180, which demands the sign-in, and the agent's API on 8642 with its own bearer key, as
@@ -738,51 +804,80 @@ and the example file, and start as root.
 - **File modes are 0444.** The token's readers are two different users (uid 10000 and the proxy
   image's own non-root user, whose id the Composition does not know). What bounds them is the
   mount: `access-token` is in `hermes` and `access-proxy`, `access-cookie` in `access-proxy` alone,
-  both read-only there, and only `access-setup` can write them.
+  both read-only there, and only `access-secrets` can write them.
 - **Whoever administers the target cluster, or can exec into the pod, can read both.**
-- **The claim is the Workload author's.** Without `requiredClaims`, every account the issuer
-  admits for that client reaches the agent. The plane does not check that a claim is set.
+- **The claim is the Workload author's.** The plane does not interpret it. With
+  `allowAnyAccount: true` in its place, every account the issuer admits for that client reaches
+  the agent; that has to be written out, and a block that says neither is refused.
 
 **What is not proven.**
 
-- **Any run of this rendering on a real cluster**: the three containers in one pod, the init
-  script under a kubelet as root with Hermes's own command (on the harness it ran on the host,
+- **Any run of this rendering on a real cluster**: the containers in one pod, the two init
+  scripts under a kubelet (the first as root with Hermes's own command, the second as root
+  without a capability on a read-only root filesystem; on the harness the first ran on the host,
   not as root, with a stand-in for that command), the proxy under this security context with a
   read-only root filesystem, and the two Ingresses side by side. The harness, which runs no Pod,
-  proves the CEL rules, the template's `fail`s, the rendered objects and the status; see
-  `hack/fixtures/workload/README.md`, "The sign-in proxy".
+  proves the CEL rules, the template's refusal of a claim name, the rendered objects and the
+  status; see `hack/fixtures/workload/README.md`, "The sign-in proxy".
+- **The probe's agent also had Hermes's password sign-in configured.** That the Webapp starts
+  with only the deployment token (the public address set, no other sign-in provider) is read in
+  the pinned Hermes v0.23.4 source, where the session-token provider registers whenever
+  `HERMES_DASHBOARD_SESSION_TOKEN` is set. It has not been run.
+- **The `file:` form of `HERMES_DASHBOARD_SESSION_TOKEN`** is likewise read in that source, not
+  run.
 - **`emailClaim: sub`** with `insecureAllowUnverifiedEmail: true` (above).
+- **`--cookie-samesite=lax` and `--cookie-name=__Host-oauth2_proxy`.** Neither flag was part of
+  the probe.
 - **A refresh, and a refused refresh.** The probe's issuer stopped answering at every refresh
-  request, so whether a refused refresh ends the session after `refreshInterval` is not shown.
+  request, so that a refused refresh ends the session is not proven. Until a probe shows
+  otherwise, a withdrawn right may last as long as the ID token is valid, bounded by
+  `maxLifetime`.
 - **Whether a refused refresh closes an open WebSocket.**
 - **A real browser**, cookies over HTTPS, and anything through a CDN.
 - **The ingress controller.** No annotation is set on the Ingress. What ingress-nginx needs for
   long WebSocket connections or for the proxy's large cookies was not tried.
-- **A request with `..` in its path against a prefix entry of `publicPaths`.** Whether the proxy
-  matches the path before or after it is normalised was not checked; until it is, prefer exact
-  entries.
+- **A request whose path is not in its plain form against `publicPaths`** (`..`, a doubled `/`,
+  percent-encoding). Whether the proxy matches the path before or after it is normalised was not
+  checked. An entry itself cannot contain `..` or `//` (a CEL rule), so the open question is the
+  request's path, not the entry.
+- **The two CEL rules on `session`** rest on CEL's `duration()` taking every string the fields'
+  pattern admits. That is read from Go's duration syntax, which `duration()` uses; the harness is
+  what shows it.
 
-**Known limits.**
+#### Known limits
 
 - **One required claim**, matched as a string or as a member of an array of strings. No second
   claim, no pattern, no nested claim (no dot in the name).
 - **No confidential client.** The client is a public one with PKCE; there is no `clientSecretRef`
   yet. The empty client secret file is a workaround that the proxy's maintainers do not support,
-  and static header injection is an alpha setting of the proxy whose format may change. So
-  `proxyImage` is pinned, and the sign-in probe has to be run again before any version change: a
-  break there stops every visitor.
+  and static header injection is an alpha setting of the proxy whose format may change. So the
+  proxy's image is pinned, in the Composition, and the sign-in probe has to be run again before
+  any version change: a break there stops every visitor. A bump of that pin reaches every
+  `Workload` that does not set `proxyImage` and replaces its pod.
 - **`hermes` only.** A CEL rule refuses the block with another preset, and `port` is fixed at
   9120.
-- **Public paths are exact or prefix.** No wildcard, no method, no regex of the user's.
-- **`refreshInterval` and `maxLifetime` are not compared.** The proxy refuses to start when the
-  first is not shorter than the second; the pod then crash-loops and the `Workload` is not Ready.
+- **Public paths are exact.** No prefix, no wildcard, no method, no regex of the user's, and
+  nothing under `/api/`.
+- **`refreshInterval` is not how soon a withdrawn right ends.** See "A refresh, and a refused
+  refresh" above: until that is probed, count on `maxLifetime`.
+- **The durations are compared at admission only.** Two CEL rules refuse a `refreshInterval` that
+  is zero or not shorter than `maxLifetime`; the template does not repeat them. With the rules
+  absent the proxy would refuse to start, and the pod would crash-loop.
 - **The issuer has to answer when the pod starts.** The proxy fetches the discovery document at
   start and exits without it, which keeps the pod, and so the `Workload`, from becoming Ready (the
   agent's API included, since readiness is the pod's). While it runs, a request whose session is
   due for a refresh waits for the issuer (seen on the probe: about 20 seconds, then the sign-in
   redirect).
-- **A change of `access.host` costs three slow calls** at the next start, since the public
-  address is one of the recorded settings.
+- **The rollback is to remove `spec.access`.** When the proxy keeps the pod not Ready (an issuer
+  that does not answer, a proxy that does not start, an init container that keeps failing),
+  removing the block renders the pod without the proxy and the two init containers, and the
+  agent's API comes back at the next start (expected Deployment behaviour, not run).
+- **A change of `access.host` or of `spec.hermes.image` costs three slow calls** at the next
+  start, since the public address and the image are part of what the marker records.
+- **A `webapp.*` setting the agent changes later is not set again while the marker matches.** The
+  three settings are asserted when the marker is missing or records another digest, not at every
+  start. The agent owns `config.yaml` and the marker, so it can change a setting and keep the
+  marker; the next start then skips the calls.
 - **Removing `spec.access` does not undo the settings on the volume.** `webapp.enabled` and the
   other two stay in `config.yaml`; without the token variable Hermes keeps the Webapp off
   (expected from the probe, not run).
@@ -802,11 +897,10 @@ spec:
       clientId: agent-dev
       scopes: [openid, offline_access]    # what yields a refresh token depends on the issuer
       requiredClaims:
-        agent: agent-dev                  # at most one; the name and its meaning are the issuer's
-    publicPaths:
-    - /api/health
-    # port, proxyImage, ingressClassName and session take their defaults
-    # (9120, the pinned proxy, nginx, refreshInterval 2m, maxLifetime 12h)
+        agent: agent-dev                  # one entry; the name and its meaning are the issuer's
+      # or, in place of requiredClaims, allowAnyAccount: true (every account of the issuer)
+    # port, proxyImage, ingressClassName, session and publicPaths take their defaults
+    # (9120, the pinned proxy, nginx, refreshInterval 2m, maxLifetime 12h, no public path)
 ```
 
 ### What the live run showed
@@ -1502,8 +1596,13 @@ OpenClaw's own Kubernetes manifests and install pages.
   estimate) when the XRD becomes `Established`, the template when the fixtures reconcile.
 - **`spec.access`, proven on the harness only** (2026-12-29). The schema, the CEL rules, the
   hermes branch's rendering and the init script (on the host, with a stand-in for Hermes's own
-  command) were run on the harness; nothing of it has run on a real cluster. What the probe of that day showed about the parts, and
-  the list of what is open, are in
+  command) were run on the harness; nothing of it has run on a real cluster. The changes of the
+  PR #57 review were run on the harness too, in the same way (rendering, admission and the two scripts on the
+  host): the
+  second init container `access-secrets`, the rules on `spec.access.oidc` and
+  `spec.access.session`, exact public paths, the two cookie flags, the image in the marker's
+  digest, the renamed `Object`s and the proxy image's default in the Composition. What the probe
+  of that day showed about the parts, and the list of what is open, are in
   [Access through a sign-in proxy](#access-through-a-sign-in-proxy).
 - **Publish, mechanism run on the harness with stand-ins** (2026-12-03 and 2026-12-04, recorded in
   `docs/architecture/terraform-concepts.md`): a template that requests a cluster-scoped object by

@@ -1413,19 +1413,30 @@ Connect sign-in. The design points, one clause each:
 
 - **An off-the-shelf proxy, no code of the plane's.** oauth2-proxy v7.15.6 runs as a second
   container in the agent's pod; the block names an issuer and a client, not a product.
-- **In the pod, not beside it**, so that Hermes can serve the Webapp on loopback and only the
-  proxy's port is reachable.
-- **The plane stores no secret for it.** An init container generates the token that Hermes
-  accepts and the proxy's cookie secret at every pod start, so a restart signs everyone out.
+- **In the pod, not beside it**, so that Hermes can serve the Webapp on loopback and, for the
+  Webapp, only the proxy's port is reachable. The agent's API port 8642 is reachable as before.
+- **The plane stores no secret for it.** The token that Hermes accepts and the proxy's cookie
+  secret are generated in the pod at every start, so a restart signs everyone out.
+- **Two init containers, so that the container that runs Hermes's own command never has the
+  secrets mounted.** `access-setup` writes the Webapp settings and has only the data volume,
+  which the agent can write. `access-secrets` runs after it, writes the token and the cookie
+  secret, and has only the two secret volumes.
 - **A public client with PKCE and no client secret**, so no secret of the issuer is in the
   cluster. A confidential client is not supported yet.
-- **One required claim with a string value** decides who is let in.
-- **The proxy image is pinned to an exact tag.** Running without a client secret is a workaround
-  its maintainers do not support, so the sign-in probe is run again before the tag changes.
+- **Who is let in has to be said.** One required claim with a string value, or
+  `oidc.allowAnyAccount: true`; a block with neither, or with both, is refused.
+- **The proxy image is pinned to an exact tag, in the Composition.** `proxyImage` has no stored
+  default, so a bump reaches every Workload that does not set the field. Running without a
+  client secret is a workaround its maintainers do not support, so the sign-in probe is run
+  again before the tag changes.
 - **Rules at admission.** Three on `spec` (the block only with `hermes`, its `port` 9120, its
-  `host` different from `hermes.host`), one on the scopes and two on the public paths.
+  `host` different from `hermes.host`), one on the scopes, two on `oidc` (who is let in), two on
+  `session` (`refreshInterval` above zero and shorter than `maxLifetime`) and those on each
+  public path (exact paths only, nothing under `/api/` or `/oauth2/`). The literal rules are in
+  [`xrd.yaml`](../../cluster/compositions/workload/xrd.yaml).
 
-It adds two composed Objects, a ConfigMap and a second Ingress, and reports
+It adds two composed Objects, `<name>-accessconfig` (a ConfigMap) and `<name>-accessingress` (a
+second Ingress), and reports
 `status.access.url` and the condition `AccessConfigured`, which say what was rendered and not
 that a sign-in works. The contract is in
 [Access through a sign-in proxy](../../cluster/compositions/workload/README.md#access-through-a-sign-in-proxy)

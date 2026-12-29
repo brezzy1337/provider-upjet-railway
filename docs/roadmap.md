@@ -299,9 +299,9 @@ Decided 2026-11-26. In order:
         (the owner): the Webapp reached through the client's website, the load balancer and
         ingress beside it, the Cloudflare domain last; items 1 and 2 follow. Background, findings and
         sources are on [A public address for an agent](architecture/public-address.md).
-        **The sign-in proxy, `spec.access`, was built on a branch on 2026-12-29:
-        harness-proven (531 PASS, 0 FAIL, 7 SKIP), not merged, not deployed, not run on a real cluster.**
-        The rest of this item is not built.
+        **The sign-in proxy, `spec.access`, was built on a branch on 2026-12-29: harness-proven
+        (531 PASS, 0 FAIL, 7 SKIP in the run before the PR's review round), not merged, not
+        deployed, not run on a real cluster.** The rest of this item is not built.
         - Behind the address runs the Hermes Webapp, not the deprecated dashboard: on 2026-12-19
           Hermes v0.23.4 served it on `127.0.0.1:9120` as the unprivileged `hermes` user once
           `webapp.enabled` was set by hand.
@@ -315,21 +315,14 @@ Decided 2026-11-26. In order:
           Probed on 2026-12-29 ([report](reports/2026-12-29.md)): oauth2-proxy in front of the
           Webapp completed a sign-in with PKCE and no client secret against a test issuer; a
           refresh was not tested. **Built the same day on a branch, as the optional
-          `spec.access` block of the `hermes` preset:** oauth2-proxy v7.15.6 as a second
-          container in the agent's pod, the Webapp on loopback behind it, a second Service port
-          and a second Ingress for the address. The token that Hermes accepts and the proxy's
-          cookie secret are generated inside the pod at every start and are never stored by
-          the plane. Harness-proven only: the harness has no kubelet, so it shows the
-          validation rules, the rendered objects, the status and the init container's script
-          run on the harness host, not a pod. The client agreed on 2026-12-29 to one public
-          client per agent with PKCE (S256) and no secret, the redirect address
-          `https://<access.host>/oauth2/callback` registered for exact match, and one sign-in.
-          Its provider is not built, and nothing is built or tested against its issuer until
-          it sends the address. How to use the block and what is not proven are under
-          [The sign-in proxy](platform/workload.md#the-sign-in-proxy).
-        - To build: the `spec.access` block is built on a branch (above), not merged. What
-          remains: a run on a real cluster, the refresh tests, the client's provider, the
-          ingress or gateway controller, the load balancer type and the agents domain name.
+          `spec.access` block of the `hermes` preset; harness-proven only.** The client agreed
+          that day to the client registration the block expects; its provider is not built.
+          What is rendered, how to use the block and what is not proven are under
+          [The sign-in proxy](platform/workload.md#the-sign-in-proxy); what the client agreed
+          is on [A public address for an agent](architecture/public-address.md#the-sign-in).
+        - Remaining: the merge of the branch, a run on a real cluster, the refresh tests, the
+          client's provider, the ingress or gateway controller, the load balancer type and the
+          agents domain name.
         - An ingress controller and a load balancer in each cluster. ingress-nginx, used in the
           live proof of 2026-12-05, is retired upstream, so another controller has to be chosen.
           The load balancer costs 12 USD a month for the HTTP type or 15 USD for the network

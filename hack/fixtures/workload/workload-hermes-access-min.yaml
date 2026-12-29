@@ -1,17 +1,22 @@
 # Harness fixture for hack/native-cluster.sh verify (Phase 3). The smallest
-# spec.access the hermes preset admits: host, issuer and clientId, so that
-# everything else is a default (port 9120, the pinned proxy image,
-# ingressClassName nginx, scopes [openid], no required claim, refreshInterval
-# 2m, maxLifetime 12h, no public path). Applied onto the plane itself through
-# ProviderConfig local, like workload-hermes-access.yaml; no Pod runs. The
-# hosts are example names and nothing in the block is a secret.
+# spec.access the hermes preset admits: host, issuer, clientId and
+# allowAnyAccount: true (who is let in has to be said: without a required
+# claim the block is refused unless allowAnyAccount says so). Everything else
+# is a default: from the schema ingressClassName nginx, scopes [openid],
+# refreshInterval 2m, maxLifetime 12h and no public path; from the Composition
+# port 9120 and the pinned proxy image, which the stored Workload therefore
+# does not show. Applied onto the plane itself through ProviderConfig local,
+# like workload-hermes-access.yaml; no Pod runs. The hosts are example names
+# and nothing in the block is a secret.
 #
-# verify reads the host from this file with sed and derives one update from
-# it (README.md, "Derived cases"): a tlsSecretName added after the host line
-# and a contextBundle added after the secretRef's name, to show the Ingress
-# with a secretName and the order of the two init containers. Keep the host
-# as the file's only "    host: " line, unquoted, and the secretRef's name on
-# a line of its own, indented by six spaces.
+# verify reads the host from this file with sed, reads the pinned proxy image
+# off the Deployment this Workload renders (so do not set proxyImage here),
+# and derives one update from the file (README.md, "Derived cases"): a
+# tlsSecretName added after the host line and a contextBundle added after the
+# secretRef's name, to show the Ingress with a secretName and the order of the
+# three init containers. Keep the host as the file's only "    host: " line,
+# unquoted, and the secretRef's name on a line of its own, indented by six
+# spaces.
 apiVersion: platform.railway.crossplane.io/v1alpha1
 kind: Workload
 metadata:
@@ -30,3 +35,4 @@ spec:
     oidc:
       issuer: https://issuer.example.com
       clientId: agent-min
+      allowAnyAccount: true
