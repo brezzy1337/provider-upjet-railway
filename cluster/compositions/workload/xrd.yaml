@@ -41,6 +41,17 @@
 # and keep the variable name to a
 # non-reserved *_ENDPOINT or *_URL name; the URL carries no credential.
 #
+# spec.access is optional too: when set, a browser reaches a service of the
+# workload at https://<spec.access.host> through a standard OpenID Connect
+# sign-in proxy that runs in the workload's own pod. The Workload names an
+# issuer and a public client; nothing in the block is specific to one identity
+# provider, and it holds no secret (there is no client secret, and the two
+# secrets the proxy needs are generated inside the pod at every start, so the
+# plane never stores them). Implemented for the hermes preset only (a CEL
+# rule), where the protected service is the Hermes Webapp. What is rendered,
+# who can read what and what has not been run are in README.md, "Access
+# through a sign-in proxy".
+#
 # The supervisor applies this file at boot with server-side apply; the harness
 # applies the same directory.
 apiVersion: apiextensions.crossplane.io/v2
@@ -89,6 +100,10 @@ spec:
     - name: PUBLISH
       type: string
       jsonPath: .status.publish
+      priority: 1
+    - name: ACCESS
+      type: string
+      jsonPath: .status.access.url
       priority: 1
     schema:
       openAPIV3Schema:
@@ -157,6 +172,23 @@ spec:
             # namespace is refused by the Composition's template.
             - rule: "!has(self.hermes) || !has(self.hermes.contextBundle) || !has(self.targetNamespace) || !self.targetNamespace.startsWith('kube-')"
               message: "with spec.hermes.contextBundle, spec.targetNamespace must not be a system namespace (it starts with kube-); choose another targetNamespace"
+            # spec.access is implemented in the hermes branch of the
+            # Composition only. The Composition repeats the three rules below
+            # with a fail, for the day one of them is absent.
+            - rule: "!has(self.access) || has(self.hermes)"
+              message: "spec.access requires the hermes preset: the sign-in proxy is not implemented for the other presets yet; remove spec.access or use preset hermes"
+            # The Hermes Webapp listens on 9120 and this API has no field to
+            # move it, so another port would point the proxy at nothing. The
+            # default fills port before the rule runs.
+            - rule: "!has(self.access) || !has(self.hermes) || !has(self.access.port) || self.access.port == 9120"
+              message: "with the hermes preset spec.access.port must be 9120: that is the port the Hermes Webapp listens on, and it is not configurable here; leave spec.access.port unset"
+            # One Ingress per host: spec.hermes.host goes to the agent's API,
+            # which authenticates with its own bearer token, spec.access.host
+            # to the sign-in proxy. The same host on both would give two
+            # Ingresses one name and path, and which of them served it would
+            # be the ingress controller's choice.
+            - rule: "!has(self.access) || !has(self.hermes) || !has(self.hermes.host) || self.access.host != self.hermes.host"
+              message: "spec.access.host must differ from spec.hermes.host: one host is the agent's API and the other the sign-in proxy, each with its own Ingress; use two host names"
             properties:
               clusterRef:
                 type: object
@@ -564,6 +596,195 @@ spec:
                     default: false
                 required:
                 - items
+              access:
+                type: object
+                description: >-
+                  Optional: let a browser reach a service of the workload at https://<host>
+                  through an OpenID Connect sign-in. A sign-in proxy runs as a second container
+                  in the workload's pod, sends a visitor without a session to the issuer named
+                  here, and passes the requests of a signed-in visitor to the port named here.
+                  The Workload carries no secret for it: the client is a public client (PKCE,
+                  no client secret), and the proxy's cookie secret and the token it presents to
+                  the service are generated in the pod at every start and never stored by the
+                  plane, so a restart of the pod signs everyone out. Implemented for the hermes
+                  preset only (a CEL rule), where the service is the Hermes Webapp. The plane
+                  cannot see whether a sign-in works: status.access.url and the
+                  AccessConfigured condition say what was rendered, nothing more. What is
+                  rendered, who can read what and what has not been run are in
+                  cluster/compositions/workload/README.md, "Access through a sign-in proxy".
+                properties:
+                  host:
+                    type: string
+                    description: >-
+                      Host of the Ingress in front of the sign-in proxy. The address is always
+                      https://<host>: it is the redirect address registered with the issuer
+                      (https://<host>/oauth2/callback), and status.access.url. Must differ from
+                      spec.hermes.host (a CEL rule). A DNS-1123 subdomain: a bare host name,
+                      without scheme, user info, port, path or query, because the address, the
+                      redirect address and an argument of the proxy are built from it.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                    maxLength: 253
+                  tlsSecretName:
+                    type: string
+                    description: >-
+                      Name of a TLS Secret (type kubernetes.io/tls) in targetNamespace inside the
+                      target cluster, which must already exist there or be created by
+                      cert-manager. Unset, the Ingress still lists the host under spec.tls, without
+                      a secretName, so the ingress controller's default certificate serves it. The
+                      address is https://<host> either way; the proxy's cookies are marked Secure
+                      and are not sent over plain HTTP.
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                    maxLength: 63
+                  ingressClassName:
+                    type: string
+                    description: ingressClassName of the Ingress in front of the sign-in proxy.
+                    default: nginx
+                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                    maxLength: 253
+                  port:
+                    type: integer
+                    description: >-
+                      Port of the service inside the pod that the proxy protects; the proxy
+                      reaches it on 127.0.0.1. With the hermes preset it must be 9120 (a CEL
+                      rule): that is where the Hermes Webapp listens, and this API has no field
+                      to move it.
+                    default: 9120
+                    minimum: 1
+                    maximum: 65535
+                  proxyImage:
+                    type: string
+                    description: >-
+                      Container image of the sign-in proxy (oauth2-proxy). The default is the
+                      pinned release the sign-in was probed with; a newer tag is a deliberate
+                      bump, not a floating default, and an exact tag or digest. Re-run the sign-in
+                      probe before changing the version: the client has no secret, which the proxy
+                      accepts only as an empty secret file, a workaround its maintainers do not
+                      support, and static header injection is an alpha setting whose format may
+                      change. The image must run as a non-root user with a numeric id and without
+                      a writable root filesystem.
+                    minLength: 1
+                    maxLength: 255
+                    pattern: '^[a-z0-9][A-Za-z0-9._/:@-]*$'
+                    default: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+                  oidc:
+                    type: object
+                    description: >-
+                      The OpenID Connect issuer and the client the proxy signs visitors in with.
+                      Any standard issuer works; the plane interprets none of it.
+                    properties:
+                      issuer:
+                        type: string
+                        description: >-
+                          The issuer's URL, exactly as the issuer writes it in its discovery
+                          document (<issuer>/.well-known/openid-configuration); a trailing slash
+                          counts. https:// only, a DNS name in lower case, an optional port and
+                          an optional path of letters, digits and . _ ~ % - /. No user info, query
+                          string or fragment. Not a secret. The proxy fetches the discovery
+                          document when it starts and does not start without it.
+                        pattern: '^https://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[0-9]{1,5})?(/[A-Za-z0-9._~%/-]*)?$'
+                        maxLength: 2048
+                      clientId:
+                        type: string
+                        description: >-
+                          The client id registered with the issuer for this workload: a public
+                          client with PKCE (S256) and the one redirect address
+                          https://<host>/oauth2/callback. Letters, digits and . _ - : only. A
+                          confidential client (one with a secret) is not supported yet.
+                        minLength: 1
+                        maxLength: 255
+                        pattern: '^[A-Za-z0-9._:-]+$'
+                      scopes:
+                        type: array
+                        description: >-
+                          Scopes the proxy asks the issuer for, sent joined by spaces. openid must
+                          be among them (a CEL rule). Add the scope your issuer needs for a
+                          refresh token (often offline_access) or for the required claim.
+                        default:
+                        - openid
+                        minItems: 1
+                        maxItems: 10
+                        x-kubernetes-list-type: set
+                        items:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                          pattern: '^[A-Za-z0-9._:/-]+$'
+                        x-kubernetes-validations:
+                        - rule: "self.exists(s, s == 'openid')"
+                          message: "spec.access.oidc.scopes must contain openid: without it the issuer returns no ID token and the proxy cannot sign anyone in"
+                      requiredClaims:
+                        type: object
+                        description: >-
+                          At most one claim the ID token must carry, as claim name to required
+                          value. Empty or unset, every sign-in the issuer admits is let in. With an
+                          entry, the proxy admits a visitor only when the claim is a string equal
+                          to the value or an array of strings that contains it, and answers 403
+                          otherwise. The plane does not interpret the claim: its name and its
+                          meaning are between the issuer and whoever writes the Workload. The name
+                          is 1 to 64 letters, digits, _ or -, with no dot or slash (the proxy reads
+                          a dot as a path into the token); the Composition checks the name, not
+                          admission. The value is 1 to 256 characters without quotes, backslashes,
+                          commas or control characters.
+                        maxProperties: 1
+                        additionalProperties:
+                          type: string
+                          minLength: 1
+                          maxLength: 256
+                          pattern: '^[^"''\\,\x00-\x1f\x7f]+$'
+                    required:
+                    - issuer
+                    - clientId
+                  session:
+                    type: object
+                    description: >-
+                      How long a sign-in lasts at the proxy. refreshInterval must be shorter than
+                      maxLifetime: nothing here compares the two, and the proxy refuses to start
+                      otherwise.
+                    default: {}
+                    properties:
+                      refreshInterval:
+                        type: string
+                        description: >-
+                          How old a session may get before the proxy asks the issuer to refresh
+                          it; a refresh the issuer refuses ends the session. This is how soon a
+                          withdrawn right takes effect, so keep it short. A duration of hours,
+                          minutes and seconds such as 2m or 1h30m.
+                        default: 2m
+                        maxLength: 16
+                        pattern: '^([0-9]+(s|m|h))+$'
+                      maxLifetime:
+                        type: string
+                        description: >-
+                          How long the proxy's session cookie lives at most; after that the
+                          visitor signs in again. Same form as refreshInterval, and longer than it.
+                        default: 12h
+                        maxLength: 16
+                        pattern: '^([0-9]+(s|m|h))+$'
+                  publicPaths:
+                    type: array
+                    description: >-
+                      Paths the proxy serves without a sign-in, for a health check or a webhook.
+                      An entry that ends with / is a prefix (/hooks/ covers everything under it);
+                      any other entry is one exact path (/healthz). Nothing else is expressible:
+                      no wildcard, no method. Anyone on the internet reaches these paths, and the
+                      proxy still presents its token to the service for them, so list only paths
+                      that are meant to be open. / alone and paths under /oauth2/ are refused
+                      (CEL rules).
+                    default: []
+                    maxItems: 16
+                    x-kubernetes-list-type: set
+                    items:
+                      type: string
+                      maxLength: 256
+                      pattern: '^/[A-Za-z0-9/_.-]*$'
+                      x-kubernetes-validations:
+                      - rule: "self != '/'"
+                        message: "spec.access.publicPaths must not contain /: as a prefix it would open every path without a sign-in; list the paths that are meant to be open"
+                      - rule: "!self.startsWith('/oauth2/')"
+                        message: "spec.access.publicPaths must not contain a path under /oauth2/: that prefix belongs to the sign-in proxy itself"
+                required:
+                - host
+                - oidc
               publish:
                 type: object
                 description: >-
@@ -685,3 +906,16 @@ spec:
                   Number of preset resources (Objects and Releases) the Composition rendered. The
                   Secret and Variable of spec.publish are not counted; they add two more composed
                   resources while the endpoint is published or retained.
+              access:
+                type: object
+                description: >-
+                  Set while spec.access is: what the Composition rendered for it. It says
+                  nothing about whether a sign-in works, which the plane cannot see.
+                properties:
+                  url:
+                    type: string
+                    description: >-
+                      https://<spec.access.host>, the address a browser opens. The
+                      AccessConfigured condition is True with reason Rendered beside it. Empty
+                      or absent when spec.access is unset; a Workload that had the block then
+                      has AccessConfigured=False with reason NotRequested.

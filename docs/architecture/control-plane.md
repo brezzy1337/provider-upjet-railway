@@ -1294,8 +1294,9 @@ eleventh allow `openclaw.host` only with `openclaw.tlsSecretName` and only with
 `openclaw.trustedProxies`. The rules of the context bundle are described with it, below. Two sit
 on `spec.openclaw` and keep `host` and `trustedProxies` as they were at creation. Two of the three
 at the schema root and the one on `spec.publish.railway.variableName` belong to publishing, below;
-the third at the root is the context bundle's. A new preset is a new branch and a new schema block,
-and the XR needs no selector.
+the third at the root is the context bundle's. The rules of the sign-in proxy (`spec.access`, on a
+branch since 2026-12-29) are described with it, below. A new preset is a new branch and a new
+schema block, and the XR needs no selector.
 `manifests` renders a Namespace `Object` plus one `Object` per item with the item's
 `metadata.namespace` overwritten by `targetNamespace`; `helm` a Namespace `Object` plus one
 provider-helm `Release`; `hermes` the Objects for a Namespace, a Secret, a PersistentVolumeClaim, a
@@ -1404,6 +1405,32 @@ the identity and the change from the token Secret are in the
 token Secret, in the [2026-12-14](../reports/2026-12-14.md#session-4-2026-12-14-the-hermes-context-bundle)
 and [2026-12-15](../reports/2026-12-15.md#session-1-2026-12-15-the-review-and-fix-round-of-pr-51)
 reports.
+
+**The sign-in proxy** (`spec.access`, optional, `hermes` only; built on a branch on 2026-12-29,
+not merged, not deployed, harness-proven only; its status is on the [roadmap](../roadmap.md)).
+With the block set, a browser reaches the Hermes Webapp at `https://<access.host>` after an OpenID
+Connect sign-in. The design points, one clause each:
+
+- **An off-the-shelf proxy, no code of the plane's.** oauth2-proxy v7.15.6 runs as a second
+  container in the agent's pod; the block names an issuer and a client, not a product.
+- **In the pod, not beside it**, so that Hermes can serve the Webapp on loopback and only the
+  proxy's port is reachable.
+- **The plane stores no secret for it.** An init container generates the token that Hermes
+  accepts and the proxy's cookie secret at every pod start, so a restart signs everyone out.
+- **A public client with PKCE and no client secret**, so no secret of the issuer is in the
+  cluster. A confidential client is not supported yet.
+- **One required claim with a string value** decides who is let in.
+- **The proxy image is pinned to an exact tag.** Running without a client secret is a workaround
+  its maintainers do not support, so the sign-in probe is run again before the tag changes.
+- **Rules at admission.** Three on `spec` (the block only with `hermes`, its `port` 9120, its
+  `host` different from `hermes.host`), one on the scopes and two on the public paths.
+
+It adds two composed Objects, a ConfigMap and a second Ingress, and reports
+`status.access.url` and the condition `AccessConfigured`, which say what was rendered and not
+that a sign-in works. The contract is in
+[Access through a sign-in proxy](../../cluster/compositions/workload/README.md#access-through-a-sign-in-proxy)
+of the Composition README; the use, the limits and what is proven are under
+[The sign-in proxy](../platform/workload.md#the-sign-in-proxy) on the Workload page.
 
 **The `openclaw` preset** (decided by the user on 2026-12-05; PR #30, merged on 2026-12-06 as
 `6260da7` and deployed to Railway the same day, deployment `a654c8c5`; proven live on DOKS on

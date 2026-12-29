@@ -172,7 +172,11 @@
 # spec.hermes.contextBundle must do is listed at workload_context_bundle_probe
 # (VERIFY_SLOW_CONTEXT_BUNDLE=1 adds its one slow run), the script's refusal
 # to start the agent on an HTTP 403 of the bundle's server, and after any
-# failed fetch that follows one in the same pod, among it. The openclaw preset
+# failed fetch that follows one in the same pod, among it; what spec.access,
+# the OpenID Connect sign-in proxy in the agent's pod, must render, refuse and
+# take away again is listed at workload_access_probe (section 3a2), with the
+# runs of its init container's script on the host, where a stand-in takes the
+# place of the image's hermes program. The openclaw preset
 # must pass its admission cases, refuse a host or a trustedProxies list changed
 # after creation, and apply its seven objects with a host (section 3b of
 # workload_probe, whose comments own the list of cases); without a host it must
@@ -3486,8 +3490,8 @@ workload_context_system_namespace() {
 # one of an earlier run must not count), holds TEXT. A failed read is false.
 workload_context_reports() {
   local uid out
-  uid="$(workload_context_field "$1" "$2" '{.metadata.uid}')" && [ -n "$uid" ] || return 1
-  out="$(workload_context_field "$1" "$2" '{range .status.conditions[*]}{.message}{"\n"}{end}')" || return 1
+  uid="$(workload_access_field "$1" "$2" '{.metadata.uid}')" && [ -n "$uid" ] || return 1
+  out="$(workload_access_field "$1" "$2" '{range .status.conditions[*]}{.message}{"\n"}{end}')" || return 1
   case "$out" in *"$3"*) return 0 ;; esac
   out="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get events --field-selector "involvedObject.uid=${uid}" \
     -o 'jsonpath={range .items[*]}{.message}{"\n"}{end}' 2>/dev/null)" || return 1
@@ -3495,8 +3499,8 @@ workload_context_reports() {
   return 1
 }
 
-# workload_context_field NS XR JSONPATH: print one field of a Workload.
-workload_context_field() {
+# workload_access_field NS XR JSONPATH: print one field of a Workload.
+workload_access_field() {
   "$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o "jsonpath=$3" 2>/dev/null
 }
 
@@ -3531,7 +3535,7 @@ workload_context_default_refused() {
   if ! "$BIN/kubectl" --kubeconfig "$KC" apply -f "$tmp" >/dev/null 2>&1; then
     _workload_context_case="the dry run was admitted and the create failed"; rc=1
   elif ! wait_until 120 workload_context_reports "$ns" "$xr_hd" "$want"; then
-    out="$(workload_context_field "$ns" "$xr_hd" '{range .status.conditions[*]}{.type}={.status} {.message}; {end}')" || out=""
+    out="$(workload_access_field "$ns" "$xr_hd" '{range .status.conditions[*]}{.type}={.status} {.message}; {end}')" || out=""
     _workload_context_case="no condition or event of Workload ${xr_hd} said so within 120 s; its conditions: ${out:-<none>}"; rc=1
   elif ! out="$(composed_resources "$BIN/kubectl" "$KC" "$ns" "$xr_hd" object.kubernetes.m.crossplane.io)" || grep -q ' serviceaccount$' <<<"$out"; then
     _workload_context_default="admitted and reported by the Composition's template, which composed a ServiceAccount Object all the same"
@@ -3976,6 +3980,1371 @@ workload_context_bundle_probe() {
   workload_context_work_close
 }
 
+# ------------------------------------------------------------------------------
+# Helpers of the sign-in proxy checks (workload_probe, section 3a2;
+# workload_access_probe at their end). workload_access_* like the helpers
+# above; they run inside verify (they read BIN and KC), except the ones that
+# only read the files of one script run, which take the work directory as
+# their first argument.
+# ------------------------------------------------------------------------------
+
+# What a helper below read when it failed, on one line, for the caller's
+# message after the FAIL (check runs the helpers in this shell and silences
+# them). Rendered fields and configuration only: the block holds no secret,
+# and no helper puts a generated value here.
+_workload_access_seen=""
+
+# workload_access_field NS XR JSONPATH: print what JSONPATH reads from
+# Workload XR in NS. False when the read fails.
+workload_access_field() {
+  "$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o "jsonpath=$3" 2>/dev/null
+}
+
+# workload_access_rendered NS XR URL OBJECTS WANT: Workload XR composed the
+# Objects WANT (workload_access_composed) and is Synced=True with
+# status.access.url URL and status.objects OBJECTS.
+workload_access_rendered() {
+  workload_access_composed "$1" "$2" "$5" || return 1
+  [ "$(workload_access_field "$1" "$2" '{.status.conditions[?(@.type=="Synced")].status}|{.status.access.url}|{.status.objects}')" = "True|$3|$4" ]
+}
+
+# workload_access_crd_is XRD PATH WANT: one field of the v1alpha1 schema of the
+# CRD Crossplane generated from XRD; PATH starts below the schema's top
+# properties (.spec.properties.access..., .status.properties.access...). A
+# list prints as kubectl prints one, ["a","b"]. A failed read is false.
+workload_access_crd_is() {
+  local got
+  got="$("$BIN/kubectl" --kubeconfig "$KC" get "customresourcedefinition.apiextensions.k8s.io/$1" \
+    -o "jsonpath={.spec.versions[?(@.name==\"v1alpha1\")].schema.openAPIV3Schema.properties$2}" 2>/dev/null)" || return 1
+  [ "$got" = "$3" ]
+}
+
+# workload_access_crd_ready XRD IMAGE: the generated CRD has the block as the
+# XRD declares it: spec.access requires host and oidc, oidc requires issuer and
+# clientId, the defaults the minimal fixture is compared with are there (port
+# 9120, scopes [openid], refreshInterval 2m, maxLifetime 12h), status.access.url
+# is a string, and proxyImage defaults to IMAGE, which is a tagged image other
+# than :latest (IMAGE is what the caller read from the same CRD, so the pinned
+# tag is written in the XRD alone).
+workload_access_crd_ready() {
+  local a=.spec.properties.access.properties
+  case "$2" in ""|*:latest) return 1 ;; *:*) ;; *) return 1 ;; esac
+  workload_access_crd_is "$1" .spec.properties.access.required '["host","oidc"]' || return 1
+  workload_access_crd_is "$1" "$a.oidc.required" '["issuer","clientId"]' || return 1
+  workload_access_crd_is "$1" "$a.proxyImage.default" "$2" || return 1
+  workload_access_crd_is "$1" "$a.port.default" 9120 || return 1
+  workload_access_crd_is "$1" "$a.oidc.properties.scopes.default" '["openid"]' || return 1
+  workload_access_crd_is "$1" "$a.session.properties.refreshInterval.default" 2m || return 1
+  workload_access_crd_is "$1" "$a.session.properties.maxLifetime.default" 12h || return 1
+  workload_access_crd_is "$1" .status.properties.access.properties.url.type string
+}
+
+# workload_access_objects NS XR TARGET_NS: the two Objects of the block as the
+# Composition renders them: <XR>-access-config, composed from XR under the name
+# access-config, carrying a v1 ConfigMap <XR>-access-proxy for TARGET_NS, and
+# <XR>-access-ingress, under the name access-ingress, carrying a
+# networking.k8s.io/v1 Ingress <XR>-access; each with one dependsOn, on
+# <XR>-namespace.
+workload_access_objects() {
+  local p='{.metadata.labels.crossplane\.io/composite}|{.metadata.annotations.crossplane\.io/composition-resource-name}|{.spec.forProvider.manifest.apiVersion}/{.spec.forProvider.manifest.kind}|{.spec.forProvider.manifest.metadata.name}|{.spec.forProvider.manifest.metadata.namespace}|{.spec.references[*].dependsOn.name}'
+  workload_resource_jsonpath_is object.kubernetes.m.crossplane.io "$1" "$2-access-config" "$p" \
+    "$2|access-config|v1/ConfigMap|$2-access-proxy|$3|$2-namespace" || return 1
+  workload_resource_jsonpath_is object.kubernetes.m.crossplane.io "$1" "$2-access-ingress" "$p" \
+    "$2|access-ingress|networking.k8s.io/v1/Ingress|$2-access|$3|$2-namespace"
+}
+
+# workload_access_objects_synced NS XR WANT: every Object composed from XR
+# with its Synced and Ready status, as "<resource name>=<Synced>/<Ready>"
+# sorted and joined by one space (a trailing one included), equals WANT.
+workload_access_objects_synced() {
+  local got
+  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io -l "crossplane.io/composite=$2" \
+    -o 'jsonpath={range .items[*]}{.metadata.annotations.crossplane\.io/composition-resource-name}={.status.conditions[?(@.type=="Synced")].status}/{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null \
+    | sort | tr '\n' ' ')" || return 1
+  _workload_access_seen="$got"
+  [ "$got" = "$3" ]
+}
+
+# workload_access_composed NS XR WANT: the composition-resource-names of the
+# Objects composed from XR, sorted and joined by one space (a trailing one
+# included), equal WANT.
+workload_access_composed() {
+  local got
+  got="$(composed_resources "$BIN/kubectl" "$KC" "$1" "$2" object.kubernetes.m.crossplane.io | cut -d' ' -f2 | sort | tr '\n' ' ')" || return 1
+  _workload_access_seen="$got"
+  [ "$got" = "$3" ]
+}
+
+# workload_access_proxy_yaml NS CONFIGMAP: print the text of the key
+# oauth2-proxy.yaml of CONFIGMAP, the sign-in proxy's configuration (no
+# secret: the issuer, the client id and the claim). False when the ConfigMap
+# or the key is missing or the text is empty.
+workload_access_proxy_yaml() {
+  local y
+  y="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get configmap "$2" -o 'go-template={{index .data "oauth2-proxy.yaml"}}' 2>/dev/null)" || return 1
+  case "$y" in ""|"<no value>") return 1 ;; esac
+  printf '%s' "$y"
+}
+
+# workload_access_configmap NS CONFIGMAP: CONFIGMAP holds exactly the keys
+# client-secret and oauth2-proxy.yaml, and client-secret is there and empty
+# (the file a public client's secret is read from). len fails on a key that is
+# missing, so an absent key is not taken for an empty one.
+workload_access_configmap() {
+  local keys n
+  keys="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get configmap "$2" \
+    -o 'go-template={{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$keys" | tr '\n' ' ')" = "client-secret oauth2-proxy.yaml" ] || return 1
+  n="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get configmap "$2" -o 'go-template={{len (index .data "client-secret")}}' 2>/dev/null)" || return 1
+  [ "$n" = 0 ]
+}
+
+# workload_access_proxy_config NS CONFIGMAP: print the settings of the proxy's
+# configuration on one line, in this order and joined by "|": the server's
+# bind address; the upstream's id, path and uri; the injected header's name and
+# the file its value is read from; the provider's id, type, clientID,
+# clientSecretFile, code_challenge_method and scope; oidcConfig's issuerURL,
+# userIDClaim, emailClaim, insecureAllowUnverifiedEmail, audienceClaims and
+# groupsClaim; and the provider's allowedGroups (a field that is absent prints
+# as the empty string, a list as kubectl prints one). The text is YAML inside
+# a ConfigMap string and the harness has no YAML tool of its own, so kubectl
+# is the parser, as for openclaw.json (workload_openclaw_gateway): the text is
+# placed, indented, under the key `parsed` of a throwaway v1 ConfigMap
+# document and read back with jsonpath through a client-side dry run, which
+# sends nothing to the API server and fails on text that is not YAML.
+workload_access_proxy_config() {
+  local y pr='{.parsed.providers[*]' oc='{.parsed.providers[*].oidcConfig'
+  y="$(workload_access_proxy_yaml "$1" "$2")" || return 1
+  { printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: access-proxy-probe\nparsed:\n'
+    printf '%s\n' "$y" | sed 's/^/  /'; } \
+    | "$BIN/kubectl" --kubeconfig "$KC" create --dry-run=client --validate=false -f - \
+        -o "jsonpath={.parsed.server.bindAddress}|{.parsed.upstreamConfig.upstreams[*].id}|{.parsed.upstreamConfig.upstreams[*].path}|{.parsed.upstreamConfig.upstreams[*].uri}|{.parsed.injectRequestHeaders[*].name}|{.parsed.injectRequestHeaders[*].values[*].secretSource.fromFile}|${pr}.id}|${pr}.provider}|${pr}.clientID}|${pr}.clientSecretFile}|${pr}.code_challenge_method}|${pr}.scope}|${oc}.issuerURL}|${oc}.userIDClaim}|${oc}.emailClaim}|${oc}.insecureAllowUnverifiedEmail}|${oc}.audienceClaims}|${oc}.groupsClaim}|${pr}.allowedGroups}" 2>/dev/null
+}
+
+# workload_access_proxy_config_is NS CONFIGMAP WANT: that line equals WANT.
+workload_access_proxy_config_is() {
+  _workload_access_seen="$(workload_access_proxy_config "$1" "$2")" || { _workload_access_seen=""; return 1; }
+  [ "${_workload_access_seen}" = "$3" ]
+}
+
+# workload_access_checksum NS DEPLOYMENT CONFIGMAP: the pod template's
+# annotation checksum/access-config is the sha256 of the configuration text as
+# the ConfigMap holds it, without the line break that ends it (worked out
+# here, with sha256sum fed from a builtin), so a changed configuration is a
+# changed pod template.
+workload_access_checksum() {
+  local y want
+  y="$(workload_access_proxy_yaml "$1" "$3")" || return 1
+  want="$(printf '%s' "$y" | sha256sum | cut -d' ' -f1)" || return 1
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || return 1
+  _workload_access_seen="the harness computed ${want}"
+  workload_resource_jsonpath_is deployment "$1" "$2" '{.spec.template.metadata.annotations.checksum/access-config}' "$want"
+}
+
+# workload_access_init NS DEPLOYMENT INDEX IMAGE URL: the init container at
+# INDEX is access-setup as the Composition promises it: the agent's image,
+# command /usr/bin/python3 -I -c and the script, exactly six variables in
+# this order and all plain values (HERMES_HOME /opt/data,
+# HERMES_ACCESS_PUBLIC_URL the value URL, HERMES_ACCESS_TOKEN_DIR and
+# HERMES_ACCESS_COOKIE_DIR the two mount paths, HERMES_ACCESS_HERMES_BIN and
+# HERMES_ACCESS_CONFIG_EXAMPLE the image's two paths, fixed text), no
+# valueFrom on any of them, and no envFrom on the container (read on its own:
+# the field must be absent), so no Secret reaches it and the env list is all
+# of its environment.
+workload_access_init() {
+  local c="{.spec.template.spec.initContainers[$3]"
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.name}|${c}.image}|${c}.command[0]} ${c}.command[1]} ${c}.command[2]}" \
+    "access-setup|$4|/usr/bin/python3 -I -c" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.env[*].name}" \
+    "HERMES_HOME HERMES_ACCESS_PUBLIC_URL HERMES_ACCESS_TOKEN_DIR HERMES_ACCESS_COOKIE_DIR HERMES_ACCESS_HERMES_BIN HERMES_ACCESS_CONFIG_EXAMPLE" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.env[0].value}|${c}.env[1].value}|${c}.env[2].value}|${c}.env[3].value}|${c}.env[4].value}|${c}.env[5].value}" \
+    "/opt/data|$5|/var/lib/access/token|/var/lib/access/cookie|/opt/hermes/bin/hermes|/opt/hermes/cli-config.yaml.example" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.name}|${c}.env[*].valueFrom}" "access-setup|" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.name}|${c}.envFrom}" "access-setup|"
+}
+
+# workload_access_init_guard NS DEPLOYMENT INDEX CPU MEMORY: that init
+# container's security context, resources and mounts: no privilege escalation,
+# ALL capabilities dropped and exactly CHOWN, DAC_OVERRIDE, SETUID and SETGID
+# added, seccomp RuntimeDefault; requests 50m and 64Mi under the limits CPU and
+# MEMORY (the agent's own); and exactly data at /opt/data, access-token at
+# /var/lib/access/token and access-cookie at /var/lib/access/cookie, none of
+# them read-only (it is the one container that writes the two secrets).
+workload_access_init_guard() {
+  local c="{.spec.template.spec.initContainers[$3]"
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.securityContext.allowPrivilegeEscalation}|${c}.securityContext.capabilities.drop[*]}|${c}.securityContext.capabilities.add[*]}|${c}.securityContext.seccompProfile.type}" \
+    "false|ALL|CHOWN DAC_OVERRIDE SETUID SETGID|RuntimeDefault" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.resources.requests.cpu}|${c}.resources.requests.memory}|${c}.resources.limits.cpu}|${c}.resources.limits.memory}" \
+    "50m|64Mi|$4|$5" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.volumeMounts[*].name}|${c}.volumeMounts[*].mountPath}|${c}.volumeMounts[*].readOnly}" \
+    "data access-token access-cookie|/opt/data /var/lib/access/token /var/lib/access/cookie|"
+}
+
+# workload_access_agent NS DEPLOYMENT: what the block adds to the agent's own
+# container and nothing more. The pod's containers are hermes and access-proxy,
+# in that order; hermes has its four variables and then
+# HERMES_DASHBOARD_SESSION_TOKEN, a plain value that is the path of the token
+# file (file:/var/lib/access/token/session-token, never the token); its one
+# port is still api 8642; it mounts data and, read-only, access-token; and
+# nothing in the container, read whole as kubectl prints it, mentions 9120
+# (the Webapp's port is not exposed), the volume access-cookie (with the
+# cookie secret a session could be forged), access-config or /etc/access-proxy.
+workload_access_agent() {
+  local c='{.spec.template.spec.containers[0]' whole
+  workload_resource_jsonpath_is deployment "$1" "$2" '{.spec.template.spec.containers[*].name}' "hermes access-proxy" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.env[*].name}" \
+    "API_SERVER_ENABLED API_SERVER_HOST API_SERVER_PORT HERMES_HOME HERMES_DASHBOARD_SESSION_TOKEN" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.env[4].value}|${c}.env[4].valueFrom}" \
+    "file:/var/lib/access/token/session-token|" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.ports[*].name}|${c}.ports[*].containerPort}" "api|8642" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.volumeMounts[*].name}|${c}.volumeMounts[*].mountPath}|${c}.volumeMounts[?(@.name==\"access-token\")].readOnly}" \
+    "data access-token|/opt/data /var/lib/access/token|true" || return 1
+  whole="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get deployment "$2" -o 'jsonpath={.spec.template.spec.containers[0]}' 2>/dev/null)" || return 1
+  [ -n "$whole" ] || return 1
+  case "$whole" in *9120*|*access-cookie*|*access-config*|*/etc/access-proxy*) return 1 ;; esac
+  return 0
+}
+
+# workload_access_want_args HOST REFRESH EXPIRE [ROUTE...]: print the
+# arguments the Composition promises for the proxy, one per line and in its
+# order: the eight fixed ones, with the redirect address of HOST and the two
+# durations, then one --skip-auth-route per ROUTE (a regex, as the Composition
+# derives it from a public path).
+workload_access_want_args() {
+  local host="$1" refresh="$2" expire="$3" r
+  shift 3
+  printf '%s\n' "--alpha-config=/etc/access-proxy/oauth2-proxy.yaml" "--email-domain=*" \
+    "--redirect-url=https://${host}/oauth2/callback" "--skip-provider-button=true" "--cookie-secure=true" \
+    "--cookie-refresh=${refresh}" "--cookie-expire=${expire}" "--cookie-secret-file=/var/lib/access/cookie/cookie-secret"
+  for r in "$@"; do printf '%s\n' "--skip-auth-route=${r}"; done
+}
+
+# workload_access_proxy_is NS DEPLOYMENT IMAGE WANT_ARGS: the second container
+# is access-proxy at IMAGE, with no command of its own (the image's entry
+# point) and exactly the arguments WANT_ARGS (workload_access_want_args: one
+# per line, compared whole, so one more, one fewer or two swapped is a
+# mismatch).
+workload_access_proxy_is() {
+  local got
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    '{.spec.template.spec.containers[1].name}|{.spec.template.spec.containers[1].image}|{.spec.template.spec.containers[1].command}' \
+    "access-proxy|$3|" || return 1
+  got="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get deployment "$2" \
+    -o 'jsonpath={range .spec.template.spec.containers[1].args[*]}{@}{"\n"}{end}' 2>/dev/null)" || return 1
+  _workload_access_seen="${got//$'\n'/ }"
+  [ "$got" = "$4" ]
+}
+
+# workload_access_proxy_runtime NS DEPLOYMENT: how that container runs: its one
+# port access 4180, readiness and liveness probes on /ping at that port; not
+# root, no privilege escalation, a read-only root filesystem, ALL capabilities
+# dropped and none added, seccomp RuntimeDefault; requests 20m and 64Mi, a
+# memory limit of 128Mi and no CPU limit; no environment at all; and its three
+# mounts, access-config at /etc/access-proxy, access-token and access-cookie
+# at their paths, each read-only.
+workload_access_proxy_runtime() {
+  local c='{.spec.template.spec.containers[1]'
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.ports[*].name}|${c}.ports[*].containerPort}|${c}.readinessProbe.httpGet.path}|${c}.readinessProbe.httpGet.port}|${c}.livenessProbe.httpGet.path}|${c}.livenessProbe.httpGet.port}" \
+    "access|4180|/ping|access|/ping|access" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.securityContext.runAsNonRoot}|${c}.securityContext.allowPrivilegeEscalation}|${c}.securityContext.readOnlyRootFilesystem}|${c}.securityContext.capabilities.drop[*]}|${c}.securityContext.capabilities.add[*]}|${c}.securityContext.seccompProfile.type}" \
+    "true|false|true|ALL||RuntimeDefault" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" \
+    "${c}.resources.requests.cpu}|${c}.resources.requests.memory}|${c}.resources.limits.cpu}|${c}.resources.limits.memory}" \
+    "20m|64Mi||128Mi" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.env}|${c}.envFrom}" "|" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${c}.volumeMounts[*].name}|${c}.volumeMounts[*].mountPath}|${c}.volumeMounts[*].readOnly}" \
+    "access-config access-token access-cookie|/etc/access-proxy /var/lib/access/token /var/lib/access/cookie|true true true"
+}
+
+# workload_access_volumes NS DEPLOYMENT XR: the pod's volumes are exactly data,
+# access-config, access-token and access-cookie: access-config is the
+# ConfigMap <XR>-access-proxy, and the other two are each an emptyDir in
+# memory with a size limit of 1Mi (compared as the JSON kubectl prints, so a
+# third field is a mismatch).
+workload_access_volumes() {
+  local v='{.spec.template.spec.volumes' mem='{"medium":"Memory","sizeLimit":"1Mi"}'
+  workload_resource_jsonpath_is deployment "$1" "$2" "${v}[*].name}" "data access-config access-token access-cookie" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${v}[?(@.name==\"access-config\")].configMap.name}" "$3-access-proxy" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${v}[?(@.name==\"access-token\")].emptyDir}" "$mem" || return 1
+  workload_resource_jsonpath_is deployment "$1" "$2" "${v}[?(@.name==\"access-cookie\")].emptyDir}" "$mem"
+}
+
+# workload_access_deployment_free NS XR: the Object that carries XR's
+# Deployment has dependsOn references (the read succeeded and is not empty)
+# and <XR>-access-config is not among them. provider-kubernetes keeps its
+# referred-by finalizer on a referenced Object after the reference is dropped,
+# so with that reference the removal of spec.access left <XR>-access-config in
+# deletion for good (seen here on 2026-12-29).
+workload_access_deployment_free() {
+  local refs
+  refs="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get object.kubernetes.m.crossplane.io "$2-deployment" \
+    -o 'jsonpath={.spec.references[*].dependsOn.name}' 2>/dev/null)" || return 1
+  [ -n "$refs" ] || return 1
+  case " $refs " in *" $2-access-config "*) return 1 ;; esac
+  return 0
+}
+
+# workload_access_ingress NS XR HOST SECRET: the Ingress <XR>-access in NS, in
+# one comparison: ingressClassName nginx, one rule for HOST with path / of
+# type Prefix to Service XR port 4180, and one spec.tls entry that lists HOST
+# with the secretName SECRET (the empty string: no secretName at all, so the
+# ingress controller's default certificate serves the host).
+workload_access_ingress() {
+  workload_resource_jsonpath_is ingress "$1" "$2-access" \
+    '{.spec.ingressClassName}|{.spec.rules[*].host}|{.spec.tls[*].hosts[*]}|{.spec.tls[*].secretName}|{.spec.rules[*].http.paths[*].path}|{.spec.rules[*].http.paths[*].pathType}|{.spec.rules[*].http.paths[*].backend.service.name}|{.spec.rules[*].http.paths[*].backend.service.port.number}' \
+    "nginx|$3|$3|$4|/|Prefix|$2|4180"
+}
+
+# workload_access_condition NS XR URL: Workload XR has the condition
+# AccessConfigured=True with reason Rendered and a message that names URL.
+workload_access_condition() {
+  local m
+  workload_jsonpath_is "$1" "$2" \
+    '{.status.conditions[?(@.type=="AccessConfigured")].status}|{.status.conditions[?(@.type=="AccessConfigured")].reason}' "True|Rendered" || return 1
+  m="$(workload_access_field "$1" "$2" '{.status.conditions[?(@.type=="AccessConfigured")].message}')" || return 1
+  case "$m" in *"$3"*) return 0 ;; esac
+  return 1
+}
+
+# workload_access_conditions NS XR: print the conditions of Workload XR on one
+# line, for the message after a FAIL. Never fails.
+workload_access_conditions() {
+  workload_access_field "$1" "$2" '{range .status.conditions[*]}{.type}={.status} ({.reason}) {.message}; {end}' || true
+}
+
+# workload_access_column NS XR URL: the table kubectl prints for the
+# namespaced XR. With -o wide the header has ACCESS right after PUBLISH and
+# the row has URL as one of its cells (its position is not compared: PUBLISH
+# is empty for this Workload and an empty cell shifts every field after it);
+# in the default output neither is there, since the column has priority 1.
+workload_access_column() {
+  local out hdr row
+  out="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" -o wide 2>/dev/null)" || return 1
+  hdr="$(printf '%s\n' "$out" | awk 'NR==1{$1=$1; print}')"; row="$(printf '%s\n' "$out" | awk 'NR==2{$1=$1; print}')"
+  case " $hdr " in *" PUBLISH ACCESS "*) ;; *) return 1 ;; esac
+  case " $row " in "$2 "*" $3 "*|" $2 "*" $3 "*) ;; *) return 1 ;; esac
+  out="$("$BIN/kubectl" --kubeconfig "$KC" -n "$1" get workloads.platform.railway.crossplane.io "$2" 2>/dev/null)" || return 1
+  hdr="$(printf '%s\n' "$out" | awk 'NR==1{$1=$1; print}')"; row="$(printf '%s\n' "$out" | awk 'NR==2{$1=$1; print}')"
+  [ -n "$hdr" ] && [ -n "$row" ] || return 1
+  case " $hdr " in *" ACCESS "*) return 1 ;; esac
+  case " $row " in *" $3 "*) return 1 ;; esac
+  return 0
+}
+
+# workload_access_plain NS XR TARGET_NS: what a hermes Deployment and Service
+# without the block look like, shared by workload_access_absent and
+# workload_access_removed: the pod's only container is hermes with its four
+# variables, its one port 8642 and the one mount data; there is no init
+# container, no volume but data and no annotation on the pod template; the
+# Service has the one port api 8642; and neither the two Objects of the block
+# nor the ConfigMap <XR>-access-proxy nor the Ingress <XR>-access exist. Every
+# read must succeed (--ignore-not-found turns "absent" into an empty answer),
+# so a dead API server cannot pass as "none".
+workload_access_plain() {
+  local k=("$BIN/kubectl" --kubeconfig "$KC") out c='{.spec.template.spec.containers[0]' n
+  workload_resource_jsonpath_is deployment "$3" "$2" \
+    "{.spec.template.spec.containers[*].name}|{.spec.template.spec.initContainers}|{.spec.template.spec.volumes[*].name}|{.spec.template.metadata.annotations}|${c}.env[*].name}|${c}.ports[*].containerPort}|${c}.volumeMounts[*].name}" \
+    "hermes||data||API_SERVER_ENABLED API_SERVER_HOST API_SERVER_PORT HERMES_HOME|8642|data" || return 1
+  workload_resource_jsonpath_is service "$3" "$2" '{.spec.ports[*].name}|{.spec.ports[*].port}|{.spec.ports[*].targetPort}' "api|8642|8642" || return 1
+  for n in "$2-access-config" "$2-access-ingress"; do
+    out="$("${k[@]}" -n "$1" get object.kubernetes.m.crossplane.io "$n" --ignore-not-found -o name 2>/dev/null)" || return 1
+    [ -z "$out" ] || return 1
+  done
+  out="$("${k[@]}" -n "$3" get configmap "$2-access-proxy" --ignore-not-found -o name 2>/dev/null)" || return 1
+  [ -z "$out" ] || return 1
+  out="$("${k[@]}" -n "$3" get ingress "$2-access" --ignore-not-found -o name 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+
+# workload_access_absent NS XR TARGET_NS: a hermes Workload that never had
+# spec.access got nothing of it: workload_access_plain, its Objects the six of
+# the preset with a host, no status.access and no AccessConfigured condition.
+workload_access_absent() {
+  workload_access_plain "$1" "$2" "$3" || return 1
+  workload_access_composed "$1" "$2" "deployment ingress namespace pvc secret service " || return 1
+  workload_jsonpath_is "$1" "$2" '{.status.access}|{.status.conditions[?(@.type=="AccessConfigured")].type}' "|"
+}
+
+# workload_access_removed NS XR TARGET_NS: what is left after the owner
+# dropped spec.access: workload_access_plain again (the proxy container, the
+# init container, the three volumes, the annotation, the Service port, the two
+# Objects and what they applied are gone), the five Objects of the preset
+# without a host, status.objects 5, an empty status.access.url, and
+# AccessConfigured=False with reason NotRequested (so a stale True does not
+# outlive the proxy). Whether status.access is then absent or an object with
+# an empty url is not asserted: _workload_access_seen says which it was.
+workload_access_removed() {
+  local a
+  _workload_access_seen=""
+  workload_access_plain "$1" "$2" "$3" || return 1
+  workload_access_composed "$1" "$2" "deployment namespace pvc secret service " || return 1
+  workload_jsonpath_is "$1" "$2" \
+    '{.status.access.url}|{.status.objects}|{.status.conditions[?(@.type=="AccessConfigured")].status}|{.status.conditions[?(@.type=="AccessConfigured")].reason}' \
+    "|5|False|NotRequested" || return 1
+  a="$(workload_access_field "$1" "$2" '{.status.access}')" || return 1
+  if [ -z "$a" ]; then _workload_access_seen="status.access is absent"; else _workload_access_seen="status.access is ${a}"; fi
+  return 0
+}
+
+# workload_access_claim_refused NS XR: Workload XR is Synced=False and the
+# condition's message holds the text of the Composition's refusal of a claim
+# name (the template's fail; admission cannot check a map's keys).
+workload_access_claim_refused() {
+  local s
+  s="$(workload_access_field "$1" "$2" '{.status.conditions[?(@.type=="Synced")].status}|{.status.conditions[?(@.type=="Synced")].message}')" || return 1
+  [ "${s%%|*}" = False ] || return 1
+  case "${s#*|}" in *"is not allowed; use 1 to 64 letters"*) return 0 ;; esac
+  return 1
+}
+
+# The second public address of the script runs: another one than the
+# fixture's, so that the three settings wanted for it have another digest.
+WORKLOAD_ACCESS_OTHER_URL=https://other.example.com
+
+# workload_access_settings_digest URL: print the digest the script records in
+# its marker for the three settings it wants with the public address URL, the
+# sha256 of "webapp.enabled=true\nwebapp.host=127.0.0.1\nwebapp.public_url=URL\n",
+# worked out here (sha256sum fed from a builtin). False when no digest comes
+# back.
+workload_access_settings_digest() {
+  local d
+  d="$(printf 'webapp.enabled=true\nwebapp.host=127.0.0.1\nwebapp.public_url=%s\n' "$1" | sha256sum | cut -d' ' -f1)" || return 1
+  [[ "$d" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$d"
+}
+
+# workload_access_setup_runs CTX URL: run the init container's script,
+# CTX/access-setup.py as extracted from the rendered Deployment, sixteen
+# times with the host's python3 (eleven when the harness runs as root, see
+# below), each time as the pod starts it: python3 -I -c with the script as the
+# argument (it is no secret). It asserts nothing about the runs: each leaves
+# CTX/<run>.out (stdout and stderr) and CTX/<run>.rc (exit status) for the
+# checks to read; CTX/<dir>.before is what workload_context_tree printed for
+# <dir> before the run that must leave it alone. Returns 1, with the reason in
+# CTX/setup.err, when a directory could not be prepared.
+#
+# What the host stands in for. The script takes everything from its
+# environment: the data volume, the public address, the two directories of the
+# secrets, and the paths of the two files of the image it uses,
+# HERMES_ACCESS_HERMES_BIN (the hermes program, which it runs to set the
+# Webapp's three settings) and HERMES_ACCESS_CONFIG_EXAMPLE (the example it
+# copies when config.yaml is missing). The Composition sets the last two to
+# the image's paths; here they name stand-ins under CTX (stand_in): a small
+# example file, and a /bin/sh program that appends one line per call to the
+# file `calls` beside it ("<number of arguments>|<HERMES_HOME>|<HOME>|<a
+# letter for each HERMES_ACCESS_* variable it was given, so nothing when the
+# script passed none on>|<argument>|...") and exits 0, or with a chosen code
+# when its third argument is a chosen key. It prints nothing and changes
+# nothing else: config.yaml is never edited by it.
+#
+# Not root. The script, when it is not root, changes no owner and starts
+# hermes as the caller, so the stand-in runs as the harness's user. As root it
+# would start hermes as uid and gid 10000, which cannot reach a program under
+# CTX (mode 700, the harness's): the five runs that start one, or try to
+# (run-c and run-i to run-l), are then not made, CTX/root-host is left and the
+# caller prints one SKIP line for them.
+#   run-a  a data volume as a second boot finds it: a config.yaml, and the
+#          marker .access-config recording the digest of the three wanted
+#          settings for URL, which the harness works out itself (the sha256 of
+#          "webapp.enabled=true\nwebapp.host=127.0.0.1\nwebapp.public_url=URL\n")
+#          and writes; empty token-a and cookie-a; the stand-in stand-in-a.
+#          The script must take the marker for its own and go straight to the
+#          secrets. token-a and cookie-a are copied to .after-a.
+#   run-b  the same directories and stand-in again, as when the kubelet starts
+#          the container again in the same pod.
+#   run-c  home-c, the same volume, but the public address is another one
+#          (WORKLOAD_ACCESS_OTHER_URL), so the marker records another digest
+#          and the script has to call hermes, and HERMES_ACCESS_HERMES_BIN
+#          names CTX/absent/hermes, which does not exist; empty token-c and
+#          cookie-c.
+#   run-d  home-d, an empty volume, so the script has to copy the example, and
+#          HERMES_ACCESS_CONFIG_EXAMPLE names CTX/absent/cli-config.yaml.example,
+#          which does not exist; empty token-d and cookie-d.
+#   run-e  home-e as home-a, the address written with http://.
+#   run-f  home-f as home-a, HERMES_ACCESS_TOKEN_DIR not set.
+#   run-g  home-g, whose config.yaml is a symbolic link to the file
+#          outside-g/target (never under a home).
+#   run-h  home-h as home-a, token-h empty, and a cookie directory that does
+#          not exist.
+#   run-i  a first boot: home-i, an empty volume, empty token-i and cookie-i,
+#          the stand-in stand-in-i. Afterwards home-i, token-i and cookie-i are
+#          copied to .after-i, the stand-in's calls to calls.after-i, and
+#          home-i is listed into home-i.tree-i.
+#   run-j  the same directories and stand-in again: the marker run-i wrote is
+#          the script's own now. token-i and cookie-i are copied to .after-j,
+#          the calls to calls.after-j, home-i is listed into home-i.tree-j.
+#   run-k  the same once more with the other public address.
+#   run-l  home-l as home-a, the other public address (so hermes is called),
+#          and the stand-in stand-in-l, which exits 7 when asked to set
+#          webapp.host, the second of the three; empty token-l and cookie-l.
+#   run-m  home-m, an empty volume, with neither HERMES_ACCESS_HERMES_BIN nor
+#          HERMES_ACCESS_CONFIG_EXAMPLE set (the script must name the first).
+#   run-n  home-n, likewise, HERMES_ACCESS_CONFIG_EXAMPLE alone not set.
+#   run-o  home-o, likewise, both set to a relative path.
+#   run-p  home-p, likewise, HERMES_ACCESS_CONFIG_EXAMPLE alone relative.
+#          Each of the four with its own empty token and cookie directory.
+# The runs that name no stand-in of their own (e to h, and the program of n
+# and p) name the one in CTX/stand-in; none of them gets as far as starting it.
+# At the end CTX/value.patterns holds the generated values of the runs that
+# wrote some, one per line, for workload_access_setup_valueless: the four of
+# run-a and run-b, then the six of run-i, run-j and run-k (ten lines; four as
+# root). They are written by cat from the files, never an argument and never
+# printed. A file that is missing or empty leaves a line that starts with
+# "<no value" instead, which is no value and matches no output.
+#
+# The body is a subshell: it drops the harness's secrets from the environment
+# the script inherits and makes its files with umask 077.
+workload_access_setup_runs() (
+  ctx="$1"; url="$2"; other="${WORKLOAD_ACCESS_OTHER_URL}"
+  fail() { printf '%s\n' "$*" > "$ctx/setup.err"; exit 1; }
+  why() { tail -n 1 "$ctx/prep.err" 2>/dev/null | cut -c1-200; }
+  trap 'exit 130' INT TERM HUP
+  umask 077
+  unset RAILWAY_TOKEN DIGITALOCEAN_TOKEN CONTROL_PLANE_ENCRYPTION_KEY CONTROL_PLANE_DASHBOARD_PASSWORD CONTROL_PLANE_PKI_KEY \
+    HERMES_HOME HERMES_ACCESS_PUBLIC_URL HERMES_ACCESS_TOKEN_DIR HERMES_ACCESS_COOKIE_DIR HERMES_DASHBOARD_SESSION_TOKEN \
+    HERMES_ACCESS_HERMES_BIN HERMES_ACCESS_CONFIG_EXAMPLE
+
+  script="$(cat "$ctx/access-setup.py" 2>/dev/null)" && [ -n "$script" ] \
+    || fail "the extracted script ${ctx}/access-setup.py could not be read"
+  digest="$(workload_access_settings_digest "$url")" || fail "sha256sum gave no digest for the three wanted settings"
+
+  # home NAME: a data volume whose settings a first boot has set: a
+  # config.yaml (its content is the harness's; the script only asks whether it
+  # is a regular file) and the marker for URL.
+  home() {
+    mkdir "$ctx/$1" && printf 'probe: a config.yaml written by the harness\n' > "$ctx/$1/config.yaml" \
+      && printf 'settings-sha256: %s\n' "$digest" > "$ctx/$1/.access-config"
+  }
+  # stand_in DIR [KEY CODE]: the two files of the image, under CTX/DIR: the
+  # example of config.yaml, and the program `hermes`, which records each call
+  # in CTX/DIR/calls (the line is described above) and exits 0, or CODE when
+  # its third argument, the setting's name, is KEY. Shell builtins only, so
+  # the PATH the script gives it does not matter. A call it cannot record
+  # exits 97, which no run here expects.
+  stand_in() {
+    mkdir "$ctx/$1" && printf 'probe: the example of config.yaml, a stand-in written by the harness\n' > "$ctx/$1/cli-config.yaml.example" \
+      && printf '%s\n' "${2:-}" > "$ctx/$1/fail-key" && printf '%s\n' "${3:-0}" > "$ctx/$1/exit-code" \
+      && cat > "$ctx/$1/hermes" <<'STAND_IN' && chmod 700 "$ctx/$1/hermes"
+#!/bin/sh
+d="${0%/*}"
+{ printf '%s|%s|%s|' "$#" "${HERMES_HOME-<unset>}" "${HOME-<unset>}"
+  printf '%s' "${HERMES_ACCESS_PUBLIC_URL+U}${HERMES_ACCESS_TOKEN_DIR+T}${HERMES_ACCESS_COOKIE_DIR+C}${HERMES_ACCESS_HERMES_BIN+B}${HERMES_ACCESS_CONFIG_EXAMPLE+E}"
+  for a in "$@"; do printf '|%s' "$a"; done
+  printf '\n'; } >> "$d/calls" || exit 97
+key=""; code=0
+read -r key < "$d/fail-key" || key=""
+read -r code < "$d/exit-code" || code=97
+if [ -n "$key" ] && [ "${3-}" = "$key" ]; then exit "$code"; fi
+exit 0
+STAND_IN
+  }
+  # run NAME HOME URL TOKEN_DIR COOKIE_DIR [HERMES [EXAMPLE]]: one run of the
+  # script; "-" leaves that variable unset, and HERMES and EXAMPLE, when not
+  # given, are the two files of CTX/stand-in. python3 -I -c is the init
+  # container's command.
+  run() {
+    local rc=0 bin="${6:-$ctx/stand-in/hermes}" example="${7:-$ctx/stand-in/cli-config.yaml.example}"
+    ( [ "$2" = - ] || export HERMES_HOME="$2"
+      [ "$3" = - ] || export HERMES_ACCESS_PUBLIC_URL="$3"
+      [ "$4" = - ] || export HERMES_ACCESS_TOKEN_DIR="$4"
+      [ "$5" = - ] || export HERMES_ACCESS_COOKIE_DIR="$5"
+      [ "$bin" = - ] || export HERMES_ACCESS_HERMES_BIN="$bin"
+      [ "$example" = - ] || export HERMES_ACCESS_CONFIG_EXAMPLE="$example"
+      exec python3 -I -c "$script" ) >"$ctx/$1.out" 2>&1 </dev/null || rc=$?
+    printf '%s\n' "$rc" > "$ctx/$1.rc"
+  }
+
+  { stand_in stand-in && stand_in stand-in-a; } 2>"$ctx/prep.err" \
+    || fail "could not write the stand-ins for hermes and the example file under ${ctx}: $(why)"
+  [ ! -e "$ctx/absent" ] || fail "${ctx}/absent exists, and run-c and run-d need a path that does not"
+  { home home-a && mkdir "$ctx/token-a" "$ctx/cookie-a" && workload_context_tree "$ctx/home-a" > "$ctx/home-a.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare home-a, token-a and cookie-a under ${ctx}: $(why)"
+  run run-a "$ctx/home-a" "$url" "$ctx/token-a" "$ctx/cookie-a" "$ctx/stand-in-a/hermes" "$ctx/stand-in-a/cli-config.yaml.example"
+  # -p: the copies keep the modes the script gave its files, which the checks
+  # read off them (the two directories are written again by run-b).
+  { cp -Rp "$ctx/token-a" "$ctx/token-a.after-a" && cp -Rp "$ctx/cookie-a" "$ctx/cookie-a.after-a"; } 2>"$ctx/prep.err" \
+    || fail "could not copy token-a and cookie-a after run-a: $(why)"
+  run run-b "$ctx/home-a" "$url" "$ctx/token-a" "$ctx/cookie-a" "$ctx/stand-in-a/hermes" "$ctx/stand-in-a/cli-config.yaml.example"
+
+  { mkdir "$ctx/home-d" "$ctx/token-d" "$ctx/cookie-d"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare the directories of run-d under ${ctx}: $(why)"
+  run run-d "$ctx/home-d" "$url" "$ctx/token-d" "$ctx/cookie-d" "$ctx/stand-in/hermes" "$ctx/absent/cli-config.yaml.example"
+
+  # The runs that start a program under CTX, or try to: not as root (see the
+  # comment above). The copies and listings between them are not allowed to
+  # end the runs: a run that left nothing to copy is a FAIL of its own check.
+  if [ "$(id -u 2>/dev/null)" = 0 ]; then
+    : > "$ctx/root-host" || fail "could not write under ${ctx}"
+  else
+    { home home-c && mkdir "$ctx/token-c" "$ctx/cookie-c" \
+      && stand_in stand-in-i && mkdir "$ctx/home-i" "$ctx/token-i" "$ctx/cookie-i" \
+      && stand_in stand-in-l webapp.host 7 && home home-l && mkdir "$ctx/token-l" "$ctx/cookie-l"; } 2>"$ctx/prep.err" \
+      || fail "could not prepare the directories and stand-ins of run-c and run-i to run-l under ${ctx}: $(why)"
+    run run-c "$ctx/home-c" "$other" "$ctx/token-c" "$ctx/cookie-c" "$ctx/absent/hermes"
+    run run-i "$ctx/home-i" "$url" "$ctx/token-i" "$ctx/cookie-i" "$ctx/stand-in-i/hermes" "$ctx/stand-in-i/cli-config.yaml.example"
+    { cp -Rp "$ctx/home-i" "$ctx/home-i.after-i"; cp -Rp "$ctx/token-i" "$ctx/token-i.after-i"; cp -Rp "$ctx/cookie-i" "$ctx/cookie-i.after-i"
+      cp -p "$ctx/stand-in-i/calls" "$ctx/stand-in-i/calls.after-i"; workload_context_tree "$ctx/home-i" > "$ctx/home-i.tree-i"; } 2>/dev/null || true
+    run run-j "$ctx/home-i" "$url" "$ctx/token-i" "$ctx/cookie-i" "$ctx/stand-in-i/hermes" "$ctx/stand-in-i/cli-config.yaml.example"
+    { cp -Rp "$ctx/token-i" "$ctx/token-i.after-j"; cp -Rp "$ctx/cookie-i" "$ctx/cookie-i.after-j"
+      cp -p "$ctx/stand-in-i/calls" "$ctx/stand-in-i/calls.after-j"; workload_context_tree "$ctx/home-i" > "$ctx/home-i.tree-j"; } 2>/dev/null || true
+    run run-k "$ctx/home-i" "$other" "$ctx/token-i" "$ctx/cookie-i" "$ctx/stand-in-i/hermes" "$ctx/stand-in-i/cli-config.yaml.example"
+    run run-l "$ctx/home-l" "$other" "$ctx/token-l" "$ctx/cookie-l" "$ctx/stand-in-l/hermes" "$ctx/stand-in-l/cli-config.yaml.example"
+  fi
+
+  { home home-e && mkdir "$ctx/token-e" "$ctx/cookie-e" && workload_context_tree "$ctx/home-e" > "$ctx/home-e.before" \
+    && home home-f && mkdir "$ctx/cookie-f" && workload_context_tree "$ctx/home-f" > "$ctx/home-f.before" \
+    && mkdir "$ctx/home-g" "$ctx/outside-g" "$ctx/token-g" "$ctx/cookie-g" \
+    && printf '%s\n' "outside-g target" > "$ctx/outside-g/target" && ln -s "$ctx/outside-g/target" "$ctx/home-g/config.yaml" \
+    && printf 'settings-sha256: %s\n' "$digest" > "$ctx/home-g/.access-config" \
+    && workload_context_tree "$ctx/outside-g" > "$ctx/outside-g.before" && workload_context_tree "$ctx/home-g" > "$ctx/home-g.before" \
+    && home home-h && mkdir "$ctx/token-h" && workload_context_tree "$ctx/home-h" > "$ctx/home-h.before"; } 2>"$ctx/prep.err" \
+    || fail "could not prepare the directories of run-e to run-h under ${ctx}: $(why)"
+  [ ! -e "$ctx/cookie-h" ] || fail "${ctx}/cookie-h exists, and run-h needs a path that does not"
+  run run-e "$ctx/home-e" "http://${url#https://}" "$ctx/token-e" "$ctx/cookie-e"
+  run run-f "$ctx/home-f" "$url" - "$ctx/cookie-f"
+  run run-g "$ctx/home-g" "$url" "$ctx/token-g" "$ctx/cookie-g"
+  run run-h "$ctx/home-h" "$url" "$ctx/token-h" "$ctx/cookie-h"
+
+  # The four refusals of the two paths of the image, each on an empty volume:
+  # a script that went on would copy the example into it.
+  mkdir "$ctx"/home-{m,n,o,p} "$ctx"/token-{m,n,o,p} "$ctx"/cookie-{m,n,o,p} 2>"$ctx/prep.err" \
+    || fail "could not prepare the directories of run-m to run-p under ${ctx}: $(why)"
+  run run-m "$ctx/home-m" "$url" "$ctx/token-m" "$ctx/cookie-m" - -
+  run run-n "$ctx/home-n" "$url" "$ctx/token-n" "$ctx/cookie-n" "$ctx/stand-in/hermes" -
+  run run-o "$ctx/home-o" "$url" "$ctx/token-o" "$ctx/cookie-o" stand-in/hermes stand-in/cli-config.yaml.example
+  run run-p "$ctx/home-p" "$url" "$ctx/token-p" "$ctx/cookie-p" "$ctx/stand-in/hermes" stand-in/cli-config.yaml.example
+
+  # The generated values, for the check that no run printed one. A file that
+  # is missing or empty leaves a "<no value" line: it matches no output, so
+  # the outputs can still be shown after a FAIL, and
+  # workload_access_setup_no_value fails on it instead of passing on nothing.
+  set -- "$ctx/token-a.after-a/session-token" "$ctx/cookie-a.after-a/cookie-secret" "$ctx/token-a/session-token" "$ctx/cookie-a/cookie-secret"
+  [ -e "$ctx/root-host" ] || set -- "$@" "$ctx/token-i.after-i/session-token" "$ctx/cookie-i.after-i/cookie-secret" \
+    "$ctx/token-i.after-j/session-token" "$ctx/cookie-i.after-j/cookie-secret" "$ctx/token-i/session-token" "$ctx/cookie-i/cookie-secret"
+  for f in "$@"; do
+    if [ -s "$f" ] && cat "$f" 2>/dev/null; then printf '\n'; else printf '<no value: no run left a readable %s>\n' "${f#"$ctx"/}"; fi
+  done > "$ctx/value.patterns"
+  exit 0
+)
+
+# workload_access_setup_exit CTX RUN STATUS LAST: RUN ended with exit status
+# STATUS and the last line it printed is "access-setup: LAST".
+workload_access_setup_exit() {
+  [ "$(cat "$1/$2.rc" 2>/dev/null)" = "$3" ] && [ "$(tail -n 1 "$1/$2.out" 2>/dev/null)" = "access-setup: $4" ]
+}
+
+# workload_access_setup_failed CTX RUN REASON: RUN ended with exit status 1
+# and its last line is the script's one line for a failure, "access-setup:
+# failed: REASON".
+workload_access_setup_failed() { workload_access_setup_exit "$1" "$2" 1 "failed: $3"; }
+
+# workload_access_secrets TOKEN_DIR COOKIE_DIR: the three files one run
+# leaves. session-token and bearer in TOKEN_DIR and cookie-secret in
+# COOKIE_DIR, each a regular file of mode 444, and nothing else in either
+# directory (so no temporary name); the token is 64 characters of the URL-safe
+# base64 alphabet and nothing more (64 bytes, so no line break), bearer is
+# "Bearer " and that very token (71 bytes), and the cookie secret is exactly
+# 32 such characters, the length the proxy takes. The values are read into
+# shell variables and compared with builtins: never printed, never an
+# argument of a process.
+workload_access_secrets() {
+  local t="$1/session-token" b="$1/bearer" c="$2/cookie-secret" f tv bv cv
+  for f in "$t" "$b" "$c"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %a "$f")" = 444 ] || return 1
+  done
+  [ "$(wc -c < "$t")" -eq 64 ] && [ "$(wc -c < "$b")" -eq 71 ] && [ "$(wc -c < "$c")" -eq 32 ] || return 1
+  tv="$(<"$t")" && bv="$(<"$b")" && cv="$(<"$c")" || return 1
+  [[ "$tv" =~ ^[A-Za-z0-9_-]{64}$ ]] && [[ "$cv" =~ ^[A-Za-z0-9_-]{32}$ ]] && [ "$bv" = "Bearer ${tv}" ] || return 1
+  [ "$(find "$1" -mindepth 1 | wc -l)" -eq 2 ] && [ "$(find "$2" -mindepth 1 | wc -l)" -eq 1 ]
+}
+
+# run-a: exit 0; the script took the marker for its own (the line that it
+# skips hermes config set, and no line that it sets anything); the three
+# files are as workload_access_secrets says, read from the copies made right
+# after the run.
+workload_access_setup_first() {
+  workload_access_setup_exit "$1" run-a 0 "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  grep -qxF "access-setup: the Webapp settings are recorded as set; hermes config set is skipped" "$1/run-a.out" || return 1
+  ! grep -qF "access-setup: setting " "$1/run-a.out" || return 1
+  workload_access_secrets "$1/token-a.after-a" "$1/cookie-a.after-a"
+}
+
+# workload_access_secrets_differ TOKEN_DIR COOKIE_DIR TOKEN_DIR2 COOKIE_DIR2:
+# each of the three files of one run has another content than the same file
+# of the other run (cmp answers 1, "they differ"; a 2, a file it could not
+# read, is false). cmp reads the files itself: no value is an argument.
+workload_access_secrets_differ() {
+  local rc pair
+  for pair in "$1/session-token|$3/session-token" "$1/bearer|$3/bearer" "$2/cookie-secret|$4/cookie-secret"; do
+    rc=0
+    cmp -s "${pair%%|*}" "${pair#*|}" || rc=$?
+    [ "$rc" = 1 ] || return 1
+  done
+}
+
+# workload_access_setup_printed CTX RUN LINE...: RUN printed exactly the
+# LINEs, each after "access-setup: ", in this order, and nothing else (the
+# stand-in for hermes prints nothing), so a line too many, such as a setting
+# set twice, is a mismatch.
+workload_access_setup_printed() {
+  local f="$1/$2.out" want="" l
+  shift 2
+  for l in "$@"; do want="${want}access-setup: ${l}"$'\n'; done
+  [ -f "$f" ] && [ "$(cat "$f")" = "${want%$'\n'}" ]
+}
+
+# workload_access_setup_calls FILE HOME SETTING...: FILE, the record a
+# stand-in for hermes keeps, holds exactly one line per SETTING ("<key>
+# <value>"), in order, and nothing else: each call had the four arguments
+# config set <key> <value>, HERMES_HOME and HOME were HOME, and none of the
+# script's own HERMES_ACCESS_* variables was passed on (the empty field).
+workload_access_setup_calls() {
+  local f="$1" home="$2" want="" s
+  shift 2
+  for s in "$@"; do want="${want}4|${home}|${home}||config|set|${s%% *}|${s#* }"$'\n'; done
+  [ -f "$f" ] && [ -n "$want" ] && [ "$(cat "$f")" = "${want%$'\n'}" ]
+}
+
+# workload_access_setup_marker HOME URL: the marker HOME/.access-config is a
+# regular file of mode 644 whose whole content is the line "settings-sha256: "
+# and the digest of the three settings wanted for URL, computed here.
+workload_access_setup_marker() {
+  local f="$1/.access-config" want
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %a "$f")" = 644 ] || return 1
+  want="$(workload_access_settings_digest "$2")" || return 1
+  [ "$(wc -l < "$f")" -eq 1 ] && [ "$(cat "$f")" = "settings-sha256: ${want}" ]
+}
+
+# run-b: the same again on the same directories: exit 0, the three files as
+# before in shape, and every one of them with another content than run-a left;
+# the data volume, config.yaml and the marker included, is what it was before
+# run-a; and the stand-in for hermes that both runs named was never started
+# (it has no record of a call).
+workload_access_setup_again() {
+  workload_access_setup_exit "$1" run-b 0 "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  grep -qxF "access-setup: the Webapp settings are recorded as set; hermes config set is skipped" "$1/run-b.out" || return 1
+  workload_access_secrets "$1/token-a" "$1/cookie-a" || return 1
+  workload_access_secrets_differ "$1/token-a" "$1/cookie-a" "$1/token-a.after-a" "$1/cookie-a.after-a" || return 1
+  [ -x "$1/stand-in-a/hermes" ] && [ ! -e "$1/stand-in-a/calls" ] || return 1
+  workload_context_tree_same "$1" home-a
+}
+
+# run-c: the marker records other settings, so the script removes it and
+# starts the first hermes config set, and the path it was given for hermes
+# names nothing: exit 1 with the script's one line for a failure, after the
+# line that it sets webapp.enabled; the marker is gone (a set-up that stopped
+# midway must not be recorded as done), config.yaml is still there, and
+# neither directory of the secrets got a file: a failed set-up leaves none.
+workload_access_setup_unset() {
+  workload_access_setup_failed "$1" run-c "setting webapp.enabled could not be started: FileNotFoundError" || return 1
+  workload_access_setup_printed "$1" run-c "setting webapp.enabled (each call can take a minute or more)" \
+    "failed: setting webapp.enabled could not be started: FileNotFoundError" || return 1
+  [ -f "$1/home-c/config.yaml" ] && [ ! -e "$1/home-c/.access-config" ] && [ ! -L "$1/home-c/.access-config" ] || return 1
+  workload_context_untouched "$1/token-c" && workload_context_untouched "$1/cookie-c"
+}
+
+# run-d: an empty volume and no example file at the path the script was given:
+# exit 1 with that reason (the script names the path, which is the harness's
+# own), nothing written on the volume and no secret.
+workload_access_setup_unseeded() {
+  workload_access_setup_failed "$1" run-d "the image has no readable $1/absent/cli-config.yaml.example" || return 1
+  [ ! -e "$1/absent" ] || return 1
+  workload_context_untouched "$1/home-d" && workload_context_untouched "$1/token-d" && workload_context_untouched "$1/cookie-d"
+}
+
+# The four runs with a stand-in for hermes that is started. URL is the
+# fixture's public address, the other one WORKLOAD_ACCESS_OTHER_URL.
+
+# run-i CTX URL: a first boot on an empty volume. Exit 0 and exactly the six
+# lines of a full set-up; config.yaml is the example, byte for byte, a regular
+# file of mode 644; hermes was called three times, config set webapp.enabled
+# true, webapp.host 127.0.0.1 and webapp.public_url URL, in that order and
+# each once, with HERMES_HOME and HOME the volume; the marker records the
+# digest of those three; nothing else is on the volume (two entries, so no
+# temporary name); and the three files of the secrets are there. Read from
+# the copies made right after the run.
+workload_access_setup_seeded() {
+  local h="$1/home-i.after-i"
+  workload_access_setup_exit "$1" run-i 0 "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  workload_access_setup_printed "$1" run-i "config.yaml was missing; copied from the image's example" \
+    "setting webapp.enabled (each call can take a minute or more)" "setting webapp.host (each call can take a minute or more)" \
+    "setting webapp.public_url (each call can take a minute or more)" "the Webapp settings are set and recorded" \
+    "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  [ -f "$h/config.yaml" ] && [ ! -L "$h/config.yaml" ] && [ "$(stat -c %a "$h/config.yaml")" = 644 ] || return 1
+  cmp -s "$h/config.yaml" "$1/stand-in-i/cli-config.yaml.example" || return 1
+  workload_access_setup_calls "$1/stand-in-i/calls.after-i" "$1/home-i" "webapp.enabled true" "webapp.host 127.0.0.1" "webapp.public_url $2" || return 1
+  workload_access_setup_marker "$h" "$2" || return 1
+  [ "$(find "$h" -mindepth 1 | wc -l)" -eq 2 ] || return 1
+  workload_access_secrets "$1/token-i.after-i" "$1/cookie-i.after-i"
+}
+
+# run-j CTX URL: the second run on that volume. Exit 0 and exactly two lines:
+# the settings are recorded as set (by the marker the script wrote itself in
+# run-i), and the secrets are written; the stand-in was not called (its record
+# is the three calls of run-i, unchanged); the volume is entry for entry and
+# hash for hash what run-i left; and the three files of the secrets are there
+# again, each with another content than run-i left.
+workload_access_setup_recorded() {
+  workload_access_setup_exit "$1" run-j 0 "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  workload_access_setup_printed "$1" run-j "the Webapp settings are recorded as set; hermes config set is skipped" \
+    "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  workload_access_setup_calls "$1/stand-in-i/calls.after-j" "$1/home-i" "webapp.enabled true" "webapp.host 127.0.0.1" "webapp.public_url $2" || return 1
+  [ -s "$1/home-i.tree-i" ] && [ -s "$1/home-i.tree-j" ] && cmp -s "$1/home-i.tree-i" "$1/home-i.tree-j" || return 1
+  workload_access_secrets "$1/token-i.after-j" "$1/cookie-i.after-j" || return 1
+  workload_access_secrets_differ "$1/token-i.after-j" "$1/cookie-i.after-j" "$1/token-i.after-i" "$1/cookie-i.after-i"
+}
+
+# run-k CTX URL: the public address changed. Exit 0 and exactly the five lines
+# of a set-up without the copy (config.yaml is there); hermes was called three
+# more times, the third with the other address (the record is the three calls
+# of run-i and these three); the marker records the digest for the other
+# address, so it is another one than run-i left; config.yaml is still the
+# example (the stand-in edits nothing); and new secrets are written.
+workload_access_setup_readdressed() {
+  local rc=0
+  workload_access_setup_exit "$1" run-k 0 "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  workload_access_setup_printed "$1" run-k \
+    "setting webapp.enabled (each call can take a minute or more)" "setting webapp.host (each call can take a minute or more)" \
+    "setting webapp.public_url (each call can take a minute or more)" "the Webapp settings are set and recorded" \
+    "wrote a new session token and a new cookie secret for this start of the pod" || return 1
+  workload_access_setup_calls "$1/stand-in-i/calls" "$1/home-i" "webapp.enabled true" "webapp.host 127.0.0.1" "webapp.public_url $2" \
+    "webapp.enabled true" "webapp.host 127.0.0.1" "webapp.public_url ${WORKLOAD_ACCESS_OTHER_URL}" || return 1
+  workload_access_setup_marker "$1/home-i" "${WORKLOAD_ACCESS_OTHER_URL}" || return 1
+  cmp -s "$1/home-i/.access-config" "$1/home-i.after-i/.access-config" || rc=$?
+  [ "$rc" = 1 ] || return 1
+  cmp -s "$1/home-i/config.yaml" "$1/stand-in-i/cli-config.yaml.example" && [ "$(find "$1/home-i" -mindepth 1 | wc -l)" -eq 2 ] || return 1
+  workload_access_secrets "$1/token-i" "$1/cookie-i" || return 1
+  workload_access_secrets_differ "$1/token-i" "$1/cookie-i" "$1/token-i.after-j" "$1/cookie-i.after-j"
+}
+
+# run-l: a hermes that fails. The volume has a marker for the fixture's
+# address and the run asks for the other one; the stand-in exits 7 on
+# webapp.host. Exit 1 and exactly three lines, the last the script's one line
+# for a failure with the exit code; hermes was called twice and not a third
+# time; the marker is gone and none is written (the next start sets
+# everything again), config.yaml is kept, and no secret is written: the
+# script writes them last, so a failed set-up leaves none.
+workload_access_setup_failing() {
+  workload_access_setup_failed "$1" run-l "setting webapp.host failed with exit code 7" || return 1
+  workload_access_setup_printed "$1" run-l "setting webapp.enabled (each call can take a minute or more)" \
+    "setting webapp.host (each call can take a minute or more)" "failed: setting webapp.host failed with exit code 7" || return 1
+  workload_access_setup_calls "$1/stand-in-l/calls" "$1/home-l" "webapp.enabled true" "webapp.host 127.0.0.1" || return 1
+  [ -f "$1/home-l/config.yaml" ] && [ ! -e "$1/home-l/.access-config" ] && [ ! -L "$1/home-l/.access-config" ] || return 1
+  [ "$(find "$1/home-l" -mindepth 1 | wc -l)" -eq 1 ] || return 1
+  workload_context_untouched "$1/token-l" && workload_context_untouched "$1/cookie-l"
+}
+
+# workload_access_setup_pathless CTX LETTER REASON: run-<LETTER>, one of the
+# four refusals of the two paths of the image (m to p): exit 1, the one line
+# "access-setup: failed: REASON" and no other, and nothing written: the empty
+# volume is still empty (no config.yaml copied) and no secret exists.
+workload_access_setup_pathless() {
+  workload_access_setup_failed "$1" "run-$2" "$3" || return 1
+  workload_access_setup_printed "$1" "run-$2" "failed: $3" || return 1
+  workload_context_untouched "$1/home-$2" && workload_context_untouched "$1/token-$2" && workload_context_untouched "$1/cookie-$2"
+}
+
+# run-e: an http:// address is refused before anything is touched.
+workload_access_setup_http() {
+  workload_access_setup_failed "$1" run-e "HERMES_ACCESS_PUBLIC_URL is not https:// and a DNS name" || return 1
+  workload_context_tree_same "$1" home-e && workload_context_untouched "$1/token-e" && workload_context_untouched "$1/cookie-e"
+}
+
+# run-f: a directory variable that is not set, likewise.
+workload_access_setup_unnamed() {
+  workload_access_setup_failed "$1" run-f "HERMES_HOME, HERMES_ACCESS_TOKEN_DIR or HERMES_ACCESS_COOKIE_DIR is missing or empty" || return 1
+  workload_context_tree_same "$1" home-f && workload_context_untouched "$1/cookie-f"
+}
+
+# run-g: config.yaml is a symbolic link to a file outside the volume: refused,
+# the link still a link, the volume and the outside directory unchanged, no
+# secret.
+workload_access_setup_link() {
+  workload_access_setup_failed "$1" run-g "config.yaml is a symbolic link" || return 1
+  [ -L "$1/home-g/config.yaml" ] && workload_context_tree_same "$1" home-g && workload_context_tree_same "$1" outside-g || return 1
+  workload_context_untouched "$1/token-g" && workload_context_untouched "$1/cookie-g"
+}
+
+# run-h: the settings are recorded as set, and the cookie directory is
+# missing: exit 1 with that reason, and the token directory, which is there,
+# got no file either (both directories are looked at before the first write).
+workload_access_setup_nodir() {
+  workload_access_setup_failed "$1" run-h "a directory for the secrets is missing" || return 1
+  grep -qxF "access-setup: the Webapp settings are recorded as set; hermes config set is skipped" "$1/run-h.out" || return 1
+  workload_context_tree_same "$1" home-h && workload_context_untouched "$1/token-h" && [ ! -e "$1/cookie-h" ]
+}
+
+# workload_access_setup_valueless CTX RUN: RUN printed something and none of
+# the generated values is in it (CTX/value.patterns, grep's pattern file and
+# never an argument, must hold its ten lines, four when the harness is root,
+# and no empty one, which would match everything; grep must answer 1, "read it
+# all, no match", not 2).
+workload_access_setup_valueless() {
+  local rc=0 n=10
+  [ ! -e "$1/root-host" ] || n=4
+  [ "$(wc -l < "$1/value.patterns" 2>/dev/null)" = "$n" ] && [ -s "$1/$2.out" ] || return 1
+  grep -qx '' "$1/value.patterns" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ] || return 1
+  rc=0
+  grep -qF -f "$1/value.patterns" "$1/$2.out" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ]
+}
+
+# workload_access_setup_no_value CTX: that of every run that was made (as
+# root, not run-c and run-i to run-l), and every line of the pattern file is a
+# value some run generated: none is the "<no value" line a missing file
+# leaves, so the check never passes on fewer values than it names.
+workload_access_setup_no_value() {
+  local r rc=0
+  grep -q '^<no value' "$1/value.patterns" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ] || return 1
+  for r in run-a run-b run-c run-d run-e run-f run-g run-h run-i run-j run-k run-l run-m run-n run-o run-p; do
+    [ -e "$1/$r.rc" ] || { [ -e "$1/root-host" ] && case "$r" in run-c|run-i|run-j|run-k|run-l) continue ;; esac; return 1; }
+    workload_access_setup_valueless "$1" "$r" || return 1
+  done
+}
+
+# workload_access_setup_show CTX RUN [CALLS]: after a FAIL, what RUN did, on
+# stderr in one line: its exit status and what the script printed, and, with
+# CALLS (a file under CTX), what the stand-in for hermes recorded up to then
+# (argument counts, the volume's path and the arguments of hermes config set:
+# no generated value exists when hermes is called, and none is passed to it).
+# The output is withheld if it holds a generated value (it never should: that
+# is a check of its own), if it is empty or if there is nothing to compare it
+# with.
+workload_access_setup_show() {
+  local out calls=""
+  if workload_access_setup_valueless "$1" "$2"; then
+    out="$(tr '\n' ';' < "$1/$2.out" 2>/dev/null | cut -c1-700)" || out=""
+  else
+    out="<withheld, or empty>"
+  fi
+  if [ -n "${3:-}" ]; then
+    calls="$({ tr '\n' ';' < "$1/$3" | cut -c1-900; } 2>/dev/null || true)"
+    calls="; the stand-in for hermes recorded: ${calls:-<no call>}"
+  fi
+  printf '%s: exit status %s; the script printed: %s%s\n' "$2" "$(cat "$1/$2.rc" 2>/dev/null || true)" "${out:-<nothing>}" "$calls" >&2
+}
+
+# workload_access_probe (caller's locals: k, fx, ns, xrd, xrk, obj, image,
+# xr_h, ns_h, cols_ok, xr_a, ns_a, xr_am, ns_am, xr_ac, ns_ac): the hermes
+# preset with spec.access, the OpenID Connect sign-in proxy in the agent's pod
+# (section 3a2 of workload_probe). This comment is the one list of what it
+# asserts in this file; the fixtures README describes the lines one by one.
+# Six parts.
+#
+# The CRD and admission. The CRD Crossplane generated carries the block with
+# its required fields and defaults, and proxyImage defaults to a pinned tag
+# (read there and compared with the Deployment, so the tag is written in the
+# XRD alone). Twelve server-side dry runs, each an admitted fixture with one
+# thing wrong: the six CEL rules (the block with another preset; a port other
+# than 9120; the host of spec.hermes.host; scopes without openid; a public
+# path / and one under /oauth2/) must each answer with their message, and six
+# schema refusals (an http:// issuer, a client id with a space, two required
+# claims, a claim value with a quote, a public path without its leading /, a
+# duration that is none) must each name their field.
+#
+# Rendering, on the plane itself as for probe-hermes. workload-hermes-access.yaml
+# must compose seven Objects; the two new ones, the ConfigMap and the Ingress
+# they apply, the proxy's configuration field by field (parsed, not grepped),
+# the checksum on the pod template, the init container access-setup, what the
+# hermes container gains and what it does not (no port 9120, no cookie
+# secret), the proxy container with its arguments in order (the three public
+# paths as their regexes), its security context, probes, resources and mounts,
+# the pod's volumes, the Service's second port, status.access.url with
+# status.objects 7, the AccessConfigured condition, the ACCESS column of
+# `kubectl get -o wide`, and every Object Synced. No Pod runs on the plane, so
+# none of this shows the proxy, a sign-in or the init container running.
+#
+# The defaults: workload-hermes-access-min.yaml (host, issuer, clientId) must
+# get the XRD's defaults in its spec and render scope openid, no claim, the two
+# default durations and no --skip-auth-route; an update that adds a
+# tlsSecretName and a contextBundle must put the secretName on the Ingress and
+# render the init containers context-bundle, then access-setup.
+#
+# The claim name: a Workload whose required claim has a dot in its name is
+# admitted (a map's keys are not checked at admission) and must be
+# Synced=False with the template's message.
+#
+# Unset and removed: probe-hermes, which never had the block, has none of it;
+# probe-access with the block taken out loses the two Objects, the proxy and
+# init containers, the volumes, the annotation and the Service port, and
+# reports AccessConfigured=False (NotRequested) with no URL.
+#
+# The script: command[3] of access-setup, as the API server stored it, run
+# with the host's python3 by workload_access_setup_runs, which lists the
+# sixteen runs and the stand-ins they name: the script reads the paths of the
+# image's hermes program and of its example of config.yaml from
+# HERMES_ACCESS_HERMES_BIN and HERMES_ACCESS_CONFIG_EXAMPLE, so a small
+# program that records its calls and a small file take their place. Shown:
+# the three files of the two secrets (their relation, sizes and modes), new
+# values at every run, a marker taken for set; a first boot on an empty volume
+# (config.yaml copied from the example, the three hermes config set calls
+# once and in order, the marker written), a second run that calls nothing, a
+# changed address that calls all three again and changes the marker, and a
+# failing hermes (exit 1, no marker, no secret); a set-up that cannot start
+# hermes or read the example; eight refusals, the four of the two paths
+# (unset, relative) among them; and no generated value in any output. As
+# root the five runs that start a program under the scratch directory are one
+# SKIP line (the script would start it as uid 10000, which cannot reach it).
+# Without python3 on the host the whole part is one SKIP line.
+#
+# A failed setup step ends this probe only (workload_probe goes on and deletes
+# the three XRs either way).
+workload_access_probe() {
+  local wl="$fx/workload-hermes-access.yaml" wlm="$fx/workload-hermes-access-min.yaml"
+  local a_host am_host a_url am_url ac_image="" a_cm="${xr_a}-access-proxy" am_cm="${xr_am}-access-proxy"
+  local issuer=https://issuer.example.com bundle_url=https://bundle.probe.invalid/api/deploy/hermes-context-bundle
+  # The three public paths of the fixture as the regexes the Composition must
+  # make of them: an exact path, a prefix (it ends with /) and a dot escaped.
+  local r1='^/healthz$' r2='^/hooks/' r3='^/v1\.0/ping$'
+  local cfg_head="0.0.0.0:4180|app|/|http://127.0.0.1:9120|Authorization|/var/lib/access/token/bearer|oidc|oidc"
+  local cfg_tail='sub|sub|true|["aud"]'
+  local tmp want msg ctx="" what removed_ok=0 a_ok=0
+
+  # The two hosts, read here so each is written in its fixture alone.
+  a_host="$(sed -n 's/^    host: //p' "$wl" 2>/dev/null)" || a_host=""
+  am_host="$(sed -n 's/^    host: //p' "$wlm" 2>/dev/null)" || am_host=""
+  case "$a_host" in *$'\n'*|*[!a-z0-9.-]*) a_host="" ;; esac
+  case "$am_host" in *$'\n'*|*[!a-z0-9.-]*) am_host="" ;; esac
+  if [ -z "$a_host" ] || [ -z "$am_host" ] || [ "$a_host" = "$am_host" ]; then
+    printf 'FAIL  the sign-in proxy checks could not start: %s and %s do not each have exactly one "    host: <dns name>" line, or name the same host (their layout changed)\n' "${wl##*/}" "${wlm##*/}"; fails=$((fails+1))
+    return 0
+  fi
+  a_url="https://${a_host}"; am_url="https://${am_host}"
+
+  # The CRD. Waited for, as the column list is: Established can still be True
+  # from before an XRD change while the CRD has yet to be rewritten.
+  ac_image="$("${k[@]}" get "customresourcedefinition.apiextensions.k8s.io/${xrd}" \
+    -o 'jsonpath={.spec.versions[?(@.name=="v1alpha1")].schema.openAPIV3Schema.properties.spec.properties.access.properties.proxyImage.default}' 2>/dev/null)" || ac_image=""
+  check "the applied Workload CRD carries spec.access (host and oidc required; oidc requires issuer and clientId; defaults port 9120, scopes [\"openid\"], refreshInterval 2m, maxLifetime 12h) and status.access.url, and defaults spec.access.proxyImage to a pinned tag (${ac_image:-<no default could be read>}; not empty, not untagged, not :latest)" \
+    wait_until 60 workload_access_crd_ready "$xrd" "$ac_image"
+
+  # Admission: the six CEL rules, each asked for its own message. Made while
+  # no probe-access exists, so each is a create, except the first, which is
+  # the standing probe-manifests with the block appended.
+  workload_admission_case "Workload with preset manifests and spec.access is refused by the XRD's CEL rule (spec.access requires the hermes preset)" \
+    'spec\.access requires the hermes preset' "$fx/workload-manifests.yaml" '^      clientId: agent-1$' \
+    -e "\$s|\$|\\n  access:\\n    host: ${a_host}\\n    oidc:\\n      issuer: ${issuer}\\n      clientId: agent-1|"
+  workload_admission_case "Workload with spec.access.port 8080 is refused by the XRD's CEL rule (with the hermes preset spec.access.port must be 9120, where the Hermes Webapp listens)" \
+    'with the hermes preset spec\.access\.port must be 9120' "$wl" '^    port: 8080$' -e 's/^    host: .*$/&\n    port: 8080/'
+  workload_admission_case "Workload with spec.hermes.host equal to spec.access.host (${a_host}) is refused by the XRD's CEL rule (spec.access.host must differ from spec.hermes.host: each host has its own Ingress)" \
+    'spec\.access\.host must differ from spec\.hermes\.host' "$wl" "^    host: ${a_host//./\\.}\$" \
+    -e "s/^      name: hermes-probe-env\$/&\\n    host: ${a_host}/"
+  workload_admission_case "Workload with spec.access.oidc.scopes [offline_access] is refused by the XRD's CEL rule (spec.access.oidc.scopes must contain openid)" \
+    'spec\.access\.oidc\.scopes must contain openid' "$wl" '^      scopes: \[offline_access\]$' -e 's/^      scopes: .*$/      scopes: [offline_access]/'
+  workload_admission_case "Workload with spec.access.publicPaths [\"/\"] is refused by the XRD's CEL rule (spec.access.publicPaths must not contain /: it would open every path without a sign-in)" \
+    'spec\.access\.publicPaths must not contain /:' "$wl" '^    publicPaths: \["/"\]$' -e 's|^    publicPaths: .*$|    publicPaths: ["/"]|'
+  workload_admission_case "Workload with spec.access.publicPaths [/oauth2/sign_in] is refused by the XRD's CEL rule (spec.access.publicPaths must not contain a path under /oauth2/, the proxy's own)" \
+    'spec\.access\.publicPaths must not contain a path under /oauth2/' "$wl" '^    publicPaths: \[/oauth2/sign_in\]$' -e 's|^    publicPaths: .*$|    publicPaths: [/oauth2/sign_in]|'
+  # The schema: each refusal must name the field. The bad values are quoted
+  # where YAML would otherwise read something else.
+  workload_admission_case "Workload with spec.access.oidc.issuer http://issuer.example.com is refused by the schema (https:// only)" \
+    'spec\.access\.oidc\.issuer' "$wl" '^      issuer: "http://issuer\.example\.com"$' -e 's|^      issuer: .*$|      issuer: "http://issuer.example.com"|'
+  workload_admission_case "Workload with spec.access.oidc.clientId \"agent 1\" is refused by the schema (letters, digits and . _ - : only; no space)" \
+    'spec\.access\.oidc\.clientId' "$wl" '^      clientId: "agent 1"$' -e 's/^      clientId: .*$/      clientId: "agent 1"/'
+  workload_admission_case "Workload with two entries in spec.access.oidc.requiredClaims is refused by the schema (maxProperties 1: the proxy can require one claim)" \
+    'spec\.access\.oidc\.requiredClaims' "$wl" '^        second_claim: soul-2$' -e 's/^        agent_owner: .*$/&\n        second_claim: soul-2/'
+  workload_admission_case "Workload with a double quote in the value of its required claim is refused by the schema (no quotes, backslashes, commas or control characters)" \
+    'spec\.access\.oidc\.requiredClaims' "$wl" "^        agent_owner: 'soul\"1'\$" -e "s/^        agent_owner: .*\$/        agent_owner: 'soul\"1'/"
+  workload_admission_case "Workload with spec.access.publicPaths [healthz] is refused by the schema (an entry starts with /)" \
+    'spec\.access\.publicPaths' "$wl" '^    publicPaths: \[healthz\]$' -e 's|^    publicPaths: .*$|    publicPaths: [healthz]|'
+  workload_admission_case "Workload with spec.access.session.refreshInterval \"1 minute\" is refused by the schema (a duration of hours, minutes and seconds such as 2m or 1h30m)" \
+    'spec\.access\.session\.refreshInterval' "$wl" '^      refreshInterval: "1 minute"$' -e 's/^      refreshInterval: .*$/      refreshInterval: "1 minute"/'
+
+  # Rendering, the full fixture.
+  checked "workload XR ${xr_a} (preset hermes, spec.access: host ${a_host}, issuer ${issuer}, clientId agent-1, scopes openid and offline_access, required claim agent_owner=soul-1, refreshInterval 1m, three public paths, no tlsSecretName; no spec.hermes.host) applies" \
+    "${k[@]}" apply -f "$wl" || return 0
+  check "Workload ${xr_a} rendered Objects namespace, secret, pvc, access-config, deployment, service and access-ingress (the five of the preset without a host, plus the two of spec.access)" \
+    wait_until 120 workload_access_composed "$ns" "$xr_a" "access-config access-ingress deployment namespace pvc secret service "
+  # One cause, one FAIL: when the seven Objects are not there (a template that
+  # does not render says why in the Workload's conditions, printed here), the
+  # lines on what they carry, the script and the removal are not run (no SKIP
+  # line, nothing counted); the minimal fixture, the claim name and the
+  # Workload without the block are still tried.
+  a_ok="${_check_ok}"
+  if [ "$a_ok" != 1 ]; then
+    printf 'Objects composed from Workload %s: %s; its conditions: %s\n' "$xr_a" "${_workload_access_seen:-<none>}" "$(workload_access_conditions "$ns" "$xr_a")" >&2
+  else
+    workload_access_full_checks
+  fi
+
+  # The defaults, the minimal fixture, by the same rule.
+  if checked "workload XR ${xr_am} (preset hermes, spec.access with host ${am_host}, issuer ${issuer} and clientId agent-min and nothing else) applies" \
+      "${k[@]}" apply -f "$wlm"; then
+    check "Workload ${xr_am} rendered the same seven Objects and is Synced=True with status.access.url ${am_url} and status.objects 7" \
+      wait_until 120 workload_access_rendered "$ns" "$xr_am" "$am_url" 7 "access-config access-ingress deployment namespace pvc secret service "
+    if [ "${_check_ok}" != 1 ]; then
+      printf 'Objects composed from Workload %s: %s; its conditions: %s\n' "$xr_am" "${_workload_access_seen:-<none>}" "$(workload_access_conditions "$ns" "$xr_am")" >&2
+    else
+      workload_access_min_checks
+    fi
+  else
+    printf 'the API server answered: %s\n' "$(workload_admission_answer "$wlm")" >&2
+  fi
+
+  # The claim name. Admission cannot check a map's keys, so a name with a dot
+  # (which the proxy would read as a path into the token) is admitted and the
+  # template must refuse it. A third XR, so the two above stay as they are.
+  tmp="$(mktemp)"
+  if workload_derive_case "$wl" "$tmp" '^        agent\.owner: soul-1$' -e "s/^  name: ${xr_a}\$/  name: ${xr_ac}/" \
+      -e "s/^  targetNamespace: .*\$/  targetNamespace: ${ns_ac}/" -e 's/^        agent_owner: .*$/        agent.owner: soul-1/' \
+      && grep -qx "  name: ${xr_ac}" "$tmp" && grep -qx "  targetNamespace: ${ns_ac}" "$tmp"; then
+    if checked "workload XR ${xr_ac} (the fixture with the required claim named agent.owner) is admitted (admission does not check the keys of spec.access.oidc.requiredClaims; the template must refuse the name)" \
+        "${k[@]}" apply -f "$tmp"; then
+      check "Workload ${xr_ac} is Synced=False with a message that says the claim name 'is not allowed; use 1 to 64 letters' (the Composition's fail)" \
+        wait_until 120 workload_access_claim_refused "$ns" "$xr_ac"
+      [ "${_check_ok}" = 1 ] || printf 'conditions of Workload %s: %s\n' "$xr_ac" "$(workload_access_conditions "$ns" "$xr_ac")" >&2
+    else
+      printf 'the API server answered: %s\n' "$(workload_admission_answer "$tmp")" >&2
+    fi
+  else
+    printf 'FAIL  workload XR %s with the required claim named agent.owner is admitted (could not derive the case from %s: its layout changed)\n' "$xr_ac" "${wl##*/}"; fails=$((fails+1))
+  fi
+  rm -f "$tmp"
+
+  # The block is optional and must cost nothing when unset: probe-hermes of
+  # section 3 still stands, with a host and without spec.access.
+  check "Workload ${xr_h}, which sets no spec.access, got none of it: its Deployment in ${ns_h} has the one container hermes (its four env variables, port 8642, mount data), no init container, no volume but data and no pod-template annotation; its Service has the one port api 8642; there is no Object ${xr_h}-access-config or ${xr_h}-access-ingress, no ConfigMap ${xr_h}-access-proxy and no Ingress ${xr_h}-access; its Objects are still namespace, secret, pvc, deployment, service and ingress; and it has no status.access and no AccessConfigured condition" \
+    workload_access_absent "$ns" "$xr_h" "$ns_h"
+
+  [ "$a_ok" = 1 ] || return 0
+
+  # The init container's script, before the block is taken out of probe-access.
+  what="the access-setup init container's script run with the host's python3 and stand-ins for the image's hermes and example file: the session token, the bearer file and the cookie secret (relation, sizes, modes), new values at a second run, the marker of the settings taken for set, a first boot that copies config.yaml and makes the three hermes config set calls, a second run that makes none, a changed address, a failing hermes, a set-up that cannot start hermes or read the example, eight refusals, and no generated value in any output"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'SKIP  %s (python3 is not installed on this host; nothing is pinned for these runs)\n' "$what"
+  else
+    ctx="$(mktemp -d "${NATIVE_WORK}/access-setup.XXXXXX")" || ctx=""
+    if [ -z "$ctx" ]; then
+      printf 'FAIL  the access-setup script could not be run: no scratch directory could be made under %s\n' "$NATIVE_WORK"; fails=$((fails+1))
+    else
+      # The directory holds the generated secrets of the runs (they open
+      # nothing: no Webapp and no proxy runs); it goes on every way out.
+      workload_context_work_open "$ctx"
+      workload_access_script_checks "$ctx" "$a_url"
+      workload_context_work_close
+    fi
+  fi
+
+  # Removal: the owner drops spec.access (the fixture without its access
+  # block, which is its last one).
+  tmp="$(mktemp)"
+  if workload_derive_case "$wl" "$tmp" '^      name: hermes-probe-env$' -e '/^  access:$/,$d' && ! grep -q '^  access:' "$tmp"; then
+    checked "workload XR ${xr_a} drops spec.access" "${k[@]}" apply -f "$tmp" || { rm -f "$tmp"; return 0; }
+  else
+    printf 'FAIL  workload XR %s drops spec.access (could not derive the case from %s: its layout changed)\n' "$xr_a" "${wl##*/}"; fails=$((fails+1))
+    rm -f "$tmp"; return 0
+  fi
+  rm -f "$tmp"
+  # Run before its check line, so the line can say what status.access was.
+  if wait_until 180 workload_access_removed "$ns" "$xr_a" "$ns_a"; then removed_ok=1; fi
+  check "removing spec.access from ${xr_a} removes Objects ${xr_a}-access-config and ${xr_a}-access-ingress with the ConfigMap and the Ingress they applied, the containers access-proxy and access-setup, the three access volumes, the checksum annotation and the Service port access; the five Objects of the preset remain, status.objects is 5, status.access.url is empty and the condition is AccessConfigured=False (reason NotRequested); seen: ${_workload_access_seen:-not reached within 180 s}" \
+    test "$removed_ok" = 1
+  if [ "${_check_ok}" != 1 ]; then
+    msg="$("${k[@]}" -n "$ns_a" get deployment "$xr_a" -o 'jsonpath={.spec.template.spec.containers[*].name}|{.spec.template.spec.initContainers[*].name}|{.spec.template.spec.volumes[*].name}' 2>/dev/null || true)"
+    printf 'after the removal: containers|init containers|volumes of Deployment %s: %s; Service ports: %s; Objects: %s; status.access: %s; conditions: %s\n' "$xr_a" "${msg:-<unread>}" \
+      "$("${k[@]}" -n "$ns_a" get service "$xr_a" -o 'jsonpath={.spec.ports[*].name}' 2>/dev/null || true)" \
+      "$(composed_resources "$BIN/kubectl" "$KC" "$ns" "$xr_a" "$obj" | cut -d' ' -f2 | sort | tr '\n' ' ' || true)" \
+      "$(workload_access_field "$ns" "$xr_a" '{.status.access}' || true)" "$(workload_access_conditions "$ns" "$xr_a")" >&2
+  fi
+}
+
+# workload_access_full_checks (the locals of workload_access_probe and of its
+# caller): what the seven Objects of workload-hermes-access.yaml carry, once
+# they are there.
+workload_access_full_checks() {
+  check "Object ${xr_a}-access-config carries a v1 ConfigMap ${a_cm} and Object ${xr_a}-access-ingress a networking.k8s.io/v1 Ingress ${xr_a}-access, both for namespace ${ns_a}, composed from ${xr_a} as access-config and access-ingress, each depending on ${xr_a}-namespace" \
+    wait_until 60 workload_access_objects "$ns" "$xr_a" "$ns_a"
+  check "provider-kubernetes applied ConfigMap ${a_cm} into ${ns_a} with exactly the keys client-secret and oauth2-proxy.yaml, and client-secret is empty (the secret file of a public client; no secret is in the ConfigMap)" \
+    wait_until 120 workload_access_configmap "$ns_a" "$a_cm"
+  want="${cfg_head}|agent-1|/etc/access-proxy/client-secret|S256|openid offline_access|${issuer}|${cfg_tail}|agent_owner|[\"soul-1\"]"
+  check "oauth2-proxy.yaml in ConfigMap ${a_cm} parses as YAML with server.bindAddress 0.0.0.0:4180, one upstream app at / to http://127.0.0.1:9120, the request header Authorization read from the file /var/lib/access/token/bearer, and one provider oidc: clientID agent-1, clientSecretFile /etc/access-proxy/client-secret, code_challenge_method S256, scope 'openid offline_access', oidcConfig.issuerURL ${issuer}, userIDClaim sub, emailClaim sub, insecureAllowUnverifiedEmail true, audienceClaims [\"aud\"], and the required claim as oidcConfig.groupsClaim agent_owner with allowedGroups [\"soul-1\"]" \
+    wait_until 60 workload_access_proxy_config_is "$ns_a" "$a_cm" "$want"
+  [ "${_check_ok}" = 1 ] || printf 'the proxy configuration read as: %s (wanted %s)\n' "${_workload_access_seen:-<missing, or not YAML>}" "$want" >&2
+  check "the pod template of Deployment ${xr_a} carries the annotation checksum/access-config, the sha256 of the oauth2-proxy.yaml text in ConfigMap ${a_cm} (computed by the harness), so a changed configuration replaces the pod" \
+    wait_until 120 workload_access_checksum "$ns_a" "$xr_a" "$a_cm"
+  [ "${_check_ok}" = 1 ] || printf '%s; the annotation reads: %s\n' "${_workload_access_seen:-the configuration could not be read}" \
+    "$("${k[@]}" -n "$ns_a" get deployment "$xr_a" -o 'jsonpath={.spec.template.metadata.annotations}' 2>/dev/null || true)" >&2
+  check "Deployment ${xr_a} has exactly one init container, access-setup, at the agent's image (${image}) with command /usr/bin/python3 -I -c <script>; its env is exactly HERMES_HOME=/opt/data, HERMES_ACCESS_PUBLIC_URL=${a_url}, HERMES_ACCESS_TOKEN_DIR=/var/lib/access/token, HERMES_ACCESS_COOKIE_DIR=/var/lib/access/cookie, HERMES_ACCESS_HERMES_BIN=/opt/hermes/bin/hermes and HERMES_ACCESS_CONFIG_EXAMPLE=/opt/hermes/cli-config.yaml.example, in that order, all plain values (no valueFrom), and the container has no envFrom, so that list is all of its environment" \
+    wait_until 60 bash -c "$(declare -f workload_resource_jsonpath_is workload_access_init)"'
+      BIN="$1" KC="$2"
+      workload_resource_jsonpath_is deployment "$3" "$4" "{.spec.template.spec.initContainers[*].name}" access-setup || exit 1
+      workload_access_init "$3" "$4" 0 "$5" "$6"' _ "$BIN" "$KC" "$ns_a" "$xr_a" "$image" "$a_url"
+  check "init container access-setup has allowPrivilegeEscalation=false, drops ALL capabilities and adds exactly CHOWN, DAC_OVERRIDE, SETUID and SETGID, with seccomp RuntimeDefault; requests 50m CPU and 64Mi memory under the agent's own limits (2 and 4Gi: the fixture sets no resources); and mounts exactly data at /opt/data, access-token at /var/lib/access/token and access-cookie at /var/lib/access/cookie, none read-only" \
+    wait_until 60 workload_access_init_guard "$ns_a" "$xr_a" 0 2 4Gi
+  check "the pod's containers are hermes and access-proxy; hermes gains the env HERMES_DASHBOARD_SESSION_TOKEN=file:/var/lib/access/token/session-token (a plain value: the path, not the token) and a read-only mount of access-token, keeps its one port api 8642, and nothing in it mentions 9120, access-cookie, access-config or /etc/access-proxy (the Webapp's port is not exposed and the agent cannot read the cookie secret)" \
+    wait_until 60 workload_access_agent "$ns_a" "$xr_a"
+  want="$(workload_access_want_args "$a_host" 1m 12h "$r1" "$r2" "$r3")"
+  check "container access-proxy runs ${ac_image:-<no image>} (the CRD's default) with no command and exactly these arguments, in this order: --alpha-config=/etc/access-proxy/oauth2-proxy.yaml --email-domain=* --redirect-url=${a_url}/oauth2/callback --skip-provider-button=true --cookie-secure=true --cookie-refresh=1m (the fixture's refreshInterval) --cookie-expire=12h (the default maxLifetime) --cookie-secret-file=/var/lib/access/cookie/cookie-secret, then --skip-auth-route=${r1} (/healthz, exact), --skip-auth-route=${r2} (/hooks/, a prefix) and --skip-auth-route=${r3} (/v1.0/ping, its dots escaped)" \
+    wait_until 60 workload_access_proxy_is "$ns_a" "$xr_a" "$ac_image" "$want"
+  [ "${_check_ok}" = 1 ] || printf 'the arguments of access-proxy read as: %s\n' "${_workload_access_seen:-<none>}" >&2
+  check "container access-proxy has the one port access 4180 and readiness and liveness probes on /ping at it; runAsNonRoot=true, allowPrivilegeEscalation=false, readOnlyRootFilesystem=true, capabilities drop exactly ALL and no add, seccomp RuntimeDefault; requests 20m CPU and 64Mi memory, a 128Mi memory limit and no CPU limit; no env and no envFrom; and mounts access-config at /etc/access-proxy, access-token at /var/lib/access/token and access-cookie at /var/lib/access/cookie, all read-only" \
+    wait_until 60 workload_access_proxy_runtime "$ns_a" "$xr_a"
+  check "the pod's volumes are exactly data, access-config (ConfigMap ${a_cm}), access-token and access-cookie (each an emptyDir with medium Memory and sizeLimit 1Mi)" \
+    wait_until 60 workload_access_volumes "$ns_a" "$xr_a" "$xr_a"
+  check "the Deployment Object of ${xr_a} has no dependsOn on ${xr_a}-access-config (provider-kubernetes would keep its finalizer on that Object after spec.access is removed)" \
+    wait_until 60 workload_access_deployment_free "$ns" "$xr_a"
+  check "Service ${xr_a} in ${ns_a} has the ports api 8642 and access 4180, each to the same targetPort (9120 is not exposed)" \
+    wait_until 60 workload_resource_jsonpath_is service "$ns_a" "$xr_a" '{.spec.ports[*].name}|{.spec.ports[*].port}|{.spec.ports[*].targetPort}' "api access|8642 4180|8642 4180"
+  check "Ingress ${xr_a}-access in ${ns_a} (ingressClassName nginx) routes host ${a_host}, path / Prefix, to Service ${xr_a} port 4180 and lists the host under spec.tls without a secretName (no tlsSecretName in the fixture); it is the only Ingress there (no spec.hermes.host)" \
+    wait_until 120 bash -c "$(declare -f workload_resource_jsonpath_is workload_access_ingress)"'
+      BIN="$1" KC="$2"
+      workload_access_ingress "$3" "$4" "$5" "" || exit 1
+      i=$("$BIN/kubectl" --kubeconfig "$KC" -n "$3" get ingress -o name 2>/dev/null) || exit 1
+      [ "$i" = "ingress.networking.k8s.io/$4-access" ]' _ "$BIN" "$KC" "$ns_a" "$xr_a" "$a_host"
+  check "Workload ${xr_a} is Synced=True and reports status.access.url ${a_url}, status.objects 7 and status.targetNamespace ${ns_a}" \
+    wait_until 60 workload_jsonpath_is "$ns" "$xr_a" \
+      '{.status.conditions[?(@.type=="Synced")].status}|{.status.access.url}|{.status.objects}|{.status.targetNamespace}' "True|${a_url}|7|${ns_a}"
+  check "Workload ${xr_a} has the condition AccessConfigured=True with reason Rendered and a message that names ${a_url}" \
+    wait_until 60 workload_access_condition "$ns" "$xr_a" "$a_url"
+  [ "${_check_ok}" = 1 ] || printf 'conditions of Workload %s: %s\n' "$xr_a" "$(workload_access_conditions "$ns" "$xr_a")" >&2
+  # Run only when the CRD column-list check of workload_probe passed, like the
+  # table check of the manifests preset (otherwise silent and uncounted).
+  if [ "${cols_ok}" = 1 ]; then
+    check "kubectl get -o wide of Workload ${xr_a} prints a table whose header has ACCESS right after PUBLISH and whose row has ${a_url}; the default output has neither (the column has priority 1)" \
+      workload_access_column "$ns" "$xr_a" "$a_url"
+  fi
+  check "Objects of ${xr_a} are all Synced=True; deployment stays Ready=False on the nodeless plane, the other six, access-config and access-ingress among them, are Ready=True" \
+    wait_until 120 workload_access_objects_synced "$ns" "$xr_a" \
+      "access-config=True/True access-ingress=True/True deployment=True/False namespace=True/True pvc=True/True secret=True/True service=True/True "
+  [ "${_check_ok}" = 1 ] || printf 'Objects of %s read as (resource name=Synced/Ready): %s\n' "$xr_a" "${_workload_access_seen:-<none>}" >&2
+}
+
+# workload_access_min_checks (the locals of workload_access_probe and of its
+# caller): the defaults workload-hermes-access-min.yaml must get, once its
+# seven Objects are there, and the one update of it.
+workload_access_min_checks() {
+  check "the API server filled the defaults into spec.access of ${xr_am}: port 9120, proxyImage ${ac_image:-<no image>}, ingressClassName nginx, oidc.scopes [\"openid\"], session.refreshInterval 2m, session.maxLifetime 12h and publicPaths []" \
+    workload_jsonpath_is "$ns" "$xr_am" \
+      '{.spec.access.port}|{.spec.access.proxyImage}|{.spec.access.ingressClassName}|{.spec.access.oidc.scopes}|{.spec.access.session.refreshInterval}|{.spec.access.session.maxLifetime}|{.spec.access.publicPaths}' \
+      "9120|${ac_image}|nginx|[\"openid\"]|2m|12h|[]"
+  [ "${_check_ok}" = 1 ] || printf 'spec.access of %s reads: %s\n' "$xr_am" "$(workload_access_field "$ns" "$xr_am" '{.spec.access}' || true)" >&2
+  want="${cfg_head}|agent-min|/etc/access-proxy/client-secret|S256|openid|${issuer}|${cfg_tail}||"
+  check "oauth2-proxy.yaml in ConfigMap ${am_cm} parses with clientID agent-min, scope 'openid' (the default), the same server, upstream, header and oidcConfig, and neither oidcConfig.groupsClaim nor allowedGroups (no required claim: every sign-in the issuer admits is let in)" \
+    wait_until 120 workload_access_proxy_config_is "$ns_am" "$am_cm" "$want"
+  [ "${_check_ok}" = 1 ] || printf 'the proxy configuration read as: %s (wanted %s)\n' "${_workload_access_seen:-<missing, or not YAML>}" "$want" >&2
+  want="$(workload_access_want_args "$am_host" 2m 12h)"
+  check "container access-proxy of ${xr_am} has exactly the eight fixed arguments, with --redirect-url=${am_url}/oauth2/callback, --cookie-refresh=2m and --cookie-expire=12h (the defaults) and no --skip-auth-route (no public path)" \
+    wait_until 120 workload_access_proxy_is "$ns_am" "$xr_am" "$ac_image" "$want"
+  [ "${_check_ok}" = 1 ] || printf 'the arguments of access-proxy read as: %s\n' "${_workload_access_seen:-<none>}" >&2
+  check "Ingress ${xr_am}-access in ${ns_am} routes host ${am_host} to Service ${xr_am} port 4180 and lists the host under spec.tls without a secretName" \
+    wait_until 120 workload_access_ingress "$ns_am" "$xr_am" "$am_host" ""
+  # One update of that Workload shows two things the fixtures do not have: a
+  # tlsSecretName on the block, and a contextBundle beside it.
+  tmp="$(mktemp)"
+  if workload_derive_case "$wlm" "$tmp" '^    tlsSecretName: probe-tls$' \
+      -e "s|^      name: hermes-probe-env\$|&\\n    contextBundle:\\n      url: ${bundle_url}|" -e 's/^    host: .*$/&\n    tlsSecretName: probe-tls/' \
+      && grep -qx '    contextBundle:' "$tmp" && grep -qxF "      url: ${bundle_url}" "$tmp"; then
+    checked "workload XR ${xr_am} is updated with spec.access.tlsSecretName probe-tls and spec.hermes.contextBundle.url ${bundle_url}" \
+      "${k[@]}" apply -f "$tmp" || { rm -f "$tmp"; return 0; }
+  else
+    printf 'FAIL  workload XR %s is updated with spec.access.tlsSecretName and spec.hermes.contextBundle (could not derive the case from %s: its layout changed)\n' "$xr_am" "${wlm##*/}"; fails=$((fails+1))
+    rm -f "$tmp"; return 0
+  fi
+  rm -f "$tmp"
+  check "with tlsSecretName probe-tls the Ingress ${xr_am}-access carries secretName probe-tls on its spec.tls entry for ${am_host}" \
+    wait_until 120 workload_access_ingress "$ns_am" "$xr_am" "$am_host" probe-tls
+  check "with both spec.hermes.contextBundle and spec.access, Deployment ${xr_am} has the init containers context-bundle and access-setup, in that order (an agent the bundle's server refused gets no token either), access-setup as before, and Workload ${xr_am} reports status.objects 8 (one more, the ServiceAccount)" \
+    wait_until 120 bash -c "$(declare -f workload_resource_jsonpath_is workload_jsonpath_is workload_access_init)"'
+      BIN="$1" KC="$2"
+      workload_resource_jsonpath_is deployment "$3" "$4" "{.spec.template.spec.initContainers[*].name}" "context-bundle access-setup" || exit 1
+      workload_access_init "$3" "$4" 1 "$5" "$6" || exit 1
+      workload_jsonpath_is "$7" "$4" "{.status.objects}" 8' _ "$BIN" "$KC" "$ns_am" "$xr_am" "$image" "$am_url" "$ns"
+  [ "${_check_ok}" = 1 ] || printf 'init containers of Deployment %s: %s; conditions of the Workload: %s\n' "$xr_am" \
+    "$("${k[@]}" -n "$ns_am" get deployment "$xr_am" -o 'jsonpath={.spec.template.spec.initContainers[*].name}' 2>/dev/null || true)" "$(workload_access_conditions "$ns" "$xr_am")" >&2
+}
+
+# workload_access_script_checks CTX URL (caller's locals: k, ns_a, xr_a): the
+# part of workload_access_probe that runs the access-setup script on the host;
+# CTX is its scratch directory, which the caller makes and removes, and URL
+# the public address of the fixture. The runs are listed at
+# workload_access_setup_runs.
+workload_access_script_checks() {
+  local ctx="$1" url="$2"
+  # command[3] is the whole program, printed by jsonpath as the string it is.
+  # Its last line closes it, so a cut-off read does not pass. The fixture has
+  # no contextBundle, so access-setup is the first init container.
+  checked "the access-setup script is read out of the rendered Deployment ${xr_a} (initContainers[0], named access-setup: command /usr/bin/python3 -I -c, command[3] written to a file in the harness's work directory, ending in sys.exit(main()))" bash -c '
+      [ "$("$1" --kubeconfig "$2" -n "$3" get deployment "$4" \
+        -o "jsonpath={.spec.template.spec.initContainers[0].name} {.spec.template.spec.initContainers[0].command[0]} {.spec.template.spec.initContainers[0].command[1]} {.spec.template.spec.initContainers[0].command[2]}")" = "access-setup /usr/bin/python3 -I -c" ] || exit 1
+      "$1" --kubeconfig "$2" -n "$3" get deployment "$4" -o "jsonpath={.spec.template.spec.initContainers[0].command[3]}" > "$5" || exit 1
+      [ "$(tail -n 1 "$5")" = "sys.exit(main())" ]' \
+    _ "$BIN/kubectl" "$KC" "$ns_a" "$xr_a" "$ctx/access-setup.py" || return 0
+  check "the extracted access-setup script is run on the host with python3 -I -c, as the init container starts it, against directories of the harness's work area, with HERMES_ACCESS_HERMES_BIN and HERMES_ACCESS_CONFIG_EXAMPLE naming stand-ins there (sixteen runs; eleven when the harness is root)" \
+    workload_access_setup_runs "$ctx" "$url"
+  if [ "${_check_ok}" != 1 ]; then
+    # One cause, one FAIL: without the runs there is nothing to judge.
+    printf 'the access-setup script runs were not made: %s\n' "$(head -n 1 "$ctx/setup.err" 2>/dev/null | cut -c1-500)" >&2
+    return 0
+  fi
+  check "access-setup script, a volume whose settings are recorded as set (config.yaml and the marker .access-config with the sha256 of the three wanted settings, computed by the harness): exit 0, 'the Webapp settings are recorded as set; hermes config set is skipped', then 'wrote a new session token and a new cookie secret for this start of the pod'; session-token is 64 URL-safe characters with no line break, bearer is 'Bearer ' and that very token (71 bytes), cookie-secret is exactly 32 characters, all three mode 444 and nothing else in the two directories" \
+    workload_access_setup_first "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-a
+  check "access-setup script, a second run on the same directories (the kubelet starting the container again in the same pod): exit 0, the three files replaced with the same shape and modes and each with another content than the first run left; config.yaml and the marker are unchanged, and the stand-in for hermes that the two runs named was never started" \
+    workload_access_setup_again "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-b
+  if [ -e "$ctx/root-host" ]; then
+    # The one thing a root host cannot stand in for: see "Not root" at
+    # workload_access_setup_runs.
+    printf 'SKIP  access-setup script, the five runs that start a stand-in for hermes or try to (a path for hermes that names nothing; a first boot on an empty volume with its three hermes config set calls; a second run that makes none; a changed public address; a hermes that fails): the harness runs as root, and as root the script starts hermes as uid and gid 10000, which cannot reach a program under the scratch directory %s (mode 700, owned by root); run verify as another user to make them\n' "$ctx"
+  else
+    check "access-setup script, the marker records other settings (another public address) and HERMES_ACCESS_HERMES_BIN names a file that does not exist: exactly 'setting webapp.enabled (each call can take a minute or more)', then exit 1 and 'access-setup: failed: setting webapp.enabled could not be started: FileNotFoundError'; the marker is removed before the call (a set-up that stopped midway is not recorded as done), config.yaml is kept, and no secret is written" \
+      workload_access_setup_unset "$ctx"
+    [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-c
+    check "access-setup script with a stand-in for hermes, a first boot on an empty volume: exit 0 and exactly six lines; config.yaml is copied from the example named by HERMES_ACCESS_CONFIG_EXAMPLE (byte for byte, mode 644); hermes is called three times, once each and in this order, as 'config set webapp.enabled true', 'config set webapp.host 127.0.0.1' and 'config set webapp.public_url ${url}', with HERMES_HOME and HOME the volume and none of the script's own HERMES_ACCESS_* variables; the marker .access-config (mode 644) records the sha256 of those three settings, computed by the harness; nothing else is on the volume; and the session token, the bearer file and the cookie secret are written" \
+      workload_access_setup_seeded "$ctx" "$url"
+    [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-i stand-in-i/calls.after-i
+    check "access-setup script with a stand-in for hermes, a second run on that volume: exit 0 and exactly 'the Webapp settings are recorded as set; hermes config set is skipped' and the line of the secrets; the marker the script wrote itself is taken for set, so hermes is not called (the stand-in's record is still the three calls of the first run); the volume is unchanged; and the three files of the secrets are written again, each with another content" \
+      workload_access_setup_recorded "$ctx" "$url"
+    [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-j stand-in-i/calls.after-j
+    check "access-setup script with a stand-in for hermes, the same volume and the public address changed to ${WORKLOAD_ACCESS_OTHER_URL}: exit 0 and exactly five lines (no copy of config.yaml); hermes is called three more times, the third as 'config set webapp.public_url ${WORKLOAD_ACCESS_OTHER_URL}'; the marker changes to the sha256 of the settings for that address; config.yaml is still the example; and new secrets are written" \
+      workload_access_setup_readdressed "$ctx" "$url"
+    [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-k stand-in-i/calls
+    check "access-setup script with a stand-in for hermes that exits 7 when asked to set webapp.host, on a volume whose marker records other settings: exit 1 and exactly 'setting webapp.enabled ...', 'setting webapp.host ...' and 'access-setup: failed: setting webapp.host failed with exit code 7'; hermes is called twice and not a third time; the marker is removed and none is written, config.yaml is kept, and no secret is written (the secrets are written last, so a failed set-up leaves none)" \
+      workload_access_setup_failing "$ctx"
+    [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-l stand-in-l/calls
+  fi
+  check "access-setup script, an empty volume and HERMES_ACCESS_CONFIG_EXAMPLE naming a file that does not exist: exit 1 and 'access-setup: failed: the image has no readable <that path>'; nothing is written on the volume and no secret is written" \
+    workload_access_setup_unseeded "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-d
+  check "access-setup script, HERMES_ACCESS_PUBLIC_URL written with http://: exit 1 and 'access-setup: failed: HERMES_ACCESS_PUBLIC_URL is not https:// and a DNS name'; the volume is unchanged and no secret is written" \
+    workload_access_setup_http "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-e
+  check "access-setup script, HERMES_ACCESS_TOKEN_DIR not set: exit 1 and 'access-setup: failed: HERMES_HOME, HERMES_ACCESS_TOKEN_DIR or HERMES_ACCESS_COOKIE_DIR is missing or empty'; the volume is unchanged and no secret is written" \
+    workload_access_setup_unnamed "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-f
+  check "access-setup script, config.yaml is a symbolic link to a file outside the volume: exit 1 and 'access-setup: failed: config.yaml is a symbolic link'; the link is still a link, the volume and the outside directory are unchanged, and no secret is written" \
+    workload_access_setup_link "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-g
+  check "access-setup script, the settings recorded as set and the cookie directory missing: exit 1 and 'access-setup: failed: a directory for the secrets is missing'; the token directory, which is there, gets no file either" \
+    workload_access_setup_nodir "$ctx"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-h
+  # The two paths of the image, which the script takes from its environment
+  # and has no default for. Each run is on an empty volume: the refusal comes
+  # before the script looks at it.
+  check "access-setup script, neither HERMES_ACCESS_HERMES_BIN nor HERMES_ACCESS_CONFIG_EXAMPLE set: exit 1 and the one line 'access-setup: failed: HERMES_ACCESS_HERMES_BIN is missing or empty' (it is the first of the two the script asks for; there is no default); the empty volume stays empty and no secret is written" \
+    workload_access_setup_pathless "$ctx" m "HERMES_ACCESS_HERMES_BIN is missing or empty"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-m
+  check "access-setup script, HERMES_ACCESS_CONFIG_EXAMPLE not set: exit 1 and the one line 'access-setup: failed: HERMES_ACCESS_CONFIG_EXAMPLE is missing or empty'; the empty volume stays empty and no secret is written" \
+    workload_access_setup_pathless "$ctx" n "HERMES_ACCESS_CONFIG_EXAMPLE is missing or empty"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-n
+  check "access-setup script, HERMES_ACCESS_HERMES_BIN and HERMES_ACCESS_CONFIG_EXAMPLE both relative paths: exit 1 and the one line 'access-setup: failed: HERMES_ACCESS_HERMES_BIN is not an absolute path'; the empty volume stays empty and no secret is written" \
+    workload_access_setup_pathless "$ctx" o "HERMES_ACCESS_HERMES_BIN is not an absolute path"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-o
+  check "access-setup script, HERMES_ACCESS_CONFIG_EXAMPLE a relative path: exit 1 and the one line 'access-setup: failed: HERMES_ACCESS_CONFIG_EXAMPLE is not an absolute path'; the empty volume stays empty and no secret is written" \
+    workload_access_setup_pathless "$ctx" p "HERMES_ACCESS_CONFIG_EXAMPLE is not an absolute path"
+  [ "${_check_ok}" = 1 ] || workload_access_setup_show "$ctx" run-p
+  check "access-setup script: nothing it printed in any run holds one of the generated values (the session token and the cookie secret of each run that wrote them: ten values of five runs, four of two when the harness is root), and each of those values was there to compare with" \
+    workload_access_setup_no_value "$ctx"
+}
+
 # Round trip through hack/fixtures/workload against the plane's own Workload
 # API (cluster/compositions/workload, Phase 3 item 3), hermetic: ProviderConfig
 # `local` (kubernetes.m and helm.m, source Secret holding the plane's own
@@ -4031,6 +5400,12 @@ workload_probe() {
   # The Workload that must be refused for its name, default, and the target
   # namespace it would get were it not (section 3a deletes both again).
   local xr_hd=default ns_hd=workload-hermes-default
+  # The hermes preset with spec.access (section 3a2; workload_access_probe
+  # reads these): the full fixture, the minimal one, and the Workload derived
+  # from the full one whose claim name the Composition refuses. Section 3a2
+  # deletes all three again.
+  local xr_a=probe-access ns_a=workload-access xr_am=probe-access-min ns_am=workload-access-min
+  local xr_ac=probe-access-claim ns_ac=workload-access-claim
   # The openclaw preset (section 3b). oc_host is the fixture's host; oc_image
   # is read from the applied CRD's default in 3b, so the pinned tag lives in
   # the XRD alone and a bump needs no edit here.
@@ -4069,14 +5444,14 @@ workload_probe() {
   local dash_marks='client-key-data|client-certificate-data|BEGIN |token:'
   local dash_selftest="${REPO}/hack/fixtures/admin-dashboard/selftest.sh"
   product_api_ready "$xrd" "$comp" || return 0
-  # As in kubernetescluster_probe: the XRD's six columns, then the five
+  # As in kubernetescluster_probe: the XRD's seven columns, then the five
   # Crossplane appends to the CRD it generates (COMPOSITIONREVISION among
   # them, wide-only), the whole list in order. The exact list is tied to the
   # Crossplane pin; see the comment there before changing it.
-  check "CRD ${xrd} v1alpha1 serves the printer columns PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH (from the XRD) followed by SYNCED READY COMPOSITION COMPOSITIONREVISION AGE (appended by Crossplane), in that order" \
+  check "CRD ${xrd} v1alpha1 serves the printer columns PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH ACCESS (from the XRD) followed by SYNCED READY COMPOSITION COMPOSITIONREVISION AGE (appended by Crossplane), in that order" \
     wait_until 60 bash -c '[ "$("$1" --kubeconfig "$2" get "customresourcedefinition.apiextensions.k8s.io/$3" \
       -o jsonpath="{.spec.versions[?(@.name==\"v1alpha1\")].additionalPrinterColumns[*].name}" 2>/dev/null)" = "$4" ]' \
-    _ "$BIN/kubectl" "$KC" "$xrd" "PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH SYNCED READY COMPOSITION COMPOSITIONREVISION AGE"
+    _ "$BIN/kubectl" "$KC" "$xrd" "PRESET CLUSTER ENDPOINT TARGET-NAMESPACE OBJECTS PUBLISH ACCESS SYNCED READY COMPOSITION COMPOSITIONREVISION AGE"
   # Remembered for the table check below, which runs only when this passed.
   local cols_ok="${_check_ok}"
   # A probe namespace still Terminating from an earlier run cannot take new
@@ -4103,7 +5478,7 @@ workload_probe() {
   # and a failed setup cascaded into the next check.
   [ "${_check_ok}" = 1 ] || return 0
   # Leftovers of an interrupted run would make "rendered" trivially true.
-  workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_hd $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_hb" "$xr_hd" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
+  workload_teardown "$ns" "$ns_m $ns_h $ns_hb $ns_hd $ns_a $ns_am $ns_ac $ns_o $ns_om $ns_helm $ns_hp $ns_p $ns_p2" "$xr_m" "$xr_h" "$xr_hb" "$xr_hd" "$xr_a" "$xr_am" "$xr_ac" "$xr_o" "$xr_om" "$xr_helm" "$xr_hp" "$xr_p" "$xr_p2" \
     || { printf 'FAIL  a previous workload XR could not be removed before the round trip\n'; fails=$((fails+1)); return 0; }
   # The publish probe's targets are cluster-scoped: nothing above removes one
   # an interrupted run left behind (possibly with its grant revoked).
@@ -4239,6 +5614,18 @@ workload_probe() {
   # line for both without python3 or openssl on the host). Its XR stands until
   # section 7, like the others.
   workload_context_bundle_probe
+
+  # 3a2. hermes preset with spec.access, the sign-in proxy in the agent's pod:
+  # the CRD and admission, the rendering of the full and the minimal fixture,
+  # a claim name the template refuses, probe-hermes without any of it, the init
+  # container's script run on the host with stand-ins for the two files of the
+  # image it uses (one SKIP line for part of it when the harness is root, or
+  # for all of it without python3), and the block taken out again. Its three XRs
+  # are deleted here, whatever the probe reached, so the sections after it,
+  # the dashboard's page among them, see the Workloads they saw before.
+  workload_access_probe
+  check "deleting Workloads ${xr_a}, ${xr_am} and ${xr_ac} removes their Objects and the target namespaces ${ns_a}, ${ns_am} and ${ns_ac}" \
+    workload_teardown "$ns" "$ns_a $ns_am $ns_ac" "$xr_a" "$xr_am" "$xr_ac"
 
   # 3b. openclaw preset. Admission first, by server-side dry run while no
   # probe-openclaw exists (each case is a create): the admitted fixture with

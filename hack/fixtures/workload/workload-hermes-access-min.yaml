@@ -1,0 +1,32 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3). The smallest
+# spec.access the hermes preset admits: host, issuer and clientId, so that
+# everything else is a default (port 9120, the pinned proxy image,
+# ingressClassName nginx, scopes [openid], no required claim, refreshInterval
+# 2m, maxLifetime 12h, no public path). Applied onto the plane itself through
+# ProviderConfig local, like workload-hermes-access.yaml; no Pod runs. The
+# hosts are example names and nothing in the block is a secret.
+#
+# verify reads the host from this file with sed and derives one update from
+# it (README.md, "Derived cases"): a tlsSecretName added after the host line
+# and a contextBundle added after the secretRef's name, to show the Ingress
+# with a secretName and the order of the two init containers. Keep the host
+# as the file's only "    host: " line, unquoted, and the secretRef's name on
+# a line of its own, indented by six spaces.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-access-min
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: hermes
+  targetNamespace: workload-access-min
+  hermes:
+    secretRef:
+      name: hermes-probe-env
+  access:
+    host: agent-min.example.com
+    oidc:
+      issuer: https://issuer.example.com
+      clientId: agent-min

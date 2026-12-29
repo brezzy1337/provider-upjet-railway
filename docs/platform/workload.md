@@ -66,6 +66,11 @@ image yet.
 What is proven and what is not is listed under
 [What is proven for openclaw](#what-is-proven-for-openclaw).
 
+The optional block `spec.access`, a sign-in proxy in front of the Hermes Webapp, was built on a
+branch on 2026-12-29. It is not merged, not deployed and has never run on a real cluster. It is
+proven on the native harness only; see
+[What is proven for the sign-in proxy](#what-is-proven-for-the-sign-in-proxy).
+
 ## Common fields
 
 | Field | Type | Required | Default | Meaning |
@@ -74,6 +79,7 @@ What is proven and what is not is listed under
 | `spec.preset` | string | yes | | `hermes`, `openclaw`, `helm` or `manifests`. Exactly the block of the same name must be set. |
 | `spec.targetNamespace` | string | no | `metadata.name` | Namespace inside the target cluster that every rendered object gets; the Composition creates it. When you rely on the default, `metadata.name` must be a DNS-1123 label. |
 | `spec.hermes`, `spec.openclaw`, `spec.helm`, `spec.manifests` | object | the one that matches `preset` | | The preset's settings, below. |
+| `spec.access` | object | no | | Put the Hermes Webapp behind an OpenID Connect sign-in, at an address of its own. Only with `preset: hermes`. Built on a branch, not merged. See [The sign-in proxy](#the-sign-in-proxy). |
 | `spec.publish` | object | no | | Write the endpoint to a Railway service. Only with `preset: hermes`. See [Publishing the endpoint](#publishing-the-endpoint). |
 
 A `Workload` must sit in its cluster's namespace: `clusterRef` has no namespace field, and a
@@ -414,6 +420,149 @@ too (see [Deleting](#deleting)).
   [The Workload API](../architecture/control-plane.md#the-workload-api) on the Architecture page.
   An image set through `spec.hermes.image` must have `/usr/bin/python3` and start as root for the
   fetch to work.
+
+### The sign-in proxy
+
+`spec.access` is optional, and for the `hermes` preset only. With it, a browser reaches the
+agent's Webapp at `https://<access.host>` after a sign-in. The sign-in is OpenID Connect, a
+standard that lets one website (the issuer) sign users in for another. An off-the-shelf proxy,
+[oauth2-proxy](https://github.com/oauth2-proxy/oauth2-proxy) v7.15.6, does it. The proxy runs as a
+second container in the agent's pod. The plane holds no sign-in code of its own, and the block
+names no particular issuer. A hermes `Workload` without the block renders as before.
+
+**Status.** Built on a branch on 2026-12-29. Not merged, not deployed, never run on a real
+cluster. What the native harness showed and what it cannot show is under
+[What is proven for the sign-in proxy](#what-is-proven-for-the-sign-in-proxy).
+
+Before you apply it, register a client with the issuer:
+
+- **A public client with PKCE (S256) and no client secret.** A client with a secret is not
+  supported yet.
+- **The redirect address `https://<access.host>/oauth2/callback`**, written exactly so.
+
+```yaml
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: hermes-dev
+  namespace: platform
+spec:
+  clusterRef:
+    name: hermes-dev
+  preset: hermes
+  hermes:
+    secretRef:
+      name: hermes-dev-env
+  access:
+    host: agent.example.com
+    tlsSecretName: agent-example-tls
+    oidc:
+      issuer: https://id.example.com
+      clientId: agent-dev
+      scopes: [openid, offline_access]
+      requiredClaims:
+        agent: agent-dev
+    publicPaths:
+    - /api/health
+```
+
+The hosts, the client and the claim are examples. Which scope yields a refresh token depends on
+the issuer.
+
+| Field | Type | Required | Default | Meaning |
+|-------|------|----------|---------|---------|
+| `host` | string | yes | | Host of the address. The address is always `https://<host>`. It must differ from `spec.hermes.host`. A bare DNS name of at most 253 characters. |
+| `tlsSecretName` | string | no | unset | Name of the TLS Secret in the target namespace. Unset, the ingress controller's default certificate serves the host. A DNS-1123 label. |
+| `ingressClassName` | string | no | `nginx` | `ingressClassName` of the Ingress for this address. |
+| `port` | integer | no | `9120` | The port the proxy protects inside the pod. With `hermes` it must be 9120, where the Webapp listens. |
+| `proxyImage` | string | no | `quay.io/oauth2-proxy/oauth2-proxy:v7.15.6` | Image of the proxy, pinned to an exact tag. See the note on the pin below before changing it. |
+| `oidc.issuer` | string | yes | | The issuer's URL, exactly as the issuer writes it. `https://` only. Not a secret. |
+| `oidc.clientId` | string | yes | | The client registered with the issuer. |
+| `oidc.scopes` | array of strings | no | `[openid]` | Scopes asked of the issuer. 1 to 10 entries; `openid` must be among them. |
+| `oidc.requiredClaims` | map of strings | no | unset | At most one entry: a claim name and the string value it must have. Unset, everyone the issuer admits for this client is let in. |
+| `session.refreshInterval` | string | no | `2m` | How old a session may get before the proxy asks the issuer to refresh it. Must be shorter than `maxLifetime`. |
+| `session.maxLifetime` | string | no | `12h` | The longest life of a session. |
+| `publicPaths` | array of strings | no | `[]` | Paths served without a sign-in. At most 16. An entry that ends with `/` is a prefix, any other one exact path. `/` alone and paths under `/oauth2/` are refused. |
+
+The patterns and limits of each field are in the Composition README, under
+[API contract](../../cluster/compositions/workload/README.md#api-contract).
+
+**What gets created.** With the block, the Composition adds:
+
+- **A ConfigMap** with the proxy's configuration. It holds no secret.
+- **The container `access-proxy`** in the agent's pod, listening on port 4180.
+- **The init container `access-setup`**, which runs before the agent. It switches the Webapp on
+  and generates the two secrets described below.
+- **A second Service port**, 4180. Port 9120 is not exposed.
+- **A second Ingress**, for `access.host`, which sends everything to port 4180.
+
+`status.objects` counts two more: the ConfigMap and the Ingress. `status.access.url` is
+`https://<access.host>`, and the condition `AccessConfigured` is `True` with reason `Rendered`.
+Both say the proxy was rendered. The plane cannot see whether the issuer answers or whether a
+sign-in works. `kubectl get workloads -o wide` shows the address in the `ACCESS` column.
+
+**How it is kept safe.**
+
+- **The plane stores neither secret.** The token that Hermes accepts and the proxy's cookie secret
+  are generated inside the pod at every start. They are in no `Workload`, no Secret and no status
+  field.
+- **A restart of the pod signs everyone out.** A new pod has a new cookie secret and a new token.
+- **Only the proxy's port is reachable.** Hermes serves the Webapp on loopback inside the pod, so
+  nothing else in the cluster reaches it. The agent's API on port 8642 is unchanged, with its own
+  bearer key.
+- **A public client with PKCE and no client secret**, so no secret of the issuer is in the
+  cluster.
+- **One required claim, with a string value.** Without `requiredClaims`, every account the issuer
+  admits for the client reaches the agent, and everyone who signs in acts as the agent's owner.
+
+**Limits and risks.**
+
+- **`hermes` only.** The block is refused at admission with any other preset.
+- **The issuer must answer when the pod starts.** The pod is Ready only when the proxy is. An
+  issuer that cannot be reached at start keeps the whole `Workload` from becoming Ready, the
+  agent's API included.
+- **A public path is open to everyone, and Hermes treats it as signed in.** Requests to a path in
+  `publicPaths` still reach Hermes with its token. List only paths that are meant to be open.
+- **The first start is slow.** The init container writes three settings with Hermes's own
+  command, and each call took about a minute on the test pod.
+- **The proxy version must not change without a test.** Running without a client secret is a
+  workaround that the proxy's maintainers do not support. The image is pinned to an exact tag,
+  and the sign-in probe of 2026-12-29 must be run again before the tag changes.
+
+#### What is proven for the sign-in proxy
+
+**Proven on the native harness, on the branch** (2026-12-29, `hack/native-cluster.sh verify`:
+531 PASS, 0 FAIL, 7 SKIP, with the documented fake tokens given to the run; the sign-in proxy part has 66 check lines). The harness has no kubelet, so no pod
+runs there. It shows:
+
+- **Admission.** The validation rules refuse what they should.
+- **The rendered objects**, for one full block and one minimal block, and that a `Workload`
+  without the block gets none of them.
+- **The status**, the `AccessConfigured` condition and the `ACCESS` column.
+- **The init container's script**, run on the harness host with a stand-in for Hermes's own
+  command.
+
+**Proven on a real cluster on 2026-12-29, in a probe before the block was built**
+([2026-12-29 report](../reports/2026-12-29.md)): the same proxy version, run as a pod of its own in
+front of a test agent, completed a sign-in with PKCE and no client secret against a throwaway
+issuer, and refused a user without the required claim. That was not this rendering.
+
+**Not proven:**
+
+- **Any run on a real cluster:** the proxy starting in the agent's pod, a sign-in, the init
+  container under a kubelet, and Hermes's own command writing the three Webapp settings in that
+  container.
+- **Identifying the user by the `sub` claim alone**, without an email claim.
+- **A refresh, and a refused refresh.**
+- **Whether a refused refresh closes an open WebSocket.**
+- **A real browser.**
+- **A request with `..` in its path against a prefix entry of `publicPaths`.** Until that is
+  checked, prefer exact entries.
+
+The contract, with the path of a request, the proxy's settings and the trust boundaries, is in
+[Access through a sign-in proxy](../../cluster/compositions/workload/README.md#access-through-a-sign-in-proxy)
+of the Composition README. The harness checks are under "The sign-in proxy" in
+[`hack/fixtures/workload/README.md`](../../hack/fixtures/workload/README.md).
 
 ## openclaw
 
@@ -805,13 +954,18 @@ restrictions:
 | `status.targetNamespace` | The namespace inside the target cluster (`spec.targetNamespace` or `metadata.name`). |
 | `status.providerConfig` | Name of the `ProviderConfig`s the composed resources use (`spec.clusterRef.name`). |
 | `status.endpoint` | `hermes`: `https://<host>` when `host` and `tlsSecretName` are set, `http://<host>` with `host` alone, else `http://<name>.<targetNamespace>.svc:8642`. `openclaw`: `https://<host>` when `host` is set (see [openclaw](#openclaw) for what `host` requires), else `http://<name>.<targetNamespace>.svc:18789`. Empty for `helm` and `manifests`. |
-| `status.objects` | Number of preset resources the Composition rendered: `1 + len(items)` for `manifests`, 1 or 2 for `helm`, 5 to 7 for `hermes` (one more with `host`, one more with [`contextBundle`](#the-context-bundle)), 6 or 7 for `openclaw`. |
+| `status.objects` | Number of preset resources the Composition rendered: `1 + len(items)` for `manifests`, 1 or 2 for `helm`, 5 to 9 for `hermes` (one more with `host`, one more with [`contextBundle`](#the-context-bundle), two more with [`spec.access`](#the-sign-in-proxy), which is on a branch), 6 or 7 for `openclaw`. |
 | `status.publish`, `status.publishedVariable`, `status.publishedValue` | Only with `spec.publish`; see [Publish an endpoint to Railway](publish-to-railway.md#reading-the-result). |
+| `status.access.url` | Only with `spec.access` (on a branch, not merged): `https://<spec.access.host>`. It says what was rendered, not that a sign-in works. See [The sign-in proxy](#the-sign-in-proxy). |
 
-The first four are set from the first reconcile. Crossplane adds `status.conditions`: `Synced`
+The first four are set from the first reconcile, and so is `status.access.url`. Crossplane adds
+`status.conditions`: `Synced`
 carries the template's refusals, and `Ready` is true once every composed resource is ready. For
 `hermes` and `openclaw` that means the Deployment reports `Available`; for `helm`, that the chart's
-workloads are up. With `spec.publish`, the published Secret and `Variable` count too.
+workloads are up. With `spec.publish`, the published Secret and `Variable` count too. With
+`spec.access`, the Composition adds the condition `AccessConfigured`: `True` with reason `Rendered`
+while the block is set, and `False` with reason `NotRequested` on a `Workload` that had the block
+and dropped it.
 
 ```console
 kubectl get workload -n platform
@@ -826,7 +980,7 @@ kubectl get workload hermes-dev -n platform -o jsonpath='{.status}'
 | Output | Columns after `NAME` |
 |--------|----------------------|
 | default | `PRESET` (`spec.preset`), `CLUSTER` (`spec.clusterRef.name`), `ENDPOINT` (`status.endpoint`, empty for `helm` and `manifests`), then Crossplane's `SYNCED`, `READY`, `COMPOSITION`, `AGE` |
-| `-o wide` adds | `TARGET-NAMESPACE` (`status.targetNamespace`), `OBJECTS` (`status.objects`), `PUBLISH` (`status.publish`, empty when `spec.publish` is unset), and Crossplane's `COMPOSITIONREVISION` |
+| `-o wide` adds | `TARGET-NAMESPACE` (`status.targetNamespace`), `OBJECTS` (`status.objects`), `PUBLISH` (`status.publish`, empty when `spec.publish` is unset), `ACCESS` (`status.access.url`, empty when `spec.access` is unset; on a branch, not merged), and Crossplane's `COMPOSITIONREVISION` |
 
 A Workload has no region or version of its own. Those are on its cluster, so the table shows
 `CLUSTER`; `kubectl get kubernetesclusters` shows the region and the version
@@ -856,6 +1010,12 @@ The printed order of the wide table was observed in that run: the three wide-onl
 the three default ones and come before Crossplane's `SYNCED`, `READY`, `COMPOSITION`,
 `COMPOSITIONREVISION` and `AGE`. A filled `ENDPOINT` or `PUBLISH` column has not been seen on the
 live plane: the run had no `hermes` or `openclaw` Workload and nothing was published.
+
+The `ACCESS` column was added on a branch on 2026-12-29 with `spec.access`. It is not merged and
+not deployed, so the live plane does not serve it. On the native harness the generated CRD lists
+it after `PUBLISH`, and `kubectl get -o wide` on a Workload with `spec.access` printed the address
+in it; the default output does not show it
+([What is proven for the sign-in proxy](#what-is-proven-for-the-sign-in-proxy)).
 
 ## Publishing the endpoint
 
@@ -1012,6 +1172,9 @@ the Composition README has the contract.
   nothing has been created from the merged image (PR #30, `6260da7`, deployed 2026-12-06).** See [What is proven](#what-is-proven-for-openclaw).
 - **Only `hermes` can publish its endpoint to Railway.** See
   [Publishing the endpoint](#publishing-the-endpoint).
+- **Only `hermes` can have a sign-in proxy (`spec.access`), and it is on a branch.** Not merged,
+  not deployed, never run on a real cluster. See
+  [What is proven for the sign-in proxy](#what-is-proven-for-the-sign-in-proxy).
 - **Creation is eventual.** All composed resources are created in one pass, so an object whose
   namespace does not exist yet fails its first apply and succeeds on a retry.
 - **`hermes` runs one replica.** Its container starts as root and drops to uid 10000, so
