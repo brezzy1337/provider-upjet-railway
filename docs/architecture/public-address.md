@@ -1,6 +1,6 @@
 # A public address for an agent: background and sources
 
-_Last updated 2026-12-21. This page is background reading for item 3 of "Theurgy as the client of
+_Last updated 2026-12-29. This page is background reading for item 3 of "Theurgy as the client of
 the plane" on the [roadmap](../roadmap.md): giving an agent an address its owner can open in a
 browser. Nothing on this page is built. It says what each part does, what was read in the vendors'
 documentation, what was run on a real cluster, and where to read more._
@@ -17,7 +17,7 @@ outside the cluster can reach. Four parts stand between a browser and the agent:
 | **Load balancer** | A public address that the cloud runs and bills, and that forwards connections to the cluster's nodes. | DigitalOcean, created when the cluster declares a Service of type `LoadBalancer`. |
 | **Ingress controller** | A program inside the cluster that receives everything the load balancer forwards, ends TLS, and routes each hostname to the right agent. | The cluster. One controller and one load balancer serve every agent in it. |
 
-Behind these the agent itself decides who is let in. That is the sign-in, below.
+Behind these a sign-in decides who is let in; see below.
 
 ## The load balancer
 
@@ -74,6 +74,14 @@ ones after a time; the limits are on the pages linked below and have to be teste
 before a customer uses it.
 
 ## The sign-in
+
+> **Changed on 2026-12-29.** The owner decided that sign-in carries over from the client's
+> website, which becomes a standard OpenID Connect provider, with no authentication code in the
+> plane. A sign-in proxy in front of the agent is proposed and probed, not yet agreed. Two
+> earlier designs are withdrawn: the gate container of 2026-12-18, and Hermes's own OpenID
+> Connect sign-in as the door, described below. The text below stays as the record of what
+> Hermes does, with one addition: eight API paths answer without sign-in. They and the probe of
+> the new design are in the [2026-12-29 report](../reports/2026-12-29.md).
 
 The Hermes Webapp is the browser interface of an agent, served by the agent's own gateway on port
 9120. Hermes's documentation describes a sign-in that the Webapp enforces itself, with a generic
