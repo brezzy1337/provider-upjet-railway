@@ -303,14 +303,19 @@ Decided 2026-11-26. In order:
         - Behind the address runs the Hermes Webapp, not the deprecated dashboard: on 2026-12-19
           Hermes v0.23.4 served it on `127.0.0.1:9120` as the unprivileged `hermes` user once
           `webapp.enabled` was set by hand.
-        - The sign-in. Probed on 2026-12-21 ([report](reports/2026-12-21.md)): Hermes v0.23.4
-          has its own sign-in for the Webapp with a generic OpenID Connect provider, and keeps
-          the Webapp off when it is bound to a public interface without one. If the client's
-          website can act as the provider, that replaces the design agreed on 2026-12-18, a
-          second container in the agent's pod that admits only requests carrying a short-lived
-          token signed by the client. Not decided; no complete sign-in was run.
-        - To build: Workload fields for the Webapp and its sign-in, port 9120 on the Service and
-          the route, and a live sign-in from the client's website.
+        - The sign-in. **Decided by the owner on 2026-12-29:** sign-in carries over from the
+          client's website, which becomes a standard OpenID Connect provider, and the plane
+          holds no authentication code of its own. **Withdrawn:** the design agreed on
+          2026-12-18, a second container in the agent's pod that admits only requests carrying
+          a short-lived token signed by the client (never built), and Hermes's own OpenID
+          Connect sign-in as the door (probed on 2026-12-21; it cannot require a claim and
+          leaves eight API paths open). Password sign-in stays on the one test agent only.
+          Proposed and probed on 2026-12-29 ([report](reports/2026-12-29.md)): a generic
+          `spec.access` block, with oauth2-proxy in the agent's pod and a token the plane
+          generates for Hermes. A complete sign-in with PKCE and no client secret passed
+          against a test issuer; a refresh was not tested. Not agreed by the client yet.
+        - To build: the `spec.access` block, the proxy container, port 9120 behind it, the
+          route, and a live sign-in from the client's website.
         - An ingress controller and a load balancer in each cluster. ingress-nginx, used in the
           live proof of 2026-12-05, is retired upstream, so another controller has to be chosen.
           The load balancer costs 12 USD a month for the HTTP type or 15 USD for the network

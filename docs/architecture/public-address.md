@@ -1,6 +1,6 @@
 # A public address for an agent: background and sources
 
-_Last updated 2026-12-21. This page is background reading for item 3 of "Theurgy as the client of
+_Last updated 2026-12-29. This page is background reading for item 3 of "Theurgy as the client of
 the plane" on the [roadmap](../roadmap.md): giving an agent an address its owner can open in a
 browser. Nothing on this page is built. It says what each part does, what was read in the vendors'
 documentation, what was run on a real cluster, and where to read more._
@@ -74,6 +74,12 @@ ones after a time; the limits are on the pages linked below and have to be teste
 before a customer uses it.
 
 ## The sign-in
+
+> **Changed on 2026-12-29.** The owner decided that sign-in carries over from the client's
+> website through a standard OpenID Connect proxy in front of the agent. Two earlier designs are
+> withdrawn: the gate container of 2026-12-18, and Hermes's own OpenID Connect sign-in as the
+> door, described below. The text below stays as the record of what Hermes does. The probe of
+> the new design is in the [2026-12-29 report](../reports/2026-12-29.md).
 
 The Hermes Webapp is the browser interface of an agent, served by the agent's own gateway on port
 9120. Hermes's documentation describes a sign-in that the Webapp enforces itself, with a generic
