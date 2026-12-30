@@ -832,7 +832,7 @@ spec:
                       type: string
                       maxLength: 256
                       pattern: '^/[A-Za-z0-9/_.-]*$'
-                      # The Composition repeats the three rules with a fail and
+                      # The Composition repeats the four rules with a fail and
                       # writes each entry as the regex ^<entry>$, dots escaped.
                       # /api is the service's API: the proxy adds the
                       # deployment's token on a public path too, so a public

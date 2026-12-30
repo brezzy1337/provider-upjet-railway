@@ -814,8 +814,8 @@ container has not been run in a pod.
 
 - **Any run of this rendering on a real cluster**: the containers in one pod, the two init
   scripts under a kubelet (the first as root with Hermes's own command, the second as root
-  without a capability on a read-only root filesystem; on the harness the first ran on the host,
-  not as root, with a stand-in for that command), the proxy under this security context with a
+  without a capability on a read-only root filesystem; on the harness both ran on the host,
+  not as root, the first with a stand-in for that command), the proxy under this security context with a
   read-only root filesystem, and the two Ingresses side by side. The harness, which runs no Pod,
   proves the CEL rules, the template's refusal of a claim name, the rendered objects and the
   status; see `hack/fixtures/workload/README.md`, "The sign-in proxy".

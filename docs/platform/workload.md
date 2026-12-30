@@ -570,21 +570,24 @@ The harness has no kubelet, so no pod runs there. It shows:
 - **The rendered objects**, for one full block and one minimal block, and that a `Workload`
   without the block gets none of them.
 - **The status**, the `AccessConfigured` condition and the `ACCESS` column.
-- **The `access-setup` script**, run on the harness host, not as root, with a stand-in for
-  Hermes's own command.
+- **The two init scripts**, both run on the harness host, not as root: `access-setup` with a
+  stand-in for Hermes's own command, and `access-secrets`.
 
 **Proven on a real cluster on 2026-12-29, in a probe before the block was built**
 ([2026-12-29 report](../reports/2026-12-29.md)): the same proxy version, run as a pod of its own in
 front of a test agent, completed a sign-in with PKCE and no client secret against a throwaway
 issuer, and refused a user without the required claim. That was not this rendering.
 
-**Not proven.** This is the one full list; the other pages link here.
+**Not proven.** This is the one full list under `docs/`; the other `docs/` pages link here.
 
 - **Any run on a real cluster:** the containers in one pod, a sign-in, the two init containers
   under a kubelet and their order, Hermes's own command writing the three Webapp settings in
   `access-setup`, the proxy with a read-only root filesystem, and the two Ingresses side by side.
 - **The `access-secrets` container** as root with no capability on a read-only root filesystem.
   It has not run in a pod.
+- **What a public path returns.** A public path that Hermes has no route for may be answered
+  with the Webapp's own page. Whether that page carries the deployment's token was not checked.
+  The first run on a real cluster must request a public path without a sign-in and look.
 - **The Webapp starting with only the deployment token.** The probe's agent also had Hermes's
   password sign-in configured. That the Webapp starts with the token alone is read in the pinned
   Hermes v0.23.4 source, not run.
