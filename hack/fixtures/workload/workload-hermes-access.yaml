@@ -1,0 +1,58 @@
+# Harness fixture for hack/native-cluster.sh verify (Phase 3). The hermes
+# preset with spec.access, applied onto the plane itself through ProviderConfig
+# local: the five Objects of the preset without a host plus the two of the
+# sign-in proxy (accessconfig, which carries the ConfigMap <name>-access-proxy,
+# and accessingress, which carries the Ingress <name>-access), a second
+# container access-proxy and the two init containers access-setup and
+# access-secrets in the Deployment, and a second Service port. No Pod runs
+# here: verify reads what was rendered and runs the two init containers'
+# scripts by hand on the host, access-setup with stand-ins for the image's
+# hermes program and example file (the script takes their paths, and the
+# agent's image, from its environment). Nothing in the block is a secret, and
+# the hosts are example names (example.com is reserved): no issuer answers at
+# https://issuer.example.com and nothing on the plane asks it. No
+# tlsSecretName, so the Ingress lists the host under spec.tls without a
+# secretName; workload-hermes-access-min.yaml is the case of the defaults and
+# of allowAnyAccount.
+#
+# verify reads the host from this file with sed and has the other values of
+# the block written in its checks (workload_access_probe: issuer, clientId,
+# the scopes, the claim and its value, refreshInterval, the three public paths
+# and the regex each becomes), so change them there too. The public paths are
+# exact paths: an entry may not end with /, be /api or lie under /api/ or
+# /oauth2/, or hold .. or //. It derives its admission cases, the Workload
+# with a claim name the Composition refuses and the removal of the block from
+# this file with sed (README.md, "Derived cases"): keep metadata.name and
+# targetNamespace each on a line of its own, indented by two spaces; the
+# secretRef's name on its own line, indented by six; the access block last in
+# the file, "  access:" on a line of its own; its host as the file's only
+# "    host: " line, unquoted; issuer, clientId, scopes (the list on that one
+# line) and requiredClaims (nothing after the colon) each on a line of their
+# own, indented by six, with the one claim on the next line, indented by
+# eight; no allowAnyAccount; refreshInterval indented by six, and no
+# maxLifetime; and publicPaths with its list on that one line, indented by
+# four.
+apiVersion: platform.railway.crossplane.io/v1alpha1
+kind: Workload
+metadata:
+  name: probe-access
+  namespace: workload-probe
+spec:
+  clusterRef:
+    name: local
+  preset: hermes
+  targetNamespace: workload-access
+  hermes:
+    secretRef:
+      name: hermes-probe-env
+  access:
+    host: agent.example.com
+    oidc:
+      issuer: https://issuer.example.com
+      clientId: agent-1
+      scopes: [openid, offline_access]
+      requiredClaims:
+        agent_owner: soul-1
+    session:
+      refreshInterval: 1m
+    publicPaths: [/healthz, /hooks/ping, /v1.0/ping]

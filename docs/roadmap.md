@@ -299,6 +299,9 @@ Decided 2026-11-26. In order:
         (the owner): the Webapp reached through the client's website, the load balancer and
         ingress beside it, the Cloudflare domain last; items 1 and 2 follow. Background, findings and
         sources are on [A public address for an agent](architecture/public-address.md).
+        **The sign-in proxy, `spec.access`, was built on a branch on 2026-12-29: harness-proven
+        (531 PASS, 0 FAIL, 7 SKIP in the run before the PR's review round), not merged, not
+        deployed, not run on a real cluster.** The rest of this item is not built.
         - Behind the address runs the Hermes Webapp, not the deprecated dashboard: on 2026-12-19
           Hermes v0.23.4 served it on `127.0.0.1:9120` as the unprivileged `hermes` user once
           `webapp.enabled` was set by hand.
@@ -309,12 +312,17 @@ Decided 2026-11-26. In order:
           a short-lived token signed by the client (never built), and Hermes's own OpenID
           Connect sign-in as the door (probed on 2026-12-21; read on 2026-12-29: it cannot
           require a claim and leaves eight API paths open). Password sign-in stays on the one test agent only.
-          Proposed and probed on 2026-12-29 ([report](reports/2026-12-29.md)): a generic
-          `spec.access` block, with oauth2-proxy in the agent's pod and a token the plane
-          generates for Hermes. A complete sign-in with PKCE and no client secret passed
-          against a test issuer; a refresh was not tested. Not agreed by the client yet.
-        - To build: the `spec.access` block, the proxy container, port 9120 behind it, the
-          route, and a live sign-in from the client's website.
+          Probed on 2026-12-29 ([report](reports/2026-12-29.md)): oauth2-proxy in front of the
+          Webapp completed a sign-in with PKCE and no client secret against a test issuer; a
+          refresh was not tested. **Built the same day on a branch, as the optional
+          `spec.access` block of the `hermes` preset; harness-proven only.** The client agreed
+          that day to the client registration the block expects; its provider is not built.
+          What is rendered, how to use the block and what is not proven are under
+          [The sign-in proxy](platform/workload.md#the-sign-in-proxy); what the client agreed
+          is on [A public address for an agent](architecture/public-address.md#the-sign-in).
+        - Remaining: the merge of the branch, a run on a real cluster, the refresh tests, the
+          client's provider, the ingress or gateway controller, the load balancer type and the
+          agents domain name.
         - An ingress controller and a load balancer in each cluster. ingress-nginx, used in the
           live proof of 2026-12-05, is retired upstream, so another controller has to be chosen.
           The load balancer costs 12 USD a month for the HTTP type or 15 USD for the network
